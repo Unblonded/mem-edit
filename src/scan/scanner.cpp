@@ -1,11 +1,14 @@
 #include "scan/scanner.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
+
+#include <malloc.h>
 
 const char* ScanCompareName(ScanCompare c)
 {
@@ -167,40 +170,37 @@ MatchFn PickMatcher(ValueType t)
     }
 }
 
+
+// Collects match offsets (relative to the chunk being scanned).
 struct Output
 {
-    std::vector<uint64_t> addrs;
-    std::vector<uint8_t> vals;
-
-    void Add(uint64_t a, const uint8_t* v, size_t n)
-    {
-        addrs.push_back(a);
-        vals.insert(vals.end(), v, v + n);
-    }
+    std::vector<uint32_t>* offs;
+    void Add(uint64_t at, const uint8_t*, size_t) { offs->push_back((uint32_t)at); }
 };
 
 // Scans one contiguous, fully-readable run. Positions are relative to `buf`;
 // candidates are positions p in [from, posLimit) with p + vsize <= runEnd.
 template <typename T>
-void ScanRunNum(const Ctx& c, uint64_t base, const uint8_t* buf, const uint8_t* prev, size_t from, size_t posLimit,
-                size_t runEnd, Output& out)
+void ScanRunNum(const Ctx& c, const uint8_t* buf, size_t from, size_t posLimit, size_t runEnd, Output& out)
 {
     if (runEnd < sizeof(T)) return;
     size_t last = std::min(posLimit, runEnd - sizeof(T) + 1);
     size_t step = c.step;
     size_t p = (from + step - 1) / step * step;
+    if (c.cmp == ScanCompare::Unknown)
+    {
+        for (; p < last; p += step) out.offs->push_back((uint32_t)p);
+        return;
+    }
     for (; p < last; p += step)
     {
         T cur;
         memcpy(&cur, buf + p, sizeof(T));
-        T pv{};
-        if (prev) memcpy(&pv, prev + p, sizeof(T));
-        if (MatchNum<T>(c, cur, pv)) out.Add(base + p, buf + p, sizeof(T));
+        if (MatchNum<T>(c, cur, T{})) out.Add(p, buf + p, sizeof(T));
     }
 }
 
-void ScanRunBytes(const Ctx& c, uint64_t base, const uint8_t* buf, const uint8_t* prev, size_t from, size_t posLimit,
-                  size_t runEnd, Output& out)
+void ScanRunBytes(const Ctx& c, const uint8_t* buf, size_t from, size_t posLimit, size_t runEnd, Output& out)
 {
     size_t n = c.vsize;
     if (runEnd < n) return;
@@ -215,47 +215,78 @@ void ScanRunBytes(const Ctx& c, uint64_t base, const uint8_t* buf, const uint8_t
             if (!hit) break;
             p = (const uint8_t*)hit - buf;
         }
-        if (MatchBytes(c, buf + p, prev ? prev + p : nullptr)) out.Add(base + p, buf + p, n);
+        if (MatchBytes(c, buf + p, nullptr)) out.Add(p, buf + p, n);
     }
 }
 
-void ScanRun(const Ctx& c, uint64_t base, const uint8_t* buf, const uint8_t* prev, size_t from, size_t posLimit,
-             size_t runEnd, Output& out)
+void ScanRun(const Ctx& c, const uint8_t* buf, size_t from, size_t posLimit, size_t runEnd, Output& out)
 {
     switch (c.type)
     {
-    case ValueType::Int8: ScanRunNum<int8_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::UInt8: ScanRunNum<uint8_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::Int16: ScanRunNum<int16_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::UInt16: ScanRunNum<uint16_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::Int32: ScanRunNum<int32_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::UInt32: ScanRunNum<uint32_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::Int64: ScanRunNum<int64_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::UInt64: ScanRunNum<uint64_t>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::Float: ScanRunNum<float>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    case ValueType::Double: ScanRunNum<double>(c, base, buf, prev, from, posLimit, runEnd, out); break;
-    default: ScanRunBytes(c, base, buf, prev, from, posLimit, runEnd, out); break;
+    case ValueType::Int8: ScanRunNum<int8_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::UInt8: ScanRunNum<uint8_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::Int16: ScanRunNum<int16_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::UInt16: ScanRunNum<uint16_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::Int32: ScanRunNum<int32_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::UInt32: ScanRunNum<uint32_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::Int64: ScanRunNum<int64_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::UInt64: ScanRunNum<uint64_t>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::Float: ScanRunNum<float>(c, buf, from, posLimit, runEnd, out); break;
+    case ValueType::Double: ScanRunNum<double>(c, buf, from, posLimit, runEnd, out); break;
+    default: ScanRunBytes(c, buf, from, posLimit, runEnd, out); break;
     }
 }
 
-// Splits a buffer into valid runs (mask may be null = all valid) and scans each.
-void ScanBlock(const Ctx& c, uint64_t base, const uint8_t* buf, size_t scanLen, size_t bufLen, const uint8_t* valid,
-               const uint8_t* prev, Output& out)
+// A byte range [begin, end) of a read buffer that could not be read (whole pages).
+struct Gap
 {
-    if (!valid)
+    size_t begin, end;
+};
+
+// Reads len bytes at addr. Unreadable pages are zeroed and listed in `gaps`. Returns the bytes read.
+// Page granularity instead of a per-byte mask: a partly readable 1 MB chunk costs a few Gap entries,
+// not another megabyte.
+size_t ReadChunk(const Process* proc, uint64_t addr, uint8_t* buf, size_t len, std::vector<Gap>& gaps)
+{
+    gaps.clear();
+    if (proc->ReadExact(addr, buf, len)) return len;
+    size_t got = 0;
+    uint64_t cur = addr, end = addr + len;
+    while (cur < end)
     {
-        ScanRun(c, base, buf, prev, 0, scanLen, bufLen, out);
-        return;
+        uint64_t pageEnd = (cur & ~0xFFFull) + 0x1000;
+        size_t n = (size_t)(std::min(pageEnd, end) - cur);
+        uint8_t* dst = buf + (cur - addr);
+        if (proc->ReadExact(cur, dst, n)) got += n;
+        else
+        {
+            memset(dst, 0, n);
+            size_t b = (size_t)(cur - addr);
+            if (!gaps.empty() && gaps.back().end == b) gaps.back().end = b + n;
+            else gaps.push_back({ b, b + n });
+        }
+        cur += n;
     }
-    size_t i = 0;
-    while (i < scanLen)
+    return got;
+}
+
+// True when [b, e) overlaps a gap. `gi` walks forward; call with ascending b.
+inline bool HitsGap(const std::vector<Gap>& gaps, size_t& gi, size_t b, size_t e)
+{
+    while (gi < gaps.size() && gaps[gi].end <= b) gi++;
+    return gi < gaps.size() && gaps[gi].begin < e;
+}
+
+// Scans each readable run of a chunk buffer. Candidate offsets are [0, scanLen); bufLen bytes loaded.
+void ScanChunk(const Ctx& c, const uint8_t* buf, size_t scanLen, size_t bufLen, const std::vector<Gap>& gaps, Output& out)
+{
+    size_t s = 0;
+    for (const Gap& g : gaps)
     {
-        while (i < scanLen && !valid[i]) i++;
-        if (i >= scanLen) break;
-        size_t s = i;
-        while (i < bufLen && valid[i]) i++;
-        ScanRun(c, base, buf, prev, s, scanLen, i, out);
+        if (g.begin > s) ScanRun(c, buf, s, scanLen, g.begin, out);
+        s = g.end;
     }
+    if (s < bufLen) ScanRun(c, buf, s, scanLen, bufLen, out);
 }
 
 bool BuildCtx(const ScanOptions& o, Ctx& c, std::string& err)
@@ -301,6 +332,15 @@ bool BuildCtx(const ScanOptions& o, Ctx& c, std::string& err)
     return true;
 }
 
+// Scratch space owned by one worker thread and reused for every chunk it handles, so a scan
+// allocates a handful of buffers per thread instead of several per chunk.
+struct Workspace
+{
+    std::vector<uint8_t> buf;
+    std::vector<Gap> gaps;
+    std::vector<uint32_t> offs;
+};
+
 template <typename Fn>
 void ParallelFor(size_t count, Fn&& fn)
 {
@@ -311,11 +351,12 @@ void ParallelFor(size_t count, Fn&& fn)
     for (unsigned t = 0; t < n; t++)
     {
         pool.emplace_back([&]() {
+            Workspace ws;
             for (;;)
             {
                 size_t i = next.fetch_add(1);
                 if (i >= count) break;
-                fn(i);
+                fn(i, ws);
             }
         });
     }
@@ -325,12 +366,110 @@ void ParallelFor(size_t count, Fn&& fn)
 struct WorkItem
 {
     uint64_t base;
-    size_t size;
-    uint64_t regionEnd;
+    uint32_t span;
+    uint32_t memLen;
 };
 
-constexpr size_t kChunk = 16 * 1024 * 1024;
+// 1 MB keeps each worker's scratch small and lets the dense/sparse choice adapt to local density.
+constexpr size_t kChunk = 1024 * 1024;
+
+void BuildRank(ResultChunk& ch)
+{
+    ch.rank.assign((ch.bits.size() + 7) / 8, 0);
+    uint32_t sum = 0;
+    for (size_t w = 0; w < ch.bits.size(); w++)
+    {
+        if ((w & 7) == 0) ch.rank[w >> 3] = sum;
+        sum += (uint32_t)std::popcount(ch.bits[w]);
+    }
+}
+
+// Stores a chunk's matches the cheaper way. mem[0] is the byte at offset memOff of the chunk
+// (dense needs memOff == 0 and all memLen bytes).
+void BuildChunk(ResultChunk& ch, const uint8_t* mem, size_t memOff, const std::vector<uint32_t>& offs, size_t vs,
+                size_t step, bool allowDense)
+{
+    ch.count = (uint32_t)offs.size();
+    if (!ch.count) return;
+    const size_t slots = (ch.span + step - 1) / step;
+    const size_t words = (slots + 63) / 64;
+    const size_t denseCost = ch.memLen + words * 8 + (words / 8 + 1) * 4;
+    const size_t sparseCost = (size_t)ch.count * (4 + vs);
+    if (allowDense && memOff == 0 && denseCost < sparseCost)
+    {
+        ch.dense = true;
+        ch.mem.assign(mem, mem + ch.memLen);
+        ch.bits.assign(words, 0);
+        for (uint32_t o : offs)
+        {
+            size_t k = o / step;
+            ch.bits[k >> 6] |= 1ull << (k & 63);
+        }
+        BuildRank(ch);
+    }
+    else
+    {
+        ch.offs.assign(offs.begin(), offs.end());
+        ch.vals.resize((size_t)ch.count * vs);
+        for (size_t k = 0; k < ch.count; k++) memcpy(&ch.vals[k * vs], mem + (offs[k] - memOff), vs);
+    }
+}
+
+// Drops empty chunks and numbers the results.
+void Finalize(ScanState& st)
+{
+    st.chunks.erase(std::remove_if(st.chunks.begin(), st.chunks.end(), [](const ResultChunk& c) { return c.count == 0; }),
+                    st.chunks.end());
+    st.chunks.shrink_to_fit();
+    st.total = 0;
+    for (auto& c : st.chunks)
+    {
+        c.first = st.total;
+        st.total += c.count;
+    }
+}
 } // namespace
+
+bool ScanState::At(size_t i, uint64_t& address, const uint8_t** previous) const
+{
+    if (i >= total) return false;
+    auto it = std::upper_bound(chunks.begin(), chunks.end(), (uint64_t)i,
+                               [](uint64_t v, const ResultChunk& c) { return v < c.first; });
+    const ResultChunk& c = *(it - 1);
+    uint32_t k = (uint32_t)(i - c.first);
+    size_t off;
+    if (!c.dense)
+    {
+        off = c.offs[k];
+        if (previous) *previous = c.vals.data() + (size_t)k * valueSize;
+    }
+    else
+    {
+        // Last 8-word block whose running count is <= k, then the k-th set bit from there.
+        size_t j = (size_t)(std::upper_bound(c.rank.begin(), c.rank.end(), k) - c.rank.begin()) - 1;
+        uint32_t left = k - c.rank[j];
+        size_t w = j * 8;
+        for (;; w++)
+        {
+            uint32_t pc = (uint32_t)std::popcount(c.bits[w]);
+            if (left < pc) break;
+            left -= pc;
+        }
+        uint64_t x = c.bits[w];
+        for (uint32_t n = 0; n < left; n++) x &= x - 1;
+        off = (w * 64 + (size_t)std::countr_zero(x)) * step;
+        if (previous) *previous = c.mem.data() + off;
+    }
+    address = c.base + off;
+    return true;
+}
+
+size_t ScanState::MemoryBytes() const
+{
+    size_t n = chunks.capacity() * sizeof(ResultChunk);
+    for (const auto& c : chunks) n += c.Bytes() - sizeof(ResultChunk);
+    return n;
+}
 
 Scanner::~Scanner()
 {
@@ -352,6 +491,7 @@ void Scanner::Reset()
     m_state = ScanState{};
     m_undo.reset();
     m_lastError.clear();
+    _heapmin();
 }
 
 bool Scanner::Undo()
@@ -359,6 +499,7 @@ bool Scanner::Undo()
     if (m_busy || !m_undo) return false;
     m_state = std::move(*m_undo);
     m_undo.reset();
+    _heapmin();
     return true;
 }
 
@@ -384,6 +525,15 @@ bool Scanner::Start(const Process& proc, const ScanOptions& opts, bool first, st
     {
         error = "Pattern length differs from the previous scan";
         return false;
+    }
+
+    // A new first scan replaces everything: free the old results (and undo) before allocating new
+    // ones so the two never coexist at the peak.
+    if (first)
+    {
+        m_state = ScanState{};
+        m_undo.reset();
+        _heapmin();
     }
 
     m_cancel = false;
@@ -418,10 +568,12 @@ void Scanner::Update()
     m_lastMs = m_pendingMs;
     if (m_pending)
     {
-        if (m_state.valid) m_undo = std::make_unique<ScanState>(std::move(m_state));
+        if (m_state.valid && m_keepUndo) m_undo = std::make_unique<ScanState>(std::move(m_state));
+        else m_undo.reset();
         m_state = std::move(*m_pending);
         m_pending.reset();
     }
+    _heapmin(); // hand freed scratch and old results back to the OS
     m_busy = false;
 }
 
@@ -431,6 +583,8 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
     Ctx c;
     std::string err;
     BuildCtx(o, c, err);
+    const size_t vs = c.vsize;
+    const size_t overlap = vs > 0 ? vs - 1 : 0;
 
     std::vector<WorkItem> items;
     uint64_t total = 0;
@@ -447,78 +601,48 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
         if (b >= e) continue;
         for (uint64_t x = b; x < e; x += kChunk)
         {
-            size_t sz = (size_t)std::min<uint64_t>(kChunk, e - x);
-            items.push_back({ x, sz, e });
-            total += sz;
+            uint32_t span = (uint32_t)std::min<uint64_t>(kChunk, e - x);
+            uint32_t memLen = (uint32_t)std::min<uint64_t>(span + overlap, e - x);
+            items.push_back({ x, span, memLen });
+            total += span;
         }
     }
     m_total = std::max<uint64_t>(1, total);
 
     auto st = std::make_unique<ScanState>();
     st->type = o.type;
-    st->valueSize = c.vsize;
+    st->valueSize = vs;
     st->step = c.step;
     st->scanNumber = 1;
+    st->snapshot = o.compare == ScanCompare::Unknown;
+    st->chunks.resize(items.size());
 
-    bool snapshot = o.compare == ScanCompare::Unknown;
-    std::vector<Output> outs(snapshot ? 0 : items.size());
-    std::vector<SnapshotRegion> snaps(snapshot ? items.size() : 0);
-    size_t overlap = c.vsize > 0 ? c.vsize - 1 : 0;
-
-    ParallelFor(items.size(), [&](size_t i) {
+    ParallelFor(items.size(), [&](size_t i, Workspace& ws) {
         if (m_cancel) return;
         const WorkItem& it = items[i];
-        size_t readLen = (size_t)std::min<uint64_t>(it.size + overlap, it.regionEnd - it.base);
-        if (snapshot)
+        ResultChunk& ch = st->chunks[i];
+        ch.base = it.base;
+        ch.span = it.span;
+        ch.memLen = it.memLen;
+        if (ws.buf.size() < it.memLen) ws.buf.resize(it.memLen);
+        if (ReadChunk(proc, it.base, ws.buf.data(), it.memLen, ws.gaps) > 0)
         {
-            SnapshotRegion& s = snaps[i];
-            s.base = it.base;
-            s.data.resize(it.size);
-            std::vector<uint8_t> valid;
-            size_t got = proc->Read(it.base, s.data.data(), it.size, &valid);
-            if (got == 0) s.data.clear();
-            else if (got != it.size) s.valid = std::move(valid);
+            ws.offs.clear();
+            Output out{ &ws.offs };
+            ScanChunk(c, ws.buf.data(), it.span, it.memLen, ws.gaps, out);
+            BuildChunk(ch, ws.buf.data(), 0, ws.offs, vs, c.step, true);
         }
-        else
-        {
-            std::vector<uint8_t> buf(readLen);
-            std::vector<uint8_t> valid;
-            size_t got = proc->Read(it.base, buf.data(), readLen, &valid);
-            if (got == readLen) ScanBlock(c, it.base, buf.data(), it.size, readLen, nullptr, nullptr, outs[i]);
-            else if (got > 0) ScanBlock(c, it.base, buf.data(), it.size, readLen, valid.data(), nullptr, outs[i]);
-        }
-        m_done += it.size;
+        m_done += it.span;
     });
 
     if (m_cancel)
     {
+        st.reset();
         Finish(nullptr, 0, "Scan cancelled");
         return;
     }
 
-    if (snapshot)
-    {
-        st->snapshot = true;
-        for (auto& s : snaps)
-        {
-            if (s.data.empty()) continue;
-            st->snapshotCandidates += s.data.size() / c.step;
-            st->regions.push_back(std::move(s));
-        }
-    }
-    else
-    {
-        size_t n = 0;
-        for (auto& out : outs) n += out.addrs.size();
-        st->addresses.reserve(n);
-        st->values.reserve(n * c.vsize);
-        for (auto& out : outs)
-        {
-            st->addresses.insert(st->addresses.end(), out.addrs.begin(), out.addrs.end());
-            st->values.insert(st->values.end(), out.vals.begin(), out.vals.end());
-            out = Output{};
-        }
-    }
+    Finalize(*st);
     st->valid = true;
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     Finish(std::move(st), ms, {});
@@ -533,98 +657,77 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
     BuildCtx(o, c, err);
     c.vsize = old.valueSize;
     c.step = old.step;
+    const size_t vs = old.valueSize, step = old.step;
+    const MatchFn match = PickMatcher(old.type);
 
     auto st = std::make_unique<ScanState>();
     st->type = old.type;
-    st->valueSize = old.valueSize;
-    st->step = old.step;
+    st->valueSize = vs;
+    st->step = step;
     st->scanNumber = old.scanNumber + 1;
+    st->chunks.resize(old.chunks.size());
 
-    std::vector<Output> outs;
+    uint64_t total = 0;
+    for (const auto& oc : old.chunks) total += oc.span;
+    m_total = std::max<uint64_t>(1, total);
 
-    if (old.snapshot)
-    {
-        uint64_t total = 0;
-        for (const auto& r : old.regions) total += r.data.size();
-        m_total = std::max<uint64_t>(1, total);
-        outs.resize(old.regions.size());
+    ParallelFor(old.chunks.size(), [&](size_t i, Workspace& ws) {
+        if (m_cancel) return;
+        const ResultChunk& oc = old.chunks[i];
+        ResultChunk& ch = st->chunks[i];
+        ch.base = oc.base;
+        ch.span = oc.span;
+        ch.memLen = oc.memLen;
+        ws.offs.clear();
+        size_t gi = 0;
 
-        ParallelFor(old.regions.size(), [&](size_t i) {
-            if (m_cancel) return;
-            const SnapshotRegion& r = old.regions[i];
-            std::vector<uint8_t> cur(r.data.size());
-            std::vector<uint8_t> valid;
-            size_t got = proc->Read(r.base, cur.data(), cur.size(), &valid);
-            if (got == cur.size() && r.valid.empty())
+        if (oc.dense)
+        {
+            // Re-read the whole chunk and test every remaining slot against the stored copy.
+            if (ws.buf.size() < oc.memLen) ws.buf.resize(oc.memLen);
+            if (ReadChunk(proc, oc.base, ws.buf.data(), oc.memLen, ws.gaps) > 0)
             {
-                ScanBlock(c, r.base, cur.data(), cur.size(), cur.size(), nullptr, r.data.data(), outs[i]);
-            }
-            else if (got > 0)
-            {
-                if (!r.valid.empty())
-                    for (size_t k = 0; k < valid.size(); k++) valid[k] &= r.valid[k];
-                ScanBlock(c, r.base, cur.data(), cur.size(), cur.size(), valid.data(), r.data.data(), outs[i]);
-            }
-            m_done += r.data.size();
-        });
-    }
-    else
-    {
-        const size_t n = old.addresses.size();
-        const size_t blockSize = 1 << 16;
-        size_t blocks = (n + blockSize - 1) / blockSize;
-        m_total = std::max<uint64_t>(1, n);
-        outs.resize(blocks);
-        MatchFn match = PickMatcher(old.type);
-        const size_t vs = old.valueSize;
-
-        ParallelFor(blocks, [&](size_t bi) {
-            if (m_cancel) return;
-            size_t i0 = bi * blockSize, i1 = std::min(n, i0 + blockSize);
-            const size_t window = 64 * 1024;
-            std::vector<uint8_t> buf(window + 64);
-            std::vector<uint8_t> valid;
-            uint64_t winBase = 0, winEnd = 0;
-            Output& out = outs[bi];
-            for (size_t i = i0; i < i1; i++)
-            {
-                uint64_t a = old.addresses[i];
-                if (a < winBase || a + vs > winEnd)
+                const uint8_t* cur = ws.buf.data();
+                for (size_t w = 0; w < oc.bits.size(); w++)
                 {
-                    winBase = a & ~0xFFFull;
-                    size_t len = std::max(window, (size_t)(a - winBase) + vs);
-                    if (buf.size() < len) buf.resize(len);
-                    proc->Read(winBase, buf.data(), len, &valid);
-                    winEnd = winBase + len;
+                    for (uint64_t x = oc.bits[w]; x; x &= x - 1)
+                    {
+                        size_t off = (w * 64 + (size_t)std::countr_zero(x)) * step;
+                        if (HitsGap(ws.gaps, gi, off, off + vs)) continue;
+                        if (match(c, cur + off, oc.mem.data() + off)) ws.offs.push_back((uint32_t)off);
+                    }
                 }
-                size_t off = (size_t)(a - winBase);
-                bool ok = true;
-                for (size_t k = 0; k < vs; k++)
-                    if (!valid[off + k]) { ok = false; break; }
-                if (!ok) continue;
-                const uint8_t* prev = old.values.data() + i * vs;
-                if (match(c, buf.data() + off, prev)) out.Add(a, buf.data() + off, vs);
+                BuildChunk(ch, cur, 0, ws.offs, vs, step, true);
             }
-            m_done += i1 - i0;
-        });
-    }
+        }
+        else
+        {
+            // Only read the span the remaining results cover.
+            const size_t lo = oc.offs.front(), hi = (size_t)oc.offs.back() + vs;
+            if (ws.buf.size() < hi - lo) ws.buf.resize(hi - lo);
+            if (ReadChunk(proc, oc.base + lo, ws.buf.data(), hi - lo, ws.gaps) > 0)
+            {
+                const uint8_t* cur = ws.buf.data();
+                for (size_t k = 0; k < oc.count; k++)
+                {
+                    size_t off = oc.offs[k];
+                    if (HitsGap(ws.gaps, gi, off - lo, off - lo + vs)) continue;
+                    if (match(c, cur + (off - lo), oc.vals.data() + k * vs)) ws.offs.push_back((uint32_t)off);
+                }
+                BuildChunk(ch, cur, lo, ws.offs, vs, step, false);
+            }
+        }
+        m_done += oc.span;
+    });
 
     if (m_cancel)
     {
+        st.reset();
         Finish(nullptr, 0, "Scan cancelled");
         return;
     }
 
-    size_t total = 0;
-    for (auto& out : outs) total += out.addrs.size();
-    st->addresses.reserve(total);
-    st->values.reserve(total * st->valueSize);
-    for (auto& out : outs)
-    {
-        st->addresses.insert(st->addresses.end(), out.addrs.begin(), out.addrs.end());
-        st->values.insert(st->values.end(), out.vals.begin(), out.vals.end());
-        out = Output{};
-    }
+    Finalize(*st);
     st->valid = true;
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     Finish(std::move(st), ms, {});

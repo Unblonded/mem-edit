@@ -2,6 +2,8 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <cstddef>
 #include <vector>
 
@@ -27,34 +29,37 @@ void ClickSelect(int row, int count, int& anchor, IsSel isSel, SetSel setSel)
     anchor = row;
 }
 
-// Per-row flags for a list that can hold millions of rows (scan results). Keeps a running count so
-// "N selected" costs nothing per frame, and clears with a fill instead of a per-row loop.
+// Per-row flags for a list that can hold millions of rows (scan results), one bit per row. Keeps a
+// running count so "N selected" costs nothing per frame, and clears with a fill instead of a per-row loop.
 class RowSelection
 {
 public:
     void Resize(size_t n)
     {
-        if (m_on.size() == n) return;
-        m_on.assign(n, 0);
+        if (m_rows == n) return;
+        m_rows = n;
+        m_bits.assign((n + 63) / 64, 0);
+        m_bits.shrink_to_fit();
         m_count = 0;
         m_anchor = -1;
     }
     void Clear()
     {
-        std::fill(m_on.begin(), m_on.end(), (char)0);
+        std::fill(m_bits.begin(), m_bits.end(), 0ull);
         m_count = 0;
         m_anchor = -1;
     }
     void SelectAll()
     {
-        std::fill(m_on.begin(), m_on.end(), (char)1);
-        m_count = m_on.size();
+        std::fill(m_bits.begin(), m_bits.end(), ~0ull);
+        if (m_rows & 63) m_bits.back() = (1ull << (m_rows & 63)) - 1;
+        m_count = m_rows;
     }
-    bool Get(size_t i) const { return i < m_on.size() && m_on[i]; }
+    bool Get(size_t i) const { return i < m_rows && (m_bits[i >> 6] >> (i & 63) & 1); }
     void Set(size_t i, bool on)
     {
-        if (i >= m_on.size() || (m_on[i] != 0) == on) return;
-        m_on[i] = on;
+        if (i >= m_rows || Get(i) == on) return;
+        m_bits[i >> 6] ^= 1ull << (i & 63);
         if (on) m_count++;
         else m_count--;
     }
@@ -62,7 +67,7 @@ public:
     void Click(int row)
     {
         const ImGuiIO& io = ImGui::GetIO();
-        if (io.KeyShift && m_anchor >= 0 && m_anchor < (int)m_on.size())
+        if (io.KeyShift && m_anchor >= 0 && (size_t)m_anchor < m_rows)
         {
             const int anchor = m_anchor; // Clear() forgets it; the range keeps growing from the same row
             if (!io.KeyCtrl) Clear();
@@ -90,12 +95,14 @@ public:
     template <class F> void ForEach(F f) const
     {
         if (!m_count) return;
-        for (size_t i = 0, seen = 0; i < m_on.size() && seen < m_count; i++)
-            if (m_on[i]) f(i), seen++;
+        size_t seen = 0;
+        for (size_t w = 0; w < m_bits.size() && seen < m_count; w++)
+            for (uint64_t x = m_bits[w]; x; x &= x - 1, seen++) f(w * 64 + (size_t)std::countr_zero(x));
     }
 
 private:
-    std::vector<char> m_on;
+    std::vector<uint64_t> m_bits;
+    size_t m_rows = 0;
     size_t m_count = 0;
     int m_anchor = -1;
 };

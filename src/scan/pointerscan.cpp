@@ -247,6 +247,7 @@ void PointerScanner::Run(const Process* proc, PointerScanOptions o)
                 memcpy(&v, buf.data() + off, ptrSize); // little-endian; 4 or 8 bytes
                 if (InSpans(committed, v)) out.push_back({ v, c.base + off });
             }
+            out.shrink_to_fit(); // drop push_back growth slack before every chunk waits for the merge
         }
         m_done += c.size;
     });

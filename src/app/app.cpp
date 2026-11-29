@@ -889,6 +889,11 @@ void App::DrawScanner()
             snprintf(m_rangeEnd, sizeof(m_rangeEnd), "%llX", (unsigned long long)m_proc.MaxAddress());
         }
         ImGui::EndDisabled();
+
+        bool keepUndo = m_scanner.KeepUndo();
+        if (ImGui::Checkbox("Keep previous scan for Undo", &keepUndo)) m_scanner.SetKeepUndo(keepUndo);
+        ImGui::SetItemTooltip("Off: Next Scan frees the old results right away, roughly halving the memory a\n"
+                              "big scan holds, but Undo Scan is unavailable.");
     }
     ImGui::EndDisabled(); // !attached || busy
 
@@ -960,16 +965,14 @@ void App::DrawResults()
     }
     if (st.snapshot)
     {
-        uint64_t bytes = 0;
-        for (const auto& r : st.regions) bytes += r.data.size();
         ImGui::TextWrapped("Captured %s of memory (%llu candidate addresses) for an unknown initial value.",
-                           HumanSize(bytes).c_str(), (unsigned long long)st.snapshotCandidates);
+                           HumanSize(st.MemoryBytes()).c_str(), (unsigned long long)st.Count());
         ImGui::TextDisabled("Change the value in the target, then Next Scan with\nChanged / Unchanged / Increased / Decreased.");
         ImGui::End();
         return;
     }
 
-    const size_t count = st.addresses.size();
+    const size_t count = st.Count();
     const size_t vs = st.valueSize;
     m_resSel.Resize(count);
 
@@ -977,7 +980,7 @@ void App::DrawResults()
     auto addSelected = [&] {
         size_t added = 0;
         m_resSel.ForEach([&](size_t k) {
-            if (added++ < 5000) AddWatch(st.addresses[k], st.type, (int)vs);
+            if (added++ < 5000) AddWatch(st.Address(k), st.type, (int)vs);
         });
         if (added > 5000) Log("Added the first 5000 of " + std::to_string(added) + " selected results");
     };
@@ -985,7 +988,7 @@ void App::DrawResults()
         std::string text;
         size_t n = 0;
         m_resSel.ForEach([&](size_t k) {
-            if (n++ < 100000) text += ToHex(st.addresses[k]) + "\n";
+            if (n++ < 100000) text += ToHex(st.Address(k)) + "\n";
         });
         ImGui::SetClipboardText(text.c_str());
     };
@@ -998,6 +1001,8 @@ void App::DrawResults()
     // Toolbar: counts plus actions on the selection.
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%zu %s", count, count == 1 ? "result" : "results");
+    ImGui::SetItemTooltip("Results use %s of memory%s.", HumanSize(m_scanner.MemoryBytes()).c_str(),
+                          m_scanner.CanUndo() ? " (including the previous scan, kept for Undo)" : "");
     if (m_resSel.Count())
     {
         ImGui::SameLine();
@@ -1045,8 +1050,9 @@ void App::DrawResults()
         {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
             {
-                uint64_t a = st.addresses[i];
-                const uint8_t* prev = st.values.data() + (size_t)i * vs;
+                uint64_t a = 0;
+                const uint8_t* prev = nullptr;
+                if (!st.At((size_t)i, a, &prev)) continue;
                 bool ok = m_proc.ReadExact(a, cur.data(), vs);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -1181,7 +1187,7 @@ void App::DrawEditValuePopup()
             const ScanState& st = m_scanner.State();
             int fails = 0;
             m_resSel.ForEach([&](size_t k) {
-                if (k < st.addresses.size() && !m_proc.Write(st.addresses[k], pv.bytes.data(), pv.bytes.size())) fails++;
+                if (k < st.Count() && !m_proc.Write(st.Address(k), pv.bytes.data(), pv.bytes.size())) fails++;
             });
             if (fails) Log(std::to_string(fails) + " writes failed");
         }
