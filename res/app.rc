@@ -1,3 +1,8 @@
 // Application icon: shown in Explorer, the taskbar, Alt+Tab and the window's system menu.
 // Resource ID 1 is also what the window class loads (see main.cpp).
 1 ICON "app.ico"
+
+// The VEH debugger's agent DLL, so a release is a single exe (see VehTracer::InjectAgent). The
+// build puts veh_agent.dll in the output folder first and passes that folder to rc as an include path.
+// ID 101, type RCDATA (10): keep in sync with kAgentResource in vehtracer.cpp.
+101 RCDATA "veh_agent.dll"
