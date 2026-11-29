@@ -2,21 +2,20 @@
 //
 // You write up to two functions; both are optional:
 //
-//   void OnCall(int site, Regs* r)  runs every time one of your hook sites is reached, INSIDE the
-//                               target. `site` is which one (0 = the first in the window's list, 1 =
-//                               the second, ...), so you can hook several places in one function and
-//                               branch on `site`. r holds the register file at that point (at a
-//                               function entry, rcx/rdx/r8/r9 = args 1-4). Edit them to change the
-//                               registers; they are written back before the stolen code runs. Set
-//                               r->skipOriginal = true to skip the stolen instructions.
+//   void OnCall(int site, Regs* r)  runs every time hook site `site` is reached, INSIDE the target,
+//                               on whatever thread got there. r holds the registers at that point
+//                               (at a function entry: rcx/rdx/r8/r9 = integer args 1-4, xmm[0..3] =
+//                               float/double args 1-4). Edit them and they are written back before
+//                               the original code runs. Set r->skipOriginal = 1 to return to the
+//                               caller straight away instead (at a function entry, r->rax is then
+//                               the return value). A crash in OnCall is caught and reported; the
+//                               original code still runs.
 //
-//   void OnRun(const char* a)   runs once each time you press "Run" in the window, with whatever you
-//                               typed in the params box as `a`. Use it to call a hooked function
-//                               with custom arguments, poke memory, or print state.
+//   void OnRun(const char* a)   runs each time you press Run (F6), with the params box as `a`.
 //
-// Helpers available in both:  Print(fmt, ...) writes to the window's output; Read<T>(addr) /
-// Write<T>(addr, v) touch the target's own memory; OriginalAt(site) is the call-original address for
-// a site (Original == OriginalAt(0)), called through the Fn<> cast, e.g. Fn<int(int,int)>(Original)(2,3).
+// Helpers: Print(fmt, ...) writes to the window's output live, from any thread; Read<T>(addr) /
+// Write<T>(addr, v) touch the target's memory safely; OriginalAt(site) is the call-original address
+// of a site (Original == OriginalAt(0)), called through Fn<>: Fn<int(int, int)>(Original)(2, 3).
 //
 // This header is generated next to your code; you don't edit it.
 #pragma once
@@ -31,12 +30,21 @@
 
 namespace memhook
 {
+union Xmm
+{
+    uint64_t u;  // raw low 64 bits
+    double d;    // as a double argument / return
+    float f;     // as a float argument / return
+};
+
 struct Regs
 {
     uint64_t rax, rcx, rdx, rbx, rbp, rsi, rdi;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t rflags;
-    uint64_t skipOriginal; // set non-zero in OnCall to stop the original from running
+    uint64_t skipOriginal; // set non-zero to return to the caller instead of running the original
+    uint64_t rsp;          // read-only: rsp at the hook site ([rsp] = return address at an entry)
+    Xmm xmm[4];            // xmm0-3 low halves (float/double args 1-4; xmm0 = float return value)
 };
 
 inline cpphookipc::Block* g_block = nullptr;
@@ -48,20 +56,25 @@ inline uint64_t OriginalAt(int site)
 
 template <class Sig> inline Sig* Fn(uint64_t addr) { return reinterpret_cast<Sig*>(addr); }
 
-// Append text to the window's output buffer (thread-safe enough for this; last writer wins on race).
+// Appends to the window's output. Safe from any thread: a tiny spinlock guards the shared buffer.
 inline void Print(const char* fmt, ...)
 {
-    if (!g_block) return;
+    cpphookipc::Block* b = g_block;
+    if (!b) return;
     char line[2048];
     va_list ap; va_start(ap, fmt);
     int n = _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
     va_end(ap);
     if (n < 0) n = (int)strlen(line);
-    uint32_t off = g_block->outLen;
-    if (off + (uint32_t)n + 1 >= cpphookipc::kOutMax) return; // full; drop
-    memcpy(g_block->out + off, line, n);
-    g_block->out[off + n] = '\0';
-    g_block->outLen = off + n;
+    while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
+    uint32_t off = b->logLen;
+    if (off + (uint32_t)n <= cpphookipc::kLogMax)
+    {
+        memcpy(b->log + off, line, n);
+        b->logLen = off + n;
+    }
+    else b->logDropped += (uint32_t)n;
+    InterlockedExchange(&b->logLock, 0);
 }
 
 template <class T> inline T Read(uint64_t addr)
@@ -92,80 +105,98 @@ extern "C" void memhook_DefaultOnRun(const char*) {}
 
 namespace memhook
 {
-// Builds, at load time, a tiny executable thunk that a hook site jumps to: it snapshots the integer
-// registers into a Regs, calls OnCall(site, &regs), writes any edits back, then tail-jumps to
-// `trampoline` (which runs the stolen instructions and returns into the function). MSVC x64 has no
-// __declspec(naked), so the thunk is emitted as machine code here.
+inline volatile long g_crashed[cpphookipc::kMaxSites];
+
+static int CrashFilter(unsigned code, int site)
+{
+    if (InterlockedExchange(&g_crashed[site], 1) == 0)
+        Print("[site %d: exception 0x%08X in OnCall - your code was skipped, the original still ran. "
+              "Reported once per build.]\n", site, code);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// What every thunk calls: counts the hit and runs OnCall behind an exception guard.
+extern "C" inline void memhook_Dispatch(int site, Regs* r)
+{
+    if (g_block) InterlockedIncrement64(&g_block->hits[site]);
+    const Regs before = *r; // a crash undoes any edits made before it
+    __try { OnCall(site, r); }
+    __except (CrashFilter(GetExceptionCode(), site)) { *r = before; }
+}
+
+// Builds the executable thunk a hook site jumps to (MSVC x64 has no naked functions, so it is machine
+// code). It: keeps a frame in rbp and aligns rsp to 16 (sites can be mid-function); saves the GP
+// registers, flags and xmm0-5 (OnCall may clobber the volatile ones); calls Dispatch(site, &regs);
+// writes back the edited registers; then either tail-jumps to `trampoline` (stolen code + jump back)
+// or, with skipOriginal, returns to the caller. Flags are restored last so nothing clobbers them.
 inline void* BuildThunk(int site, uint64_t trampoline)
 {
-    if ((void*)&OnCall == (void*)&memhook_DefaultOnCall) return nullptr;
+    if ((void*)&OnCall == (void*)&memhook_DefaultOnCall || !trampoline) return nullptr;
 
-    std::vector<uint8_t>* b = new std::vector<uint8_t>();
-    auto emit = [&](std::initializer_list<uint8_t> xs) { for (uint8_t x : xs) b->push_back(x); };
-    auto imm32 = [&](uint32_t v) { for (int i = 0; i < 4; i++) b->push_back((uint8_t)(v >> (8 * i))); };
-    auto imm64 = [&](uint64_t v) { for (int i = 0; i < 8; i++) b->push_back((uint8_t)(v >> (8 * i))); };
-    // mov [rsp+disp], reg (opc 0x89) or mov reg,[rsp+disp] (opc 0x8B); reg 0..15
-    auto rspOp = [&](uint8_t opc, int reg, int disp) {
-        uint8_t rex = 0x48 | (reg >= 8 ? 0x04 : 0x00);
-        b->push_back(rex); b->push_back(opc);
-        if (disp >= -128 && disp <= 127) { b->push_back(0x44 | ((reg & 7) << 3)); b->push_back(0x24); b->push_back((uint8_t)(int8_t)disp); }
-        else { b->push_back(0x84 | ((reg & 7) << 3)); b->push_back(0x24); imm32((uint32_t)disp); }
-    };
-    auto store = [&](int reg, int disp) { rspOp(0x89, reg, disp); };
-    auto load = [&](int reg, int disp) { rspOp(0x8B, reg, disp); };
+    std::vector<uint8_t> b;
+    auto emit = [&](std::initializer_list<uint8_t> xs) { for (uint8_t x : xs) b.push_back(x); };
+    auto imm32 = [&](uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); };
+    auto imm64 = [&](uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); };
+    // [rsp+disp32] operand with `reg` in the modrm reg field
+    auto rspMem = [&](int reg, int disp) { b.push_back((uint8_t)(0x84 | ((reg & 7) << 3))); b.push_back(0x24); imm32((uint32_t)disp); };
+    auto store = [&](int reg, int disp) { b.push_back((uint8_t)(0x48 | (reg >= 8 ? 4 : 0))); b.push_back(0x89); rspMem(reg, disp); };
+    auto load = [&](int reg, int disp) { b.push_back((uint8_t)(0x48 | (reg >= 8 ? 4 : 0))); b.push_back(0x8B); rspMem(reg, disp); };
+    auto xmmSave = [&](int x, int disp) { emit({ 0x0F, 0x11 }); rspMem(x, disp); };        // movups [rsp+d], xmmX
+    auto xmmLoad = [&](int x, int disp) { emit({ 0x0F, 0x10 }); rspMem(x, disp); };        // movups xmmX, [rsp+d]
+    auto xmmLow = [&](int x, int disp) { emit({ 0x66, 0x0F, 0xD6 }); rspMem(x, disp); };   // movq [rsp+d], xmmX
 
-    const int R = 0x20; // Regs sits above the 0x20-byte shadow area
-    // Frame = shadow(0x20) + sizeof(Regs)(0x88) rounded up so that, given rsp%16==8 at entry, rsp is
-    // 16-aligned at the `call OnCall`. 0xB8 % 16 == 8 satisfies that and leaves the struct room.
-    const int frame = 0xB8;
-    // offsets inside Regs (matches the struct order above)
-    enum { O_rax = 0, O_rcx = 8, O_rdx = 16, O_rbx = 24, O_rbp = 32, O_rsi = 40, O_rdi = 48,
-           O_r8 = 56, O_r9 = 64, O_r10 = 72, O_r11 = 80, O_r12 = 88, O_r13 = 96, O_r14 = 104,
-           O_r15 = 112, O_flags = 120, O_skip = 128 };
-    // reg indices
     enum { rax = 0, rcx = 1, rdx = 2, rbx = 3, rbp = 5, rsi = 6, rdi = 7,
            r8 = 8, r9 = 9, r10 = 10, r11 = 11, r12 = 12, r13 = 13, r14 = 14, r15 = 15 };
+    // Frame: [0,0x20) shadow space | Regs at R (0xB0 bytes) | xmm0-5 save area at X | total 0x130.
+    const int R = 0x20, X = R + 0xB0, frame = 0x130;
+    auto reg = [&](int i) { return R + i * 8; }; // Regs slot i (struct order)
+    const int O_flags = reg(15), O_skip = reg(16), O_rsp = reg(17), O_xmm = reg(18);
+    const int gpr[] = { rax, rcx, rdx, rbx, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15 };
 
-    emit({ 0x48, 0x81, 0xEC }); imm32(frame);                 // sub rsp, 0xA0
-    store(rax, R + O_rax);
-    emit({ 0x9C });                                           // pushfq
-    emit({ 0x58 });                                           // pop rax
-    store(rax, R + O_flags);                                  // flags saved (rax already saved)
-    store(rcx, R + O_rcx); store(rdx, R + O_rdx); store(rbx, R + O_rbx);
-    store(rbp, R + O_rbp); store(rsi, R + O_rsi); store(rdi, R + O_rdi);
-    store(r8, R + O_r8); store(r9, R + O_r9); store(r10, R + O_r10); store(r11, R + O_r11);
-    store(r12, R + O_r12); store(r13, R + O_r13); store(r14, R + O_r14); store(r15, R + O_r15);
-    // skipOriginal = 0
-    emit({ 0x48, 0xC7, 0x84, 0x24 }); imm32(R + O_skip); imm32(0); // mov qword [rsp+R+128], 0
+    emit({ 0x55 });                                    // push rbp
+    emit({ 0x48, 0x89, 0xE5 });                        // mov rbp, rsp
+    emit({ 0x48, 0x83, 0xE4, 0xF0 });                  // and rsp, -16
+    emit({ 0x48, 0x81, 0xEC }); imm32(frame);          // sub rsp, frame
+    for (int i = 0; i < 15; i++) if (gpr[i] != rbp) store(gpr[i], reg(i));
+    emit({ 0x48, 0x8B, 0x45, 0x00 }); store(rax, reg(4));   // regs.rbp = saved rbp ([rbp])
+    emit({ 0x48, 0x8D, 0x45, 0x08 }); store(rax, O_rsp);    // regs.rsp = rbp + 8 (rsp at the site)
+    emit({ 0x9C, 0x58 }); store(rax, O_flags);         // pushfq; pop rax
+    emit({ 0x48, 0xC7 }); rspMem(0, O_skip); imm32(0); // skipOriginal = 0
+    for (int x = 0; x < 6; x++) xmmSave(x, X + x * 16);
+    for (int x = 0; x < 4; x++) xmmLow(x, O_xmm + x * 8);
 
-    emit({ 0xB9 }); imm32((uint32_t)site);                    // mov ecx, site        (arg1)
-    emit({ 0x48, 0x8D, 0x54, 0x24, (uint8_t)R });             // lea rdx, [rsp+0x20]  (arg2 = &Regs)
-    emit({ 0x48, 0xB8 }); imm64((uint64_t)&OnCall);           // movabs rax, OnCall
-    emit({ 0xFF, 0xD0 });                                     // call rax
+    emit({ 0xB9 }); imm32((uint32_t)site);             // mov ecx, site
+    emit({ 0x48, 0x8D, 0x54, 0x24, (uint8_t)R });      // lea rdx, [rsp+R]
+    emit({ 0x48, 0xB8 }); imm64((uint64_t)&memhook_Dispatch);
+    emit({ 0xFF, 0xD0 });                              // call rax
 
-    // reload flags, then the GP file (rax last)
-    load(rax, R + O_flags); emit({ 0x50, 0x9D });             // mov rax,[flags]; push rax; popfq
-    load(rcx, R + O_rcx); load(rdx, R + O_rdx); load(rbx, R + O_rbx);
-    load(rbp, R + O_rbp); load(rsi, R + O_rsi); load(rdi, R + O_rdi);
-    load(r8, R + O_r8); load(r9, R + O_r9); load(r10, R + O_r10); load(r11, R + O_r11);
-    load(r12, R + O_r12); load(r13, R + O_r13); load(r14, R + O_r14); load(r15, R + O_r15);
+    // xmm0-3 low halves may have been edited: merge them into the save area, then reload xmm0-5.
+    for (int x = 0; x < 4; x++) { load(rax, O_xmm + x * 8); store(rax, X + x * 16); }
+    for (int x = 0; x < 6; x++) xmmLoad(x, X + x * 16);
+    load(rax, reg(4)); emit({ 0x48, 0x89, 0x45, 0x00 }); // [rbp] = regs.rbp (popped back below)
+    for (int i = 1; i < 15; i++) if (gpr[i] != rbp) load(gpr[i], reg(i));
 
-    // if skipOriginal != 0, pop our frame and return to the caller instead of running the original.
-    emit({ 0x48, 0x83, 0xBC, 0x24 }); imm32(R + O_skip); emit({ 0x00 }); // cmp qword [rsp+R+128], 0
-    emit({ 0x74, 0x0D });                                     // je +13 -> Original path (skip the ret block)
-    load(rax, R + O_rax);                                     // 5 bytes: restore rax
-    emit({ 0x48, 0x81, 0xC4 }); imm32(frame);                 // 7 bytes: add rsp,0xA0
-    emit({ 0xC3 });                                           // 1 byte: ret  (skipOriginal path)
+    // Decide before touching flags: cmp changes them, mov/push/pop/jmp/ret do not.
+    emit({ 0x48, 0x83, 0xBC, 0x24 }); imm32(O_skip); emit({ 0x00 }); // cmp qword [rsp+skip], 0
+    emit({ 0x0F, 0x85 }); size_t jSkip = b.size(); imm32(0);         // jne skip
+    auto tail = [&]() {
+        load(rax, O_flags); emit({ 0x50, 0x9D });      // mov rax,[flags]; push rax; popfq
+        load(rax, reg(0));                             // mov rax, regs.rax
+        emit({ 0x48, 0x89, 0xEC, 0x5D });              // mov rsp, rbp; pop rbp
+    };
+    tail();
+    emit({ 0xFF, 0x25 }); imm32(0); imm64(trampoline); // jmp [rip+0] -> original
+    uint32_t rel = (uint32_t)(b.size() - (jSkip + 4));
+    memcpy(&b[jSkip], &rel, 4);
+    tail();
+    emit({ 0xC3 });                                    // ret (skipOriginal)
 
-    // Original path:
-    load(rax, R + O_rax);                                     // restore rax
-    emit({ 0x48, 0x81, 0xC4 }); imm32(frame);                 // add rsp, 0xA0
-    emit({ 0xFF, 0x25 }); imm32(0); imm64(trampoline);        // jmp [rip+0]; dq trampoline
-
-    void* mem = VirtualAlloc(nullptr, b->size(), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!mem) { delete b; return nullptr; }
-    memcpy(mem, b->data(), b->size());
-    delete b;
+    void* mem = VirtualAlloc(nullptr, b.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return nullptr;
+    memcpy(mem, b.data(), b.size());
+    DWORD old;
+    VirtualProtect(mem, b.size(), PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), mem, b.size());
     return mem;
 }
 
@@ -183,11 +214,14 @@ inline DWORD WINAPI Worker(LPVOID)
     g_block = blk;
     Original = blk->trampolines[0];
 
-    // One thunk per hook site, each passing its own `site` index and jumping to its trampoline.
+    // One thunk per used slot, each passing its own `site` index and jumping to its trampoline.
     uint32_t sites = blk->siteCount;
     if (sites > kMaxSites) sites = kMaxSites;
     for (uint32_t i = 0; i < kMaxSites; i++)
+    {
+        blk->hits[i] = 0;
         blk->onCallThunks[i] = (i < sites) ? (uint64_t)BuildThunk((int)i, blk->trampolines[i]) : 0;
+    }
     // Claim this load. A newer build bumps loadGen again, which retires us so only one worker runs.
     uint32_t myGen = (uint32_t)InterlockedIncrement((volatile LONG*)&blk->loadGen);
     blk->ready = 1;
@@ -199,11 +233,9 @@ inline DWORD WINAPI Worker(LPVOID)
         if (g != seen)
         {
             seen = g;
-            blk->outLen = 0;
-            blk->out[0] = '\0';
             Original = blk->trampolines[0];
             __try { OnRun(blk->args); }
-            __except (EXCEPTION_EXECUTE_HANDLER) { Print("\n[run crashed: exception in your code]"); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { Print("[OnRun crashed: exception 0x%08X]\n", GetExceptionCode()); }
             blk->runAck = g;
         }
         Sleep(5);

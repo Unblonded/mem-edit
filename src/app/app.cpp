@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <string_view>
 
 namespace
 {
@@ -200,6 +201,8 @@ void App::Detach()
     m_veh.Shutdown();
     m_cpp.Detach();
     m_cppSites.clear();
+    m_cppAppliedSites.clear();
+    m_cppRunPending = false;
     m_patches.clear();
     // Undo detours and free their caves while we still have the handle.
     if (m_proc.IsOpen() && m_proc.IsAlive())
@@ -337,6 +340,7 @@ void App::Frame()
     if (m_showDecompile) DrawDecompile();
     if (m_showCalc) DrawCalculator();
     if (m_showOpcodes) DrawOpcodes();
+    CppPoll();
     if (m_showCppHook) DrawCppHooks();
     if (m_showPtrScan) DrawPointerScan();
     if (m_showAob) DrawAobScan();
@@ -2665,25 +2669,25 @@ std::string App::CppStarter() const
         "#include \"memhook.h\"\n"
         "using namespace memhook;\n"
         "\n"
-        "// Runs each time a hook site is reached, inside the target. `site` is which one (0 = the\n"
-        "// first in the list below, 1 = the second, ...). rcx/rdx/r8/r9 are the first four args at a\n"
-        "// function entry; mid-function they are whatever is live there.\n"
+        "// F5 = compile & hot-swap into the target, F6 = Run. Print() output appears below, live.\n"
+        "\n"
+        "// Runs every time a hook site is hit, inside the target, on the thread that hit it.\n"
+        "// `site` is the number shown next to it in the list above (numbers never shift).\n"
+        "// At a function entry: r->rcx/rdx/r8/r9 = integer args 1-4, r->xmm[0..3].f/.d = float args.\n"
         "void OnCall(int site, Regs* r) {\n"
         "    switch (site) {\n"
         "    case 0:\n"
-        "        Print(\"site 0: arg1=%llu arg2=%llu\\n\", r->rcx, r->rdx);\n"
-        "        // r->rcx = 999;          // change a register before the stolen code runs\n"
-        "        // r->skipOriginal = 1;   // or skip the stolen instructions entirely\n"
+        "        Print(\"site 0: arg1=%lld arg2=%lld\\n\", r->rcx, r->rdx);\n"
+        "        // r->rcx = 999;                         // change an argument\n"
+        "        // r->rax = 1; r->skipOriginal = 1;      // don't run the function; return 1\n"
         "        break;\n"
-        "    // case 1:                    // a second hook site\n"
-        "    //     break;\n"
         "    }\n"
         "}\n"
         "\n"
-        "// Runs when you press Run, with the Params box passed as `args`.\n"
+        "// Runs when you press Run (F6), with the params box as `args`.\n"
         "void OnRun(const char* args) {\n"
         "    Print(\"Run with: %s\\n\", args);\n"
-        "    // Call the real function yourself with custom parameters:\n"
+        "    // Call the real function yourself:\n"
         "    // auto fn = Fn<long long(long long, long long)>(Original);\n"
         "    // Print(\"result = %lld\\n\", fn(2, 3));\n"
         "}\n";
@@ -2720,13 +2724,14 @@ std::string App::CppTemplateFor(uint64_t entry) const
     return "#include \"memhook.h\"\n"
            "using namespace memhook;\n\n" +
            ref +
-           "// `site` is which hook site fired (0 = first in the list). rcx/rdx/r8/r9 = first four args.\n"
+           "// F5 = compile & hot-swap, F6 = Run. `site` = the number in the hook site list.\n"
+           "// rcx/rdx/r8/r9 = integer args 1-4, xmm[0..3].f/.d = float args 1-4.\n"
            "void OnCall(int site, Regs* r) {\n"
            "    switch (site) {\n"
            "    case 0:\n"
-           "        // Reproduce or tweak the behaviour above. Edit r->rcx etc., or:\n"
-           "        // auto orig = Fn<long long(long long, long long)>(OriginalAt(site));\n"
-           "        // r->skipOriginal = 1;   // skip the stolen instructions\n"
+           "        Print(\"hit: rcx=%llx rdx=%llx\\n\", r->rcx, r->rdx);\n"
+           "        // r->rcx = 0;                        // change an argument\n"
+           "        // r->rax = 0; r->skipOriginal = 1;   // skip the function, return 0\n"
            "        break;\n"
            "    }\n"
            "}\n\n"
@@ -2734,12 +2739,117 @@ std::string App::CppTemplateFor(uint64_t entry) const
            "}\n";
 }
 
+namespace
+{
+// The editor's contents are kept here between sessions (next to the layout .ini).
+const char* kCppSourceFile = "x90_hooks.cpp";
+}
+
+void App::CppSaveSource()
+{
+    std::ofstream f(kCppSourceFile, std::ios::binary | std::ios::trunc);
+    if (f) f.write(m_cppSource.data(), (std::streamsize)m_cppSource.size());
+    m_cppSaveAt = 0;
+}
+
+void App::CppApply()
+{
+    if (m_cpp.Busy() || !m_proc.IsOpen()) return;
+    std::vector<uint64_t> tramps(m_cppSites.size(), 0);
+    for (size_t i = 0; i < m_cppSites.size(); i++)
+    {
+        const Detour* d = m_cppSites[i] ? m_detours.Find(m_cppSites[i]) : nullptr;
+        if (d && d->cave) tramps[i] = d->cave + 16; // 16-byte dispatch; the trampoline follows
+    }
+    std::string err;
+    if (!m_cpp.StartApply(m_proc, tramps, m_cppSource, err))
+    {
+        m_cppLog += "[" + err + "]\n";
+        m_cppScrollLog = true;
+        return;
+    }
+    m_cppBuildSites = m_cppSites;
+    m_cppBuildSource = m_cppSource;
+    m_cppErrorLine = 0;
+    CppSaveSource();
+}
+
+void App::CppRun()
+{
+    std::string err;
+    if (m_cpp.StartRun(m_cppRunArgs, err)) m_cppRunPending = true;
+    else
+    {
+        m_cppLog += "[" + err + "]\n";
+        m_cppScrollLog = true;
+    }
+}
+
+void App::CppPoll()
+{
+    bool ok = false;
+    std::string log;
+    std::vector<uint64_t> thunks;
+    if (m_cpp.FinishApply(ok, log, thunks))
+    {
+        if (ok)
+        {
+            // Point each site at its new OnCall thunk; a slot without one runs the original unchanged.
+            int armed = 0;
+            for (size_t i = 0; i < m_cppBuildSites.size(); i++)
+            {
+                const uint64_t e = m_cppBuildSites[i];
+                const Detour* d = e ? m_detours.Find(e) : nullptr;
+                if (!d) continue;
+                const uint64_t thunk = i < thunks.size() ? thunks[i] : 0;
+                m_detours.SetHookTarget(m_proc, e, thunk ? thunk : d->cave + 16);
+                if (thunk) armed++;
+            }
+            m_cppAppliedSites = m_cppBuildSites;
+            m_cppAppliedSource = m_cppBuildSource;
+            if (!log.empty()) m_cppLog += log; // warnings
+            m_cppLog += "[build " + std::to_string(m_cpp.LoadGen()) + " is live" +
+                        (armed ? ", OnCall on " + std::to_string(armed) + (armed == 1 ? " site" : " sites") : std::string()) +
+                        "]\n";
+            Log("C++ hook build " + std::to_string(m_cpp.LoadGen()) + " applied.");
+        }
+        else
+        {
+            m_cppErrorLine = CppHook::FirstErrorLine(log);
+            m_cppScrollToError = m_cppErrorLine > 0;
+            m_cppLog += log + "[build failed]\n";
+            Log("C++ hook build failed.");
+        }
+        m_cppScrollLog = true;
+    }
+    if (m_cpp.Attached())
+    {
+        const size_t before = m_cppLog.size();
+        m_cpp.DrainOutput(m_cppLog);
+        if (m_cppLog.size() != before) m_cppScrollLog = true;
+    }
+    if (m_cppRunPending && !m_cpp.Running()) m_cppRunPending = false;
+    // Keep the output bounded: a chatty OnCall can print thousands of lines a second.
+    if (m_cppLog.size() > (512u << 10))
+    {
+        size_t cut = m_cppLog.find('\n', m_cppLog.size() - (384u << 10));
+        m_cppLog.erase(0, cut == std::string::npos ? m_cppLog.size() - (384u << 10) : cut + 1);
+    }
+    if (m_cppSaveAt != 0 && ImGui::GetTime() >= m_cppSaveAt) CppSaveSource();
+}
+
 void App::DrawCppHooks()
 {
-    if (!m_cppInit) { m_cppSource = CppStarter(); m_cppInit = true; }
+    if (!m_cppInit)
+    {
+        std::ifstream f(kCppSourceFile, std::ios::binary);
+        if (f) m_cppSource.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (m_cppSource.empty()) m_cppSource = CppStarter();
+        m_cppInit = true;
+    }
 
     Glass::PrepareWindow(kWinCppHook);
-    ImGui::SetNextWindowSize(ImVec2(680, 620), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(Px(720), Px(680)), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin(kWinCppHook, &m_showCppHook)) { ImGui::End(); return; }
 
     if (!m_proc.IsOpen())
@@ -2753,28 +2863,83 @@ void App::DrawCppHooks()
     if (!m_cpp.Available(whyNot))
         ImGui::TextColored(kColErr, ICON_WARNING "  %s", whyNot.c_str());
 
-    // Drop sites whose detour was removed elsewhere, so the list stays truthful.
-    for (size_t i = 0; i < m_cppSites.size();)
+    // A site whose detour was removed elsewhere frees its slot (other slots keep their numbers).
+    for (auto& e : m_cppSites)
+        if (e && !m_detours.Find(e)) e = 0;
+    while (!m_cppSites.empty() && !m_cppSites.back()) m_cppSites.pop_back();
+
+    const bool busy = m_cpp.Busy();
+    const bool loaded = m_cpp.Loaded() && m_cpp.LoadGen() > 0;
+    const bool dirty = loaded && (m_cppSource != m_cppAppliedSource || m_cppSites != m_cppAppliedSites);
+
+    // Shortcuts while this window (or the editor in it) has focus.
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
     {
-        if (!m_detours.Find(m_cppSites[i])) m_cppSites.erase(m_cppSites.begin() + i);
-        else i++;
+        if (ImGui::IsKeyPressed(ImGuiKey_F5, false) || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) CppApply();
+        if (ImGui::IsKeyPressed(ImGuiKey_F6, false) && loaded && !busy) CppRun();
     }
 
-    // --- Hook sites: add an address, each becomes a `site` index passed to OnCall ---
+    // --- Toolbar: build, run, status ---
+    ImGui::BeginDisabled(busy);
+    if (Glass::AccentButton(ICON_REFRESH "  Compile & Apply")) CppApply();
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Compile the code and hot-swap it into the target (F5 or Ctrl+S).");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!loaded || busy || m_cppRunPending);
+    if (ImGui::Button(ICON_PLAY "  Run")) CppRun();
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Call OnRun once with the params on the right (F6).");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(Px(200));
+    ImGui::InputTextWithHint("##cppargs", "params for OnRun", m_cppRunArgs, sizeof(m_cppRunArgs));
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    if (busy)
+    {
+        static const char* dots[] = { "", ".", "..", "..." };
+        ImGui::TextColored(kColAccent, "%s%s", m_cpp.Stage(), dots[(int)(ImGui::GetTime() * 3) % 4]);
+    }
+    else if (m_cppRunPending) ImGui::TextColored(kColAccent, ICON_PLAY "  OnRun running...");
+    else if (m_cppErrorLine) ImGui::TextColored(kColErr, ICON_WARNING "  Error on line %d", m_cppErrorLine);
+    else if (dirty) ImGui::TextColored(kColChanged, ICON_EDIT "  Edited - F5 to apply");
+    else if (loaded) ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  Build %u live", m_cpp.LoadGen());
+    else ImGui::TextDisabled("Not built yet");
+
+    // --- Hook sites ---
+    ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Hook site");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(260);
+    ImGui::SetNextItemWidth(Px(240));
     bool addEnter = ImGui::InputTextWithHint("##cppentry", "address or module.exe+1F0", m_cppEntry, sizeof(m_cppEntry),
                                              ImGuiInputTextFlags_EnterReturnsTrue);
     uint64_t entry = 0;
     bool haveEntry = EvaluateAddress(m_proc, m_cppEntry, entry);
+    size_t freeSlot = 0;
+    while (freeSlot < m_cppSites.size() && m_cppSites[freeSlot]) freeSlot++;
+    const bool roomForSite = freeSlot < cpphookipc::kMaxSites;
     ImGui::SameLine();
-    ImGui::BeginDisabled(!haveEntry || m_cppSites.size() >= 16);
-    bool addSite = Glass::AccentButton(ICON_ADD "  Add hook site") || (addEnter && haveEntry);
+    ImGui::BeginDisabled(!haveEntry || !roomForSite);
+    bool addSite = ImGui::Button(ICON_ADD "  Add site") || (addEnter && haveEntry);
     ImGui::EndDisabled();
-    if (addSite && haveEntry)
+    ImGui::SameLine();
+    uint64_t templateFrom = 0;
+    for (uint64_t e : m_cppSites) if (e) { templateFrom = e; break; }
+    if (!templateFrom && haveEntry) templateFrom = entry;
+    ImGui::BeginDisabled(templateFrom == 0);
+    if (ImGui::Button(ICON_CODE "  Template"))
     {
-        if (m_detours.Find(entry)) m_cppLog = "That address is already hooked.";
+        m_cppSource = CppTemplateFor(templateFrom);
+        m_cppSaveAt = ImGui::GetTime() + 1.0;
+    }
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Replace the editor with a starter that includes the first site's function\n"
+                          "decompiled to pseudo-C, for reference.");
+    ImGui::SameLine();
+    ImGui::Checkbox("Highlight", &m_cppHighlight);
+
+    if (addSite && haveEntry && roomForSite)
+    {
+        if (m_detours.Find(entry)) m_cppLog += "[" + m_proc.Symbolize(entry) + " is already hooked]\n";
         else
         {
             std::string err;
@@ -2782,91 +2947,116 @@ void App::DrawCppHooks()
             if (m_detours.InstallHook(m_proc, entry, 0, tramp, err))
             {
                 m_cpp.Attach(m_proc, err);
-                if (m_cppSites.empty() && (m_cppSource.empty() || m_cppSource == CppStarter()))
-                    m_cppSource = CppTemplateFor(entry);   // seed from the first site's function
-                m_cppSites.push_back(entry);
-                m_cppLog = "Hooked site " + std::to_string(m_cppSites.size() - 1) + " at " +
-                           m_proc.Symbolize(entry) + ". Compile & Apply to run your code.";
-                Log("C++ hook site added at " + m_proc.Symbolize(entry));
+                bool none = true;
+                for (uint64_t e : m_cppSites) if (e) none = false;
+                if (none && (m_cppSource.empty() || m_cppSource == CppStarter()))
+                    m_cppSource = CppTemplateFor(entry); // seed from the first site's function
+                if (freeSlot == m_cppSites.size()) m_cppSites.push_back(entry);
+                else m_cppSites[freeSlot] = entry;
+                m_cppLog += "[site " + std::to_string(freeSlot) + " = " + m_proc.Symbolize(entry) +
+                            " (runs the original until you apply a build with OnCall)]\n";
+                Log("C++ hook site " + std::to_string(freeSlot) + " added at " + m_proc.Symbolize(entry));
             }
-            else { m_cppLog = err; Log("C++ hook failed: " + err); }
+            else
+            {
+                m_cppLog += "[" + err + "]\n";
+                Log("C++ hook failed: " + err);
+            }
         }
+        m_cppScrollLog = true;
     }
 
-    if (m_cppSites.empty())
-        ImGui::TextDisabled("No hook sites - you can still write OnRun and press Run without hooking.");
+    bool anySite = false;
     for (size_t i = 0; i < m_cppSites.size(); i++)
     {
+        if (!m_cppSites[i]) continue;
+        anySite = true;
         ImGui::PushID((int)i);
-        ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  site %d:", (int)i);
+        const bool live = i < m_cppAppliedSites.size() && m_cppAppliedSites[i] == m_cppSites[i] && loaded;
+        ImGui::TextColored(live ? kColOk : kColChanged, ICON_SHIELD_FILL "  site %d", (int)i);
         ImGui::SameLine();
+        if (m_mono) ImGui::PushFont(m_mono);
         ImGui::TextUnformatted(m_proc.Symbolize(m_cppSites[i]).c_str());
+        if (m_mono) ImGui::PopFont();
+        ImGui::SameLine();
+        if (live) ImGui::TextDisabled("%lld hits", (long long)m_cpp.Hits((int)i));
+        else ImGui::TextDisabled("not in the running build");
         ImGui::SameLine();
         if (ImGui::SmallButton(ICON_DELETE "##rm"))
         {
             m_detours.Remove(m_proc, m_cppSites[i]);
-            Log("Removed C++ hook site at " + m_proc.Symbolize(m_cppSites[i]));
-            m_cppSites.erase(m_cppSites.begin() + i);
-            ImGui::PopID();
-            break;
+            Log("Removed C++ hook site " + std::to_string(i) + " at " + m_proc.Symbolize(m_cppSites[i]));
+            m_cppSites[i] = 0;
         }
+        ImGui::SetItemTooltip("Unhook this site (the original code is restored).");
         ImGui::PopID();
     }
-
-    // Pull a function in as a starting point, and toggle colouring.
-    uint64_t templateFrom = !m_cppSites.empty() ? m_cppSites[0] : (haveEntry ? entry : 0);
-    ImGui::BeginDisabled(templateFrom == 0);
-    if (ImGui::Button(ICON_CODE "  Load original as template"))
-        m_cppSource = CppTemplateFor(templateFrom);
-    ImGui::EndDisabled();
-    ImGui::SetItemTooltip("Replaces the editor with the first site's function decompiled to pseudo-C.");
-    ImGui::SameLine();
-    ImGui::Checkbox("Syntax highlight", &m_cppHighlight);
+    if (!anySite)
+        ImGui::TextDisabled("No hook sites yet. You can still write OnRun and press Run without hooking anything.");
 
     ImGui::Separator();
 
-    // --- Code editor ---
-    float footer = ImGui::GetFrameHeightWithSpacing() * 2 + 150;
-    float editH = ImGui::GetContentRegionAvail().y - footer;
-    if (editH < 80) editH = 80;
+    // --- Editor (top) and output (bottom) ---
+    const float outH = Px(150);
+    float editH = ImGui::GetContentRegionAvail().y - outH - ImGui::GetFrameHeightWithSpacing();
+    if (editH < Px(100)) editH = Px(100);
+    bool edited;
     if (m_cppHighlight && m_mono)
-    {
-        Glass::CodeEditor("##cppeditor", m_cppSource, ImVec2(-FLT_MIN, editH), 0, m_mono);
-    }
+        edited = Glass::CodeEditor("##cppeditor", m_cppSource, ImVec2(-FLT_MIN, editH), 0, m_mono, m_cppErrorLine,
+                                   m_cppScrollToError);
     else
     {
         if (m_mono) ImGui::PushFont(m_mono);
-        ImGui::InputTextMultiline("##cppsrc", &m_cppSource, ImVec2(-FLT_MIN, editH),
-                                  ImGuiInputTextFlags_AllowTabInput);
+        edited = ImGui::InputTextMultiline("##cppsrc", &m_cppSource, ImVec2(-FLT_MIN, editH),
+                                           ImGuiInputTextFlags_AllowTabInput);
         if (m_mono) ImGui::PopFont();
     }
+    m_cppScrollToError = false;
+    if (edited) m_cppSaveAt = ImGui::GetTime() + 1.0;
 
-    // --- Actions ---
-    if (Glass::AccentButton(ICON_REFRESH "  Compile & Apply"))
-    {
-        std::string log;
-        bool ok = m_cpp.Apply(m_proc, m_detours, m_cppSites, m_cppSource, log);
-        m_cppLog = log;
-        Log(ok ? "C++ build applied." : "C++ build failed.");
-    }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240);
-    ImGui::InputTextWithHint("##cppargs", "params for OnRun", m_cppRunArgs, sizeof(m_cppRunArgs));
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_PLAY "  Run"))
-    {
-        std::string out, err;
-        if (m_cpp.Run(m_cppRunArgs, out, err)) m_cppLog = out.empty() ? "(no output)" : out;
-        else m_cppLog = err;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_DELETE "  Clear output")) m_cppLog.clear();
-
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Output");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Clear")) m_cppLog.clear();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(m_cppLog.c_str());
+
+    ImGui::BeginChild("##cppout", ImVec2(-FLT_MIN, -FLT_MIN), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     if (m_mono) ImGui::PushFont(m_mono);
-    ImGui::InputTextMultiline("##cpplog", &m_cppLog, ImVec2(-FLT_MIN, -FLT_MIN),
-                              ImGuiInputTextFlags_ReadOnly);
+    // Split once per frame into line offsets; the clipper only draws what is visible.
+    static std::vector<std::pair<size_t, size_t>> lines;
+    lines.clear();
+    for (size_t s = 0; s < m_cppLog.size();)
+    {
+        size_t nl = m_cppLog.find('\n', s);
+        size_t e = nl == std::string::npos ? m_cppLog.size() : nl;
+        lines.push_back({ s, e });
+        s = e + 1;
+    }
+    ImGuiListClipper clip;
+    clip.Begin((int)lines.size());
+    while (clip.Step())
+        for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++)
+        {
+            const char* b = m_cppLog.c_str() + lines[i].first;
+            const char* e = m_cppLog.c_str() + lines[i].second;
+            const std::string_view v(b, e - b);
+            ImVec4 col = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            if (v.find("error") != std::string_view::npos || v.find("[build failed]") != std::string_view::npos)
+                col = kColErr;
+            else if (v.find("warning") != std::string_view::npos) col = kColChanged;
+            else if (!v.empty() && v[0] == '[') col = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+            ImGui::PushStyleColor(ImGuiCol_Text, col);
+            ImGui::TextUnformatted(b, e);
+            ImGui::PopStyleColor();
+        }
+    if (m_cppScrollLog)
+    {
+        ImGui::SetScrollHereY(1.0f);
+        m_cppScrollLog = false;
+    }
     if (m_mono) ImGui::PopFont();
+    ImGui::EndChild();
 
     ImGui::End();
 }

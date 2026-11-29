@@ -204,7 +204,20 @@ private:
     CppHook m_cpp;
     bool m_showCppHook = false;
     char m_cppEntry[256] = "";            // address/expression to add as a hook site
-    std::vector<uint64_t> m_cppSites;     // the entries we hooked, in order (site index = position)
+    std::vector<uint64_t> m_cppSites;     // slot i = the entry hooked as `site` i (0 = free slot); slots never shift
+    std::vector<uint64_t> m_cppAppliedSites; // m_cppSites as of the build that is running
+    std::string m_cppAppliedSource;        // the source of the build that is running
+    int m_cppErrorLine = 0;               // first compile error's line, marked in the editor
+    bool m_cppScrollToError = false;
+    bool m_cppScrollLog = false;           // new output arrived: keep the output pinned to the bottom
+    bool m_cppRunPending = false;          // Run pressed; waiting for OnRun to finish
+    double m_cppSaveAt = 0;                // when to write the editor to disk (debounced), 0 = saved
+    void CppApply();                       // start Compile & Apply
+    void CppRun();
+    void CppSaveSource();
+    void CppPoll();                        // every frame: collect build results and live output
+    std::vector<uint64_t> m_cppBuildSites; // what the in-flight build was started with
+    std::string m_cppBuildSource;
     std::string m_cppSource;              // the code editor contents
     std::string m_cppLog;             // build + run output
     char m_cppRunArgs[512] = "";      // params passed to OnRun

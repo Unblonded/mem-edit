@@ -1,15 +1,19 @@
 #pragma once
 #include "core/target.h"
-#include "code/detour.h"
 #include "code/cpphook_ipc.h"
 
 #include <windows.h>
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Compiles the C++ you type in the "C++ Hooks" window into a DLL, injects it into the target, and
-// bridges to it through a shared-memory block (cpphook_ipc.h). The DLL's OnCall runs on every call
-// to the hooked function; its OnRun runs when you press Run. Recompiling hot-swaps the callback.
+// bridges to it through a shared-memory block (cpphook_ipc.h). The DLL's OnCall runs on every hit of
+// a hook site; its OnRun runs when you press Run. Recompiling hot-swaps the callbacks.
+//
+// Building and injecting run on a background thread, so the UI never waits on the compiler.
 class CppHook
 {
 public:
@@ -23,19 +27,32 @@ public:
     bool Attached() const { return m_block != nullptr; }
     DWORD Pid() const { return m_pid; }
 
-    // Full cycle: compile `source`, inject the DLL, wait for it to publish, and point each hook site
-    // at its new per-site OnCall thunk. `sites` are the hooked entries, in order (site index = list
-    // position). `log` gets the compiler output on failure.
-    bool Apply(const Process& proc, DetourManager& det, const std::vector<uint64_t>& sites,
-               const std::string& source, std::string& log);
+    // Starts compile + inject in the background. trampolines[i] is slot i's call-original address
+    // (0 = empty slot). Poll with FinishApply each frame.
+    bool StartApply(const Process& proc, const std::vector<uint64_t>& trampolines, const std::string& source,
+                    std::string& error);
+    bool Busy() const { return m_busy.load(); }
+    const char* Stage() const { return m_stage.load(); } // what the background build is doing
+    // Once a build finishes: returns true (once) with its result. thunks[i] is where slot i should
+    // now jump (0 = no OnCall: leave it on its trampoline). `log` is tidy compiler output on failure.
+    bool FinishApply(bool& ok, std::string& log, std::vector<uint64_t>& thunks);
 
-    // Trigger OnRun once with `args`; blocks briefly for it to finish and returns its printed output.
-    bool Run(const std::string& args, std::string& out, std::string& error);
+    // Asks the loaded build to run OnRun(args). Output arrives through DrainOutput.
+    bool StartRun(const std::string& args, std::string& error);
+    bool Running() const { return m_block && m_block->runAck != m_block->runGen; }
 
+    // Appends new Print() output from the target (non-blocking; skips a frame if the target holds the lock).
+    void DrainOutput(std::string& out);
+    int64_t Hits(int slot) const { return m_block && slot >= 0 && slot < (int)cpphookipc::kMaxSites ? m_block->hits[slot] : 0; }
     uint32_t LoadGen() const { return m_block ? m_block->loadGen : 0; }
+    bool Loaded() const { return m_block && m_block->ready; }
     const std::string& BuildDir() const { return m_buildDir; }
 
+    // First "line N:" in a tidied compiler log, or 0.
+    static int FirstErrorLine(const std::string& log);
+
 private:
+    void ApplyWorker(std::vector<uint64_t> trampolines, std::string source);
     bool Compile(const std::string& source, std::string& dllPath, std::string& log);
     bool Inject(const std::string& dll, std::string& error);
     bool FindCompiler(std::string& vcvars) const;
@@ -50,4 +67,13 @@ private:
     mutable std::string m_vcvarsCache;
     mutable std::string m_envBlock; // VAR=VAL\0...\0 from vcvars, reused for every build
     mutable std::string m_clPath;   // full path to cl.exe
+
+    std::thread m_thread;
+    std::atomic<bool> m_busy{ false };
+    std::atomic<const char*> m_stage{ "" };
+    std::mutex m_resultMutex;
+    bool m_haveResult = false;
+    bool m_resultOk = false;
+    std::string m_resultLog;
+    std::vector<uint64_t> m_resultThunks;
 };

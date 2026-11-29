@@ -362,7 +362,8 @@ int HitTestCaption(float x, float y)
     return 1;
 }
 
-bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono)
+bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine,
+                bool scrollToMark)
 {
     bool changed = false;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6, 4));
@@ -371,6 +372,19 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
 
     ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (markLine > 0)
+    {
+        const float lh = ImGui::GetTextLineHeight();
+        const float y = origin.y + (markLine - 1) * lh;
+        const float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth() + ImGui::GetScrollMaxX();
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + lh), IM_COL32(220, 80, 80, 48));
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + lh), IM_COL32(235, 110, 110, 220));
+        if (scrollToMark)
+        {
+            const float rel = (markLine - 1) * lh;
+            ImGui::SetScrollY(ImMax(0.0f, rel - ImGui::GetWindowHeight() * 0.35f));
+        }
+    }
     ImVec2 content = (lang == 1) ? Syntax::DrawAsmCode(dl, origin, text.c_str())
                                  : Syntax::DrawCppCode(dl, origin, text.c_str());
 

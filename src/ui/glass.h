@@ -57,7 +57,9 @@ bool EmptyState(const char* icon, const char* title, const char* hint, const cha
 // A scrolling, syntax-highlighted code editor. Draws coloured text under a transparent text box
 // (so the colouring tracks what you type) and draws its own caret. lang 0 = C++, 1 = Intel asm.
 // Pass the monospace font. Returns true the frame the text changed.
-bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono);
+// markLine (1-based, 0 = none) gets a red band, e.g. a compile error; scrollToMark brings it into view.
+bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine = 0,
+                bool scrollToMark = false);
 
 // The custom title bar (the main menu bar doubles as the window caption). The UI writes this
 // each frame, in screen pixels; the window procedure reads it to answer WM_NCHITTEST.
