@@ -174,6 +174,18 @@ bool DetourManager::StealLength(const Process& proc, uint64_t addr, size_t min, 
             return false;
         }
         off += ins.length;
+        // A function that ends (ret / jmp) inside the jump would have its neighbour overwritten,
+        // unless what follows is only alignment padding.
+        if (off < min && (ins.mnemonic == ZYDIS_MNEMONIC_RET || ins.mnemonic == ZYDIS_MNEMONIC_JMP))
+        {
+            for (size_t k = off; k < min && k < got; k++)
+                if (buf[k] != 0xCC && buf[k] != 0x90)
+                {
+                    error = "The function at " + Hex(addr) + " is shorter than the " + std::to_string(min) +
+                            "-byte jump a detour needs; hooking it would overwrite the code after it.";
+                    return false;
+                }
+        }
     }
     len = off;
     return true;
@@ -564,7 +576,7 @@ bool DetourManager::EditCaveCode(const Process& proc, uint64_t addr, const std::
 }
 
 bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t hookFn, uint64_t& trampoline,
-                                std::string& error)
+                                std::string& error, const char* kind)
 {
     if (!proc.IsOpen()) { error = "No process attached"; return false; }
     if (!proc.Is64()) { error = "C++ hooks need a 64-bit target."; return false; }
@@ -654,7 +666,8 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
     d.cave = caveAddr;
     d.caveSize = caveSize;
     d.stolenLen = stolen;
-    d.kind = "C++ hook";
+    d.kind = kind;
+    d.slotHook = true;
     d.location = proc.Symbolize(entry);
     m_detours.push_back(std::move(d));
     trampoline = tramp;
@@ -664,7 +677,7 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
 bool DetourManager::SetHookTarget(const Process& proc, uint64_t entry, uint64_t hookFn)
 {
     Detour* d = FindMutable(entry);
-    if (!d || d->kind != "C++ hook") return false;
+    if (!d || !d->slotHook) return false;
     // One aligned 8-byte store, so a thread passing through the dispatch sees the old or new target.
     if (!proc.Write(d->cave + 8, &hookFn, 8)) return false;
     d->target = hookFn;

@@ -1,0 +1,46 @@
+#pragma once
+// Window titles and status colours shared by the App's source files (app.cpp and the tool windows).
+#include "ui/glass.h"
+#include "ui/icons.h"
+#include "imgui.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+// Icon + label; the ### part is the stable window ID used by the layout and the .ini.
+inline const char* const kWinScanner = ICON_SEARCH "  Scanner###Scanner";
+inline const char* const kWinResults = ICON_LIST "  Scan Results###Scan Results";
+inline const char* const kWinHex = ICON_CHIP "  Memory View###Memory View";
+inline const char* const kWinWatch = ICON_STAR "  Address List###Address List";
+inline const char* const kWinRegions = ICON_GRID "  Memory Regions###Memory Regions";
+inline const char* const kWinModules = ICON_PUZZLE "  Modules###Modules";
+inline const char* const kWinLog = ICON_LOG "  Log###Log";
+inline const char* const kWinDecompile = ICON_CODE "  Decompile###Decompile";
+inline const char* const kWinAob = ICON_FLASH "  AOB Scan###AOB Scan";
+inline const char* const kWinOpcodes = ICON_DOC "  Opcodes###Opcodes";
+inline const char* const kWinCppHook = ICON_CODE "  C++ Hooks###C++ Hooks";
+inline const char* const kWinDebugger = ICON_PULSE "  Debugger###Debugger";
+inline const char* const kWinStruct = ICON_LAYERS "  Structures###Structures";
+inline const char* const kWinSpeed = ICON_FORWARD "  Speedhack###Speedhack";
+inline const char* const kWinGraph = ICON_PULSE "  Value Graph###Value Graph";
+inline const char* const kWinUnity = ICON_PUZZLE "  Unity Classes###Unity Classes";
+inline const char* const kWinStrings = ICON_DOC "  String References###String References";
+inline const char* const kWinHotkeys = ICON_FLASH "  Hotkeys###Hotkeys";
+
+// Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
+// monochrome palette.
+inline const ImVec4 kColErr(0.90f, 0.58f, 0.58f, 1.0f);
+inline const ImVec4 kColOk(0.70f, 0.82f, 0.74f, 1.0f);
+inline const ImVec4 kColChanged(0.92f, 0.64f, 0.58f, 1.0f);
+inline const ImVec4 kColAccent = Glass::kAccentHi;
+
+inline std::string HumanSize(uint64_t b)
+{
+    char buf[64];
+    if (b >= (1ull << 30)) snprintf(buf, sizeof(buf), "%.2f GB", b / (double)(1ull << 30));
+    else if (b >= (1ull << 20)) snprintf(buf, sizeof(buf), "%.2f MB", b / (double)(1ull << 20));
+    else if (b >= (1ull << 10)) snprintf(buf, sizeof(buf), "%.1f KB", b / (double)(1ull << 10));
+    else snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)b);
+    return buf;
+}

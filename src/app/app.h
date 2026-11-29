@@ -2,22 +2,40 @@
 #include "code/decompiler.h"
 #include "code/detour.h"
 #include "code/cpphook.h"
+#include "code/speedhack.h"
+#include "code/unitydump.h"
 #include "ui/hexview.h"
 #include "code/patches.h"
 #include "scan/aobscan.h"
 #include "scan/pointerscan.h"
+#include "scan/strrefs.h"
 #include "core/target.h"
 #include "scan/scanner.h"
 #include "ui/selection.h"
 #include "code/tracer.h"
 #include "code/vehtracer.h"
 #include "core/values.h"
+#include "app/structs.h"
 
+#include <atomic>
+#include <future>
 #include <map>
 #include <string>
 #include <vector>
 
 struct ImFont;
+
+// A global hotkey (hotkeys.cpp).
+struct Hotkey
+{
+    int vk = 0;                    // virtual key, 0 = not set
+    bool ctrl = false, shift = false, alt = false;
+    int action = 0;                // HotkeyAction in hotkeys.cpp
+    std::string target;            // address-list expression, or patch address (hex)
+    std::string value;             // value to write / speed
+    bool enabled = true;
+    bool down = false;             // runtime: held at the last poll
+};
 
 struct WatchEntry
 {
@@ -59,6 +77,8 @@ public:
     void Init(void* hwnd, ImFont* uiFont, ImFont* monoFont);
     void Frame();
     bool WantsQuit() const { return m_quit; }
+    // Every pass of the message loop, drawn or not: global hotkeys, and freezes while minimized.
+    void Background();
 
 private:
     void DrawMenuBar();
@@ -225,6 +245,102 @@ private:
     bool m_cppHighlight = true;       // colour the editor
     std::string CppStarter() const;                   // the blank OnCall/OnRun template
     std::string CppTemplateFor(uint64_t entry) const; // starter + the original function decompiled
+
+    // Structure dissector (structview.cpp)
+    void DrawStructures();
+    void OpenStructure(uint64_t address);                    // dissect `address` in a (new) tab
+    void DrawAddressTools(uint64_t address, ValueType type); // shared right-click items: dissect, graph
+    void StructRows(StructDef& s, std::vector<StructField>& fields, const std::vector<uint64_t>& bases, int depth,
+                    const std::string& path);
+    std::string CachedRtti(uint64_t obj);
+    std::vector<StructDef> m_structs;
+    int m_structNextId = 1;
+    int m_structFocus = 0;        // select this tab id on the next frame
+    bool m_showStructs = false;
+    bool m_structsLoaded = false;
+    double m_structSaveAt = 0;    // debounced save of x90_structs.txt
+    struct StructEditReq { int id = 0; std::string path; uint32_t offset = 0; int inst = 0; int mode = 0; } m_structEdit; // mode 1 value, 2 rename
+    struct StructTypeReq { int id = 0; std::string path; uint32_t offset = 0; FieldKind kind = FieldKind::Hex8; bool set = false; } m_structPending;
+    struct StructToggleReq { int id = 0; std::string key, path; uint32_t offset = 0; } m_structToggle;
+    char m_structBuf[256] = "";
+    bool m_structOpenEdit = false;
+    std::map<uint64_t, std::string> m_rttiCache;
+    double m_rttiCacheTime = 0;
+
+    // Value graph (graph.cpp)
+    void DrawGraph();
+    void OpenGraph(uint64_t address, ValueType type);
+    void SampleGraphs();          // every frame: sample each plotted value
+    struct GraphSeries
+    {
+        uint64_t address = 0;
+        ValueType type = ValueType::Int32;
+        std::string label;
+        std::vector<float> t, v;  // sample time (s) and value
+        bool visible = true;
+        int color = 0;            // categorical slot, kept for the series' whole life
+    };
+    std::vector<GraphSeries> m_graphs;
+    char m_graphAddr[128] = "";
+    ValueType m_graphType = ValueType::Int32;
+    bool m_showGraph = false;
+    bool m_graphPaused = false;
+    float m_graphWindow = 10.0f;  // seconds shown
+    double m_graphLastSample = 0;
+    float m_graphRate = 60.0f;    // samples per second
+
+    // Speedhack (speedview.cpp)
+    void DrawSpeedhack();
+    bool SetGameSpeed(double speed); // installs the clock hooks on first use
+    SpeedHack m_speed;
+    bool m_showSpeed = false;
+    float m_speedUi = 1.0f;
+
+    // Unity classes (unityview.cpp)
+    void DrawUnity();
+    void DissectUnityInstance(const UnityClass& c, uint64_t address);
+    void StopUnityFind();
+    UnityDumper m_unity;
+    bool m_showUnity = false;
+    char m_unityFilter[128] = "";
+    bool m_unityFilterFields = false;  // filter also matches field names
+    int m_unitySel = -1;               // selected class (index into the dump)
+    std::vector<int> m_unityView;      // filtered, sorted class indices
+    const void* m_unityViewDump = nullptr;
+    std::future<std::vector<uint64_t>> m_unityFind; // "Find instances" running in the background
+    std::atomic<bool> m_unityFindCancel{ false };
+    std::vector<uint64_t> m_unityInstances;
+    uint64_t m_unityInstFor = 0;       // class the instances belong to
+
+    // String references (stringsview.cpp)
+    void DrawStrings();
+    void OpenStrings(const std::string& module); // show the window for `module` ("" = keep)
+    StrRefScanner m_strScan;
+    StrScanOptions m_strOpts;
+    bool m_showStrings = false;
+    std::string m_strModule;           // module to scan (main module by default)
+    char m_strFilter[256] = "";
+    bool m_strMatchCase = false;
+    bool m_strOnlyRefs = true;
+    int m_strSel = -1;                 // selected string (index into the result)
+    std::vector<int> m_strView;        // filtered string indices
+    const void* m_strViewFor = nullptr;
+
+    // Global hotkeys (hotkeys.cpp)
+    void DrawHotkeys();
+    void PollHotkeys();
+    void RunHotkey(const Hotkey& h);
+    void SaveHotkeys();
+    bool SetWatchFrozen(WatchEntry& w, bool on);
+    bool WriteWatch(WatchEntry& w, const std::string& text);
+    std::vector<Hotkey> m_hotkeys;
+    bool m_showHotkeys = false;
+    bool m_hotkeysLoaded = false;
+    int m_hkCapture = -1;              // row waiting for its key combination
+    bool m_hkCaptureArmed = false;     // all keys were released since capture started
+    double m_hkSaveAt = 0;             // debounced save while a value is being typed
+    uint64_t m_lastFrameTick = 0;
+    uint64_t m_lastBackgroundWatch = 0;
 
     // Pointer scan
     PointerScanner m_ptrScan;

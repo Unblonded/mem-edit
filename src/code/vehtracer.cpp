@@ -1,4 +1,5 @@
 #include "code/vehtracer.h"
+#include "code/embedded.h"
 
 #include <algorithm>
 #include <string>
@@ -173,67 +174,10 @@ bool VehTracer::EnsureAgent(std::string& error)
     return true;
 }
 
-namespace
-{
-constexpr int kAgentResource = 101; // RCDATA id in res/app.rc
-
-// The agent DLL to inject: veh_agent.dll next to the exe if there is one (a dev build), otherwise
-// the copy embedded in the exe, written once to %TEMP%\x90\veh_agent_<hash>.dll. The name carries a
-// hash of the contents, so a newer x90 never tries to overwrite a copy still loaded in some target.
-bool AgentDllPath(std::wstring& path, std::string& error)
-{
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring dir = exePath;
-    size_t slash = dir.find_last_of(L"\\/");
-    dir = slash == std::wstring::npos ? L"" : dir.substr(0, slash + 1);
-    path = dir + L"veh_agent.dll";
-    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-
-    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(kAgentResource), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
-    HGLOBAL h = res ? LoadResource(nullptr, res) : nullptr;
-    const uint8_t* data = h ? (const uint8_t*)LockResource(h) : nullptr;
-    const DWORD size = res ? SizeofResource(nullptr, res) : 0;
-    if (!data || !size) { error = "veh_agent.dll is missing (not next to x90.exe and not embedded in it)."; return false; }
-
-    uint64_t hash = 1469598103934665603ull; // FNV-1a
-    for (DWORD i = 0; i < size; i++) hash = (hash ^ data[i]) * 1099511628211ull;
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring outDir = std::wstring(tmp) + L"x90";
-    CreateDirectoryW(outDir.c_str(), nullptr);
-    wchar_t name[64];
-    swprintf(name, 64, L"\\veh_agent_%016llx.dll", (unsigned long long)hash);
-    path = outDir + name;
-
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeHigh == 0 && fa.nFileSizeLow == size)
-        return true; // already written by an earlier run
-
-    // Write to a unique temp name, then move into place, so two x90s never see a half-written DLL.
-    wchar_t part[64];
-    swprintf(part, 64, L"\\veh_agent_%016llx.%lu.part", (unsigned long long)hash, GetCurrentProcessId());
-    std::wstring partPath = outDir + part;
-    HANDLE f = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD wrote = 0;
-    bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, data, size, &wrote, nullptr) && wrote == size;
-    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-    if (ok) ok = MoveFileExW(partPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) ||
-                 GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; // another x90 won the race
-    if (!ok)
-    {
-        DeleteFileW(partPath.c_str());
-        error = "Could not write the VEH agent to the temp folder (error " + std::to_string(GetLastError()) + ").";
-        return false;
-    }
-    return true;
-}
-} // namespace
-
 bool VehTracer::InjectAgent(std::string& error)
 {
     std::wstring dll;
-    if (!AgentDllPath(dll, error)) return false;
+    if (!EmbeddedDllPath(101 /*res/app.rc*/, L"veh_agent.dll", L"veh_agent", dll, error)) return false;
 
     SIZE_T bytes = (dll.size() + 1) * sizeof(wchar_t);
     void* remote = VirtualAllocEx(m_process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

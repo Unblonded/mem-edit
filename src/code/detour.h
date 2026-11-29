@@ -20,7 +20,8 @@ struct Detour
     size_t caveUserSize = 0;         // size of the editable free region in the cave
     size_t caveFreeOff = 0;          // offset of the free region within the cave (see InstallTrampoline)
     size_t stolenLen = 0;
-    std::string kind;                // "redirect" or "trampoline"
+    std::string kind;                // "redirect", "trampoline", "C++ hook", "Speedhack"
+    bool slotHook = false;           // InstallHook: the cave dispatches through a rewritable slot
     std::string location;
     bool enabled = true;
 };
@@ -64,7 +65,7 @@ public:
     // SetHookTarget rewrites the slot, so a recompiled hook takes over without touching the entry.
     // x64 only.
     bool InstallHook(const Process& proc, uint64_t entry, uint64_t hookFn, uint64_t& trampoline,
-                     std::string& error);
+                     std::string& error, const char* kind = "C++ hook");
     bool SetHookTarget(const Process& proc, uint64_t entry, uint64_t hookFn);
 
     void SetEnabled(const Process& proc, uint64_t entry, bool enabled);

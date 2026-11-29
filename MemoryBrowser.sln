@@ -9,6 +9,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "TestTarget", "testtarget\Te
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VehAgent", "agent\VehAgent.vcxproj", "{B2D7E6A1-4C53-4F2E-9B7A-9F1E2C3D4E5F}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "UnityAgent", "agent\UnityAgent.vcxproj", "{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -27,6 +29,10 @@ Global
 		{B2D7E6A1-4C53-4F2E-9B7A-9F1E2C3D4E5F}.Debug|x64.Build.0 = Debug|x64
 		{B2D7E6A1-4C53-4F2E-9B7A-9F1E2C3D4E5F}.Release|x64.ActiveCfg = Release|x64
 		{B2D7E6A1-4C53-4F2E-9B7A-9F1E2C3D4E5F}.Release|x64.Build.0 = Release|x64
+		{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}.Debug|x64.ActiveCfg = Debug|x64
+		{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}.Debug|x64.Build.0 = Debug|x64
+		{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}.Release|x64.ActiveCfg = Release|x64
+		{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

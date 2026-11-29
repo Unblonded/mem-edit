@@ -6,3 +6,6 @@
 // build puts veh_agent.dll in the output folder first and passes that folder to rc as an include path.
 // ID 101, type RCDATA (10): keep in sync with kAgentResource in vehtracer.cpp.
 101 RCDATA "veh_agent.dll"
+
+// The Unity class dumper's agent (UnityDumper in src/code/unitydump.cpp), same arrangement.
+102 RCDATA "unity_agent.dll"

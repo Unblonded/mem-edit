@@ -54,7 +54,7 @@
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <!-- res\app.rc embeds veh_agent.dll from the output folder (built first via the ProjectReference below). -->
+      <!-- res\app.rc embeds veh_agent.dll and unity_agent.dll from the output folder (built first via the ProjectReference below). -->
       <AdditionalIncludeDirectories>$(OutDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
   </ItemDefinitionGroup>
@@ -82,6 +82,18 @@
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\app\app.cpp" />
+    <ClCompile Include="src\app\structs.cpp" />
+    <ClCompile Include="src\app\structview.cpp" />
+    <ClCompile Include="src\app\graph.cpp" />
+    <ClCompile Include="src\code\speedhack.cpp" />
+    <ClCompile Include="src\app\speedview.cpp" />
+    <ClCompile Include="src\code\embedded.cpp" />
+    <ClCompile Include="src\code\unitydump.cpp" />
+    <ClCompile Include="src\app\unityview.cpp" />
+    <ClCompile Include="src\scan\strrefs.cpp" />
+    <ClCompile Include="src\app\stringsview.cpp" />
+    <ClCompile Include="src\app\hotkeys.cpp" />
+    <!--@CPP@-->
     <ClCompile Include="src\ui\hexview.cpp" />
     <ClCompile Include="src\core\target.cpp" />
     <ClCompile Include="src\scan\scanner.cpp" />
@@ -147,6 +159,12 @@
     <ClInclude Include="src\code\tracer.h" />
     <ClInclude Include="src\code\vehtracer.h" />
     <ClInclude Include="src\code\veh_ipc.h" />
+    <ClInclude Include="src\code\unity_ipc.h" />
+    <ClInclude Include="src\code\unitydump.h" />
+    <ClInclude Include="src\code\embedded.h" />
+    <ClInclude Include="src\code\speedhack.h" />
+    <ClInclude Include="src\app\structs.h" />
+    <ClInclude Include="src\app\app_ui.h" />
     <ClInclude Include="src\code\decompiler.h" />
     <ClInclude Include="src\code\patches.h" />
     <ClInclude Include="src\code\detour.h" />
@@ -158,6 +176,7 @@
     <ClInclude Include="src\code\asmline.h" />
     <ClInclude Include="src\scan\pointerscan.h" />
     <ClInclude Include="src\scan\aobscan.h" />
+    <ClInclude Include="src\scan\strrefs.h" />
     <ClInclude Include="src\ui\glass.h" />
     <ClInclude Include="src\ui\icons.h" />
     <ClInclude Include="src\ui\selection.h" />
@@ -174,6 +193,11 @@
     <ResourceCompile Include="res\app.rc" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="agent\UnityAgent.vcxproj">
+      <Project>{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
     <ProjectReference Include="agent\VehAgent.vcxproj">
       <Project>{B2D7E6A1-4C53-4F2E-9B7A-9F1E2C3D4E5F}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>

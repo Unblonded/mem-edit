@@ -556,6 +556,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
+        app.Background();
 
         if (g_swapChainOccluded && g_swapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED)
         {

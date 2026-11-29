@@ -1,0 +1,657 @@
+// Structures window: the UI over structs.h (layout guessing, RTTI names, export).
+#include "app/app.h"
+#include "app/app_ui.h"
+#include "ui/ui.h"
+#include "imgui_internal.h"
+#include "misc/cpp/imgui_stdlib.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace
+{
+const char* kStructFile = "x90_structs.txt";
+
+std::string OffKey(const std::string& path, uint32_t off)
+{
+    char b[16];
+    snprintf(b, sizeof(b), "%X", off);
+    return path.empty() ? std::string(b) : path + "/" + b;
+}
+
+uint32_t Span(const std::vector<StructField>& f, bool is64)
+{
+    return f.empty() ? 0 : f.back().offset + FieldSize(f.back().kind, f.back().len, is64);
+}
+
+// Value type + hex flag used to parse an edited value for a field.
+ValueType EditType(FieldKind k, bool is64, bool& hex)
+{
+    hex = false;
+    switch (k)
+    {
+    case FieldKind::Hex8: hex = true; return ValueType::UInt8;
+    case FieldKind::Hex16: hex = true; return ValueType::UInt16;
+    case FieldKind::Hex32: hex = true; return ValueType::UInt32;
+    case FieldKind::Hex64: hex = true; return ValueType::UInt64;
+    case FieldKind::Int8: return ValueType::Int8;
+    case FieldKind::UInt8: return ValueType::UInt8;
+    case FieldKind::Int16: return ValueType::Int16;
+    case FieldKind::UInt16: return ValueType::UInt16;
+    case FieldKind::Int32: return ValueType::Int32;
+    case FieldKind::UInt32: return ValueType::UInt32;
+    case FieldKind::Int64: return ValueType::Int64;
+    case FieldKind::UInt64: return ValueType::UInt64;
+    case FieldKind::Float: return ValueType::Float;
+    case FieldKind::Double: return ValueType::Double;
+    case FieldKind::Pointer: hex = true; return is64 ? ValueType::UInt64 : ValueType::UInt32;
+    case FieldKind::Ascii: return ValueType::String;
+    case FieldKind::Utf16: return ValueType::WString;
+    default: return ValueType::UInt8;
+    }
+}
+
+// The address-list type closest to a field, for "Add to address list".
+ValueType WatchType(FieldKind k, bool is64)
+{
+    bool hex;
+    return EditType(k, is64, hex);
+}
+
+// Small disclosure triangle; returns true when clicked.
+bool Disclosure(bool open)
+{
+    const float h = ImGui::GetTextLineHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool clicked = ImGui::InvisibleButton("##disc", ImVec2(h, h));
+    ImU32 col = ImGui::GetColorU32(ImGui::IsItemHovered() ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+    ImGui::RenderArrow(ImGui::GetWindowDrawList(), ImVec2(p.x + h * 0.15f, p.y + h * 0.1f), col,
+                       open ? ImGuiDir_Down : ImGuiDir_Right, 0.7f);
+    return clicked;
+}
+} // namespace
+
+void App::OpenStructure(uint64_t address)
+{
+    m_showStructs = true;
+    // Reuse an empty tab, otherwise open a new one.
+    StructDef* target = nullptr;
+    for (auto& s : m_structs)
+        if (s.instances.size() == 1 && s.instances[0].empty() && s.fields.empty()) { target = &s; break; }
+    if (!target)
+    {
+        m_structs.push_back(StructDef{});
+        target = &m_structs.back();
+        target->id = m_structNextId++;
+        target->name = "Struct" + std::to_string(target->id);
+    }
+    target->instances = { AddrText(address) };
+    target->fields.clear();
+    target->expanded.clear();
+    target->guessed = false;
+    m_structFocus = target->id;
+    ImGui::SetWindowFocus(kWinStruct);
+    m_structSaveAt = ImGui::GetTime() + 1.0;
+}
+
+void App::DrawAddressTools(uint64_t address, ValueType type)
+{
+    if (ImGui::MenuItem(ICON_LAYERS "  Dissect structure here")) OpenStructure(address);
+    if (ImGui::MenuItem(ICON_PULSE "  Graph this value")) OpenGraph(address, type);
+}
+
+void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::vector<uint64_t>& bases, int depth,
+                     const std::string& path)
+{
+    const bool is64 = m_proc.Is64();
+    const uint32_t span = Span(fields, is64);
+    const size_t n = bases.size();
+    std::vector<std::vector<uint8_t>> mem(n, std::vector<uint8_t>(span));
+    std::vector<char> ok(n, 0);
+    for (size_t i = 0; i < n; i++)
+        ok[i] = bases[i] && span && m_proc.Read(bases[i], mem[i].data(), span) == span;
+
+    // Change tracking (top level): remember when each byte last changed, to flash the value.
+    const float now = (float)ImGui::GetTime();
+    if (depth == 0)
+    {
+        s.last.resize(n);
+        s.changedAt.resize(n);
+        for (size_t i = 0; i < n; i++)
+        {
+            if (!ok[i]) continue;
+            if (s.last[i].size() == span)
+            {
+                for (uint32_t b = 0; b < span; b++)
+                    if (s.last[i][b] != mem[i][b]) s.changedAt[i][b] = now;
+            }
+            else s.changedAt[i].assign(span, -100.0f);
+            s.last[i] = mem[i];
+        }
+    }
+
+    for (size_t fi = 0; fi < fields.size(); fi++)
+    {
+        StructField& f = fields[fi];
+        const uint32_t fs = FieldSize(f.kind, f.len, is64);
+        const std::string key = OffKey(path, f.offset);
+        const bool isPtr = f.kind == FieldKind::Pointer;
+        const bool open = isPtr && s.expanded.count(key);
+
+        ImGui::TableNextRow();
+        ImGui::PushID(key.c_str());
+        ImGui::TableNextColumn();
+        ImGui::Selectable("##row", false,
+                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap |
+                              ImGuiSelectableFlags_AllowDoubleClick);
+        const int col = ImGui::TableGetHoveredColumn();
+        const int inst = col >= 3 ? std::min<int>(col - 3, (int)n - 1) : 0;
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        {
+            if (col == 2)
+            {
+                m_structEdit = { s.id, path, f.offset, 0, 2 };
+                snprintf(m_structBuf, sizeof(m_structBuf), "%s", f.name.c_str());
+                m_structOpenEdit = true;
+            }
+            else if (col >= 3 && ok[inst])
+            {
+                m_structEdit = { s.id, path, f.offset, inst, 1 };
+                std::string v = FormatField(m_proc, f, mem[inst].data() + f.offset, is64);
+                if (f.kind == FieldKind::Ascii || f.kind == FieldKind::Utf16)
+                    v = v.substr(v.find('"') + 1, v.size() - v.find('"') - 2);
+                if (isPtr) v = v == "null" ? "0" : v.substr(0, v.find(' '));
+                snprintf(m_structBuf, sizeof(m_structBuf), "%s", v.c_str());
+                m_structOpenEdit = true;
+            }
+        }
+        if (ImGui::BeginPopupContextItem("##sctx"))
+        {
+            const uint64_t a = bases[inst] ? bases[inst] + f.offset : 0;
+            if (ImGui::BeginMenu("Type"))
+            {
+                for (int k = 0; k < (int)FieldKind::Count; k++)
+                    if (ImGui::MenuItem(FieldKindName((FieldKind)k), nullptr, f.kind == (FieldKind)k))
+                    {
+                        m_structPending = { s.id, path, f.offset, (FieldKind)k, true };
+                    }
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem(ICON_EDIT "  Rename...", "double-click"))
+            {
+                m_structEdit = { s.id, path, f.offset, 0, 2 };
+                snprintf(m_structBuf, sizeof(m_structBuf), "%s", f.name.c_str());
+                m_structOpenEdit = true;
+            }
+            ImGui::Separator();
+            if (n > 1) ImGui::TextDisabled("Instance #%d", inst + 1);
+            ImGui::BeginDisabled(!a);
+            if (ImGui::MenuItem(ICON_ADD "  Add to address list")) AddWatch(a, WatchType(f.kind, is64), (int)fs);
+            if (ImGui::MenuItem("Find out what writes to this")) StartTrace(a, (int)std::min<uint32_t>(fs, 8), TraceKind::Writes);
+            if (ImGui::MenuItem("Find out what accesses this")) StartTrace(a, (int)std::min<uint32_t>(fs, 8), TraceKind::Accesses);
+            if (ImGui::MenuItem(ICON_PULSE "  Graph this value")) OpenGraph(a, WatchType(f.kind, is64));
+            if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(a); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
+            if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(a).c_str());
+            ImGui::EndDisabled();
+            char offText[32];
+            snprintf(offText, sizeof(offText), "0x%X", f.offset);
+            if (ImGui::MenuItem(ICON_COPY "  Copy offset")) ImGui::SetClipboardText(offText);
+            if (isPtr && ok[inst])
+            {
+                uint64_t target = 0;
+                memcpy(&target, mem[inst].data() + f.offset, is64 ? 8 : 4);
+                ImGui::Separator();
+                if (ImGui::MenuItem(ICON_LAYERS "  Dissect target in a new tab", nullptr, false, target != 0))
+                {
+                    m_structs.push_back(StructDef{});
+                    StructDef& d = m_structs.back();
+                    d.id = m_structNextId++;
+                    d.name = "Struct" + std::to_string(d.id);
+                    d.instances = { AddrText(target) };
+                    m_structFocus = d.id;
+                    m_structSaveAt = ImGui::GetTime() + 1.0;
+                }
+            }
+            ImGui::EndPopup();
+        }
+
+        // Offset column: indent + disclosure for pointers.
+        ImGui::SameLine(0, 0);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + depth * Px(14));
+        if (isPtr)
+        {
+            if (Disclosure(open)) m_structToggle = { s.id, key, path, f.offset };
+        }
+        else ImGui::Dummy(ImVec2(ImGui::GetTextLineHeight(), ImGui::GetTextLineHeight()));
+        ImGui::SameLine(0, Px(2));
+        if (m_mono) ImGui::PushFont(m_mono);
+        ImGui::TextDisabled("%04X", f.offset);
+        if (m_mono) ImGui::PopFont();
+
+        ImGui::TableNextColumn();
+        ImGui::TextColored(f.user ? kColAccent : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s", FieldKindName(f.kind));
+        if (f.kind == FieldKind::Ascii || f.kind == FieldKind::Utf16)
+        {
+            ImGui::SameLine(0, 0);
+            ImGui::TextDisabled("[%u]", f.len);
+        }
+
+        ImGui::TableNextColumn();
+        if (f.name.empty()) ImGui::TextDisabled("field_%03X", f.offset);
+        else ImGui::TextUnformatted(f.name.c_str());
+
+        if (m_mono) ImGui::PushFont(m_mono);
+        for (size_t i = 0; i < n; i++)
+        {
+            ImGui::TableNextColumn();
+            if (!ok[i]) { ImGui::TextDisabled("??"); continue; }
+            const uint8_t* p = mem[i].data() + f.offset;
+            std::string text = FormatField(m_proc, f, p, is64);
+            ImVec4 colr = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            if (n > 1 && i > 0 && ok[0] && memcmp(p, mem[0].data() + f.offset, fs) != 0) colr = kColOk;
+            if (depth == 0 && i < s.changedAt.size() && s.changedAt[i].size() >= f.offset + fs)
+            {
+                float t = -100.0f;
+                for (uint32_t b = 0; b < fs; b++) t = std::max(t, s.changedAt[i][f.offset + b]);
+                float age = now - t;
+                if (age < 1.5f)
+                {
+                    float k = 1.0f - age / 1.5f;
+                    colr = ImLerp(colr, kColChanged, k);
+                }
+            }
+            if (isPtr)
+            {
+                uint64_t v = 0;
+                memcpy(&v, p, is64 ? 8 : 4);
+                std::string cls = v ? CachedRtti(v) : std::string();
+                if (!cls.empty()) text += "  -> " + cls;
+            }
+            ImGui::TextColored(colr, "%s", text.c_str());
+        }
+        if (m_mono) ImGui::PopFont();
+        ImGui::PopID();
+
+        if (open && depth < 8)
+        {
+            std::vector<uint64_t> child(n, 0);
+            for (size_t i = 0; i < n; i++)
+                if (ok[i]) memcpy(&child[i], mem[i].data() + f.offset, is64 ? 8 : 4);
+            StructRows(s, s.expanded[key], child, depth + 1, key);
+        }
+    }
+}
+
+std::string App::CachedRtti(uint64_t obj)
+{
+    const double now = ImGui::GetTime();
+    if (now - m_rttiCacheTime > 1.0) { m_rttiCache.clear(); m_rttiCacheTime = now; }
+    auto it = m_rttiCache.find(obj);
+    if (it != m_rttiCache.end()) return it->second;
+    std::string n = RttiClassName(m_proc, obj);
+    m_rttiCache[obj] = n;
+    return n;
+}
+
+void App::DrawStructures()
+{
+    if (!m_structsLoaded)
+    {
+        m_structs = LoadStructs(kStructFile);
+        for (auto& s : m_structs) m_structNextId = std::max(m_structNextId, s.id + 1);
+        m_structsLoaded = true;
+    }
+
+    Glass::PrepareWindow(kWinStruct);
+    ImGui::SetNextWindowSize(ImVec2(Px(760), Px(560)), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(kWinStruct, &m_showStructs)) { ImGui::End(); return; }
+
+    if (!m_proc.IsOpen())
+    {
+        Glass::EmptyState(ICON_LAYERS, "No process", "Attach to a process, then right-click any address and choose Dissect structure here.", nullptr);
+        ImGui::End();
+        return;
+    }
+    const bool is64 = m_proc.Is64();
+
+    if (ImGui::BeginTabBar("##structs", ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_FittingPolicyScroll |
+                                            ImGuiTabBarFlags_TabListPopupButton | ImGuiTabBarFlags_AutoSelectNewTabs))
+    {
+        if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip))
+        {
+            m_structs.push_back(StructDef{});
+            m_structs.back().id = m_structNextId++;
+            m_structs.back().name = "Struct" + std::to_string(m_structs.back().id);
+            m_structFocus = m_structs.back().id;
+        }
+        ImGui::SetItemTooltip("New structure");
+
+        for (size_t si = 0; si < m_structs.size(); si++)
+        {
+            StructDef& s = m_structs[si];
+            bool keep = true;
+            std::string label = s.name + "###st" + std::to_string(s.id);
+            ImGuiTabItemFlags tf = m_structFocus == s.id ? ImGuiTabItemFlags_SetSelected : 0;
+            if (ImGui::BeginTabItem(label.c_str(), &keep, tf))
+            {
+                ImGui::PushID(s.id);
+                // Resolve instance addresses.
+                std::vector<uint64_t> bases(s.instances.size(), 0);
+                for (size_t i = 0; i < s.instances.size(); i++)
+                    if (!s.instances[i].empty()) EvaluateAddress(m_proc, s.instances[i], bases[i]);
+
+                // --- Header: name, size, actions ---
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Name");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(Px(160));
+                if (ImGui::InputText("##name", &s.name)) m_structSaveAt = ImGui::GetTime() + 1.0;
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Size");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(Px(110));
+                uint32_t size = s.size, step = 0x40;
+                if (ImGui::InputScalar("##size", ImGuiDataType_U32, &size, &step, &step, "%X", ImGuiInputTextFlags_CharsHexadecimal))
+                {
+                    s.size = std::clamp<uint32_t>(size, 4, 0x4000);
+                    s.guessed = false;
+                    m_structSaveAt = ImGui::GetTime() + 1.0;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(ICON_REFRESH "  Re-guess")) s.guessed = false;
+                ImGui::SetItemTooltip("Guess the types again from the current memory (fields you typed by hand stay).");
+                ImGui::SameLine();
+                if (ImGui::Button(ICON_COPY "  Copy as C struct")) ImGui::SetClipboardText(ExportStruct(s, is64).c_str());
+                ImGui::SameLine();
+                if (ImGui::Button(ICON_CODE "  Send to C++ Hooks"))
+                {
+                    if (!m_cppInit) { m_cppSource = CppStarter(); m_cppInit = true; }
+                    std::string code = ExportStruct(s, is64);
+                    // Replace an earlier export of the same struct, otherwise insert after the using line.
+                    const std::string head = "#pragma pack(push, 1)\nstruct " + code.substr(code.find("struct ") + 7, code.find(" {") - code.find("struct ") - 7) + " {";
+                    size_t at = m_cppSource.find(head);
+                    if (at != std::string::npos)
+                    {
+                        size_t end = m_cppSource.find("layout\");\n", at);
+                        if (end != std::string::npos) m_cppSource.replace(at, end + 10 - at, code);
+                    }
+                    else
+                    {
+                        size_t ins = m_cppSource.find("using namespace memhook;\n");
+                        ins = ins == std::string::npos ? 0 : ins + 25;
+                        m_cppSource.insert(ins, "\n" + code);
+                    }
+                    m_cppSaveAt = ImGui::GetTime() + 0.5;
+                    m_showCppHook = true;
+                    ImGui::SetWindowFocus(kWinCppHook);
+                    Log("Sent struct " + s.name + " to C++ Hooks");
+                }
+
+                // --- Instances ---
+                for (size_t i = 0; i < s.instances.size(); i++)
+                {
+                    ImGui::PushID((int)i);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("#%d", (int)i + 1);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(Px(220));
+                    if (ImGui::InputTextWithHint("##addr", "address, e.g. game.exe+1F0 or [[game.exe+10]+8]", &s.instances[i]))
+                        m_structSaveAt = ImGui::GetTime() + 1.0;
+                    ImGui::SameLine();
+                    if (s.instances[i].empty()) ImGui::TextDisabled("enter an address");
+                    else if (!bases[i]) ImGui::TextColored(kColErr, "not a valid address");
+                    else
+                    {
+                        std::string cls = CachedRtti(bases[i]);
+                        if (m_mono) ImGui::PushFont(m_mono);
+                        ImGui::TextUnformatted(AddrText(bases[i]).c_str());
+                        if (m_mono) ImGui::PopFont();
+                        if (!cls.empty())
+                        {
+                            ImGui::SameLine();
+                            ImGui::TextColored(kColOk, "class %s", cls.c_str());
+                            // Name a fresh struct after its class.
+                            if (i == 0 && s.name == "Struct" + std::to_string(s.id)) { s.name = cls; m_structSaveAt = ImGui::GetTime() + 1.0; }
+                        }
+                    }
+                    if (i > 0)
+                    {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(ICON_DELETE "##rm"))
+                        {
+                            s.instances.erase(s.instances.begin() + i);
+                            s.last.clear();
+                            s.changedAt.clear();
+                            ImGui::PopID();
+                            break;
+                        }
+                    }
+                    ImGui::PopID();
+                }
+                if (s.instances.size() < 4)
+                {
+                    if (ImGui::SmallButton(ICON_ADD "  Compare with another instance"))
+                    {
+                        s.instances.push_back("");
+                        s.last.clear();
+                        s.changedAt.clear();
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("Values that differ from #1 are tinted; changes flash.");
+                }
+
+                // (Re)guess the layout from instance #1 when needed.
+                if (bases[0] && (!s.guessed || s.guessedFor != s.instances[0]))
+                {
+                    std::vector<uint8_t> mem(s.size);
+                    if (m_proc.Read(bases[0], mem.data(), s.size) > 0)
+                    {
+                        s.fields = GuessLayout(m_proc, bases[0], mem.data(), s.size, s.fields);
+                        s.expanded.clear();
+                        s.guessed = true;
+                        s.guessedFor = s.instances[0];
+                        s.last.clear();
+                        s.changedAt.clear();
+                    }
+                }
+
+                ImGui::Separator();
+                if (s.fields.empty())
+                {
+                    ImGui::TextDisabled("Enter an address above (or right-click an address anywhere and choose Dissect structure here).");
+                }
+                else
+                {
+                    const int cols = 3 + (int)s.instances.size();
+                    if (ImGui::BeginTable("##fields", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+                                                                ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit))
+                    {
+                        ImGui::TableSetupScrollFreeze(0, 1);
+                        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, Px(90));
+                        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, Px(70));
+                        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, Px(110));
+                        for (size_t i = 0; i < s.instances.size(); i++)
+                            ImGui::TableSetupColumn(("#" + std::to_string(i + 1)).c_str(), ImGuiTableColumnFlags_WidthStretch);
+                        ImGui::TableHeadersRow();
+                        StructRows(s, s.fields, bases, 0, "");
+                        ImGui::EndTable();
+                    }
+                }
+                ImGui::PopID();
+                ImGui::EndTabItem();
+            }
+            if (!keep)
+            {
+                m_structs.erase(m_structs.begin() + si);
+                m_structSaveAt = ImGui::GetTime() + 0.2;
+                break;
+            }
+        }
+        ImGui::EndTabBar();
+    }
+    m_structFocus = 0;
+
+    // Deferred edits (the row loop holds references into the field vectors).
+    auto fieldsAt = [&](StructDef& s, const std::string& path) -> std::vector<StructField>* {
+        if (path.empty()) return &s.fields;
+        auto it = s.expanded.find(path);
+        return it == s.expanded.end() ? nullptr : &it->second;
+    };
+    auto findDef = [&](int id) -> StructDef* {
+        for (auto& s : m_structs) if (s.id == id) return &s;
+        return nullptr;
+    };
+    if (m_structToggle.id)
+    {
+        if (StructDef* s = findDef(m_structToggle.id))
+        {
+            if (s->expanded.count(m_structToggle.key))
+            {
+                // Collapse it and everything below it.
+                for (auto it = s->expanded.begin(); it != s->expanded.end();)
+                    if (it->first == m_structToggle.key || it->first.rfind(m_structToggle.key + "/", 0) == 0) it = s->expanded.erase(it);
+                    else ++it;
+            }
+            else if (std::vector<StructField>* parent = fieldsAt(*s, m_structToggle.path))
+            {
+                // Guess the target's layout from instance #1's pointer.
+                uint64_t base0 = 0;
+                std::vector<std::string> parts;
+                EvaluateAddress(m_proc, s->instances[0], base0);
+                // Walk the path from the top to find the pointer's own address.
+                uint64_t at = base0;
+                std::string walked;
+                size_t pos = 0;
+                std::string full = m_structToggle.path;
+                bool okWalk = at != 0;
+                while (okWalk && !full.empty() && pos <= full.size())
+                {
+                    size_t slash = full.find('/', pos);
+                    uint32_t off = (uint32_t)strtoul(full.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos).c_str(), nullptr, 16);
+                    uint64_t next = 0;
+                    okWalk = m_proc.ReadPointer(at + off, next) && next;
+                    at = next;
+                    if (slash == std::string::npos) break;
+                    pos = slash + 1;
+                }
+                uint64_t target = 0;
+                if (okWalk && m_proc.ReadPointer(at + m_structToggle.offset, target) && target)
+                {
+                    std::vector<uint8_t> mem(0x80);
+                    if (m_proc.Read(target, mem.data(), mem.size()) > 0)
+                        s->expanded[m_structToggle.key] = GuessLayout(m_proc, target, mem.data(), (uint32_t)mem.size(), {});
+                }
+                (void)parent;
+            }
+        }
+        m_structToggle = {};
+    }
+    if (m_structPending.id)
+    {
+        if (StructDef* s = findDef(m_structPending.id))
+            if (std::vector<StructField>* fields = fieldsAt(*s, m_structPending.path))
+            {
+                for (auto& f : *fields)
+                    if (f.offset == m_structPending.offset)
+                    {
+                        f.kind = m_structPending.kind;
+                        f.user = true;
+                        if ((f.kind == FieldKind::Ascii || f.kind == FieldKind::Utf16) && f.len == 0) f.len = 16;
+                    }
+                // Re-flow the fields after it around the new size (guesses only; typed fields stay).
+                uint64_t base = 0;
+                if (m_structPending.path.empty() && EvaluateAddress(m_proc, s->instances[0], base))
+                {
+                    std::vector<uint8_t> mem(s->size);
+                    m_proc.Read(base, mem.data(), s->size);
+                    s->fields = GuessLayout(m_proc, base, mem.data(), s->size, s->fields);
+                }
+                else
+                {
+                    // Nested: keep it simple and drop overlapped neighbours.
+                    std::vector<StructField> out;
+                    uint32_t end = 0;
+                    for (auto& f : *fields)
+                    {
+                        if (f.offset < end) continue;
+                        out.push_back(f);
+                        end = f.offset + FieldSize(f.kind, f.len, is64);
+                    }
+                    *fields = out;
+                }
+                m_structSaveAt = ImGui::GetTime() + 1.0;
+            }
+        m_structPending = {};
+    }
+
+    // Rename / edit-value popup.
+    if (m_structOpenEdit)
+    {
+        ImGui::OpenPopup("##structedit");
+        m_structOpenEdit = false;
+    }
+    if (ImGui::BeginPopup("##structedit"))
+    {
+        StructDef* s = findDef(m_structEdit.id);
+        std::vector<StructField>* fields = s ? fieldsAt(*s, m_structEdit.path) : nullptr;
+        StructField* f = nullptr;
+        if (fields)
+            for (auto& x : *fields) if (x.offset == m_structEdit.offset) f = &x;
+        if (!f) ImGui::CloseCurrentPopup();
+        else
+        {
+            ImGui::TextDisabled(m_structEdit.mode == 2 ? "Rename field %04X" : "New value for field %04X (Enter to write)", f->offset);
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(Px(240));
+            bool enter = ImGui::InputText("##v", m_structBuf, sizeof(m_structBuf), ImGuiInputTextFlags_EnterReturnsTrue);
+            if (enter)
+            {
+                if (m_structEdit.mode == 2)
+                {
+                    f->name = m_structBuf;
+                    f->user = true; // a named field keeps its type when re-guessing
+                    m_structSaveAt = ImGui::GetTime() + 1.0;
+                }
+                else
+                {
+                    // Address of the field in the chosen instance (walk the pointer path for nested fields).
+                    uint64_t at = 0;
+                    bool okAddr = EvaluateAddress(m_proc, s->instances[m_structEdit.inst], at) && at;
+                    size_t pos = 0;
+                    const std::string& full = m_structEdit.path;
+                    while (okAddr && !full.empty())
+                    {
+                        size_t slash = full.find('/', pos);
+                        uint32_t off = (uint32_t)strtoul(full.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos).c_str(), nullptr, 16);
+                        uint64_t next = 0;
+                        okAddr = m_proc.ReadPointer(at + off, next) && next;
+                        at = next;
+                        if (slash == std::string::npos) break;
+                        pos = slash + 1;
+                    }
+                    bool hex;
+                    ValueType vt = EditType(f->kind, is64, hex);
+                    ParsedValue pv = ParseValue(vt, m_structBuf, hex);
+                    const uint32_t room = FieldSize(f->kind, f->len, is64);
+                    if (okAddr && pv.ok)
+                    {
+                        std::vector<uint8_t> bytes = pv.bytes;
+                        if (bytes.size() > room) bytes.resize(room);
+                        if ((vt == ValueType::String || vt == ValueType::WString) && bytes.size() < room) bytes.resize(bytes.size() + (vt == ValueType::WString ? 2 : 1), 0);
+                        if (!m_proc.Write(at + f->offset, bytes.data(), bytes.size())) Log("Write failed at " + AddrText(at + f->offset));
+                    }
+                    else Log(pv.ok ? "Could not resolve the field's address" : std::string("Not a valid ") + ValueTypeName(vt) + " value");
+                }
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    if (m_structSaveAt != 0 && ImGui::GetTime() >= m_structSaveAt)
+    {
+        SaveStructs(m_structs, kStructFile);
+        m_structSaveAt = 0;
+    }
+    ImGui::End();
+}

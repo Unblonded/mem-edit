@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "app/app_ui.h"
 
 #include "code/decompiler.h"
 #include "ui/glass.h"
@@ -27,27 +28,6 @@
 
 namespace
 {
-// Icon + label; the ### part is the stable window ID used by the layout and the .ini.
-const char* kWinScanner = ICON_SEARCH "  Scanner###Scanner";
-const char* kWinResults = ICON_LIST "  Scan Results###Scan Results";
-const char* kWinHex = ICON_CHIP "  Memory View###Memory View";
-const char* kWinWatch = ICON_STAR "  Address List###Address List";
-const char* kWinRegions = ICON_GRID "  Memory Regions###Memory Regions";
-const char* kWinModules = ICON_PUZZLE "  Modules###Modules";
-const char* kWinLog = ICON_LOG "  Log###Log";
-const char* kWinDecompile = ICON_CODE "  Decompile###Decompile";
-const char* kWinAob = ICON_FLASH "  AOB Scan###AOB Scan";
-const char* kWinOpcodes = ICON_DOC "  Opcodes###Opcodes";
-const char* kWinCppHook = ICON_CODE "  C++ Hooks###C++ Hooks";
-const char* kWinDebugger = ICON_PULSE "  Debugger###Debugger";
-
-// Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
-// monochrome palette.
-const ImVec4 kColErr(0.90f, 0.58f, 0.58f, 1.0f);
-const ImVec4 kColOk(0.70f, 0.82f, 0.74f, 1.0f);
-const ImVec4 kColChanged(0.92f, 0.64f, 0.58f, 1.0f);
-const ImVec4 kColAccent = Glass::kAccentHi;
-
 std::string Lower(std::string s)
 {
     for (auto& c : s) c = (char)tolower((unsigned char)c);
@@ -58,16 +38,6 @@ bool Contains(const std::string& hay, const char* needle)
 {
     if (!needle || !*needle) return true;
     return Lower(hay).find(Lower(needle)) != std::string::npos;
-}
-
-std::string HumanSize(uint64_t b)
-{
-    char buf[32];
-    if (b >= (1ull << 30)) snprintf(buf, sizeof(buf), "%.2f GB", b / (double)(1ull << 30));
-    else if (b >= (1ull << 20)) snprintf(buf, sizeof(buf), "%.2f MB", b / (double)(1ull << 20));
-    else if (b >= 1024) snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
-    else snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)b);
-    return buf;
 }
 
 std::wstring Utf8ToWide(const std::string& s)
@@ -122,6 +92,7 @@ void App::Init(void* hwnd, ImFont* uiFont, ImFont* monoFont)
     m_hex.onDecompile = [this](uint64_t a) { StartDecompile(a); };
     m_hex.onRequestAttach = [this] { m_openPicker = true; };
     m_hex.onMakeSignature = [this](uint64_t a) { OpenSigMaker(a); };
+    m_hex.drawToolsMenu = [this](uint64_t a) { DrawAddressTools(a, ValueType::Int32); };
     m_hex.drawDetourMenu = [this](uint64_t a) { DrawDetourMenu(a); };
     m_hex.onExplain = [this](const std::string& insn) { OpenOpcodes(insn); };
     m_hex.onAssembleHook = [this](uint64_t a, const std::vector<uint8_t>& bytes, std::string& status) -> bool {
@@ -202,6 +173,19 @@ void App::Detach()
     m_cpp.Detach();
     m_cppSites.clear();
     m_cppAppliedSites.clear();
+    m_graphs.clear();
+    m_speed.Reset();
+    m_speedUi = 1.0f;
+    StopUnityFind();
+    m_unity.Reset();
+    m_strScan.Reset();
+    m_strSel = -1;
+    m_strViewFor = nullptr;
+    m_strModule.clear();
+    m_unityInstances.clear();
+    m_unitySel = -1;
+    m_unityViewDump = nullptr;
+    m_rttiCache.clear();
     m_cppRunPending = false;
     m_patches.clear();
     // Undo detours and free their caves while we still have the handle.
@@ -257,8 +241,52 @@ static size_t WatchSize(const WatchEntry& w)
     return w.type == ValueType::WString ? (size_t)len * 2 : (size_t)len;
 }
 
+// Freeze / unfreeze an entry at its current value (strings freeze up to their terminator).
+bool App::SetWatchFrozen(WatchEntry& w, bool on)
+{
+    std::vector<uint8_t> buf(WatchSize(w));
+    if (!on || !w.resolved || !m_proc.ReadExact(w.address, buf.data(), buf.size())) { w.frozen = false; return !on; }
+    w.frozen = true;
+    w.frozenBytes = buf;
+    if (w.type == ValueType::String)
+    {
+        auto z = std::find(w.frozenBytes.begin(), w.frozenBytes.end(), 0);
+        if (z != w.frozenBytes.end()) w.frozenBytes.erase(z + 1, w.frozenBytes.end());
+    }
+    return true;
+}
+
+// Writes `text` (parsed as the entry's type) to the entry; a frozen entry stays frozen at the new value.
+bool App::WriteWatch(WatchEntry& w, const std::string& text)
+{
+    ParsedValue v = ParseValue(w.type, text, w.hex);
+    if (!v.ok) return false;
+    if (w.type == ValueType::String || w.type == ValueType::WString)
+    {
+        v.bytes.push_back(0);
+        if (w.type == ValueType::WString) v.bytes.push_back(0);
+    }
+    if (!w.resolved || !m_proc.Write(w.address, v.bytes.data(), v.bytes.size())) return false;
+    if (w.frozen) w.frozenBytes = v.bytes;
+    return true;
+}
+
+void App::Background()
+{
+    PollHotkeys();
+    // Frame() keeps frozen values written; while nothing is drawn (minimized, or covered by a
+    // fullscreen game) do it here, so a freeze holds while you play.
+    const uint64_t now = GetTickCount64();
+    if (now - m_lastFrameTick > 50 && now - m_lastBackgroundWatch >= 15)
+    {
+        m_lastBackgroundWatch = now;
+        UpdateWatches();
+    }
+}
+
 void App::Frame()
 {
+    m_lastFrameTick = GetTickCount64();
     if (m_proc.IsOpen() && !m_proc.IsAlive())
     {
         // A running scan must finish (cancelled) before we can detach.
@@ -342,6 +370,13 @@ void App::Frame()
     if (m_showOpcodes) DrawOpcodes();
     CppPoll();
     if (m_showCppHook) DrawCppHooks();
+    SampleGraphs();
+    if (m_showStructs) DrawStructures();
+    if (m_showGraph) DrawGraph();
+    if (m_showSpeed) DrawSpeedhack();
+    if (m_showUnity) DrawUnity();
+    if (m_showStrings) DrawStrings();
+    if (m_showHotkeys) DrawHotkeys();
     if (m_showPtrScan) DrawPointerScan();
     if (m_showAob) DrawAobScan();
     DrawTraceWindows();
@@ -459,6 +494,17 @@ void App::DrawMenuBar()
     if (ImGui::MenuItem("Pointer scan")) m_showPtrScan = true;
     if (ImGui::MenuItem("AOB scan")) m_showAob = true;
     if (ImGui::MenuItem("C++ hooks")) { m_showCppHook = true; ImGui::SetWindowFocus(kWinCppHook); }
+    if (ImGui::BeginMenu("Tools"))
+    {
+        if (ImGui::MenuItem(kWinStruct)) { m_showStructs = true; ImGui::SetWindowFocus(kWinStruct); }
+        if (ImGui::MenuItem(kWinGraph)) { m_showGraph = true; ImGui::SetWindowFocus(kWinGraph); }
+        if (ImGui::MenuItem(kWinSpeed)) { m_showSpeed = true; ImGui::SetWindowFocus(kWinSpeed); }
+        if (ImGui::MenuItem(kWinUnity)) { m_showUnity = true; ImGui::SetWindowFocus(kWinUnity); }
+        if (ImGui::MenuItem(kWinStrings)) OpenStrings("");
+        if (ImGui::MenuItem(kWinHotkeys)) { m_showHotkeys = true; ImGui::SetWindowFocus(kWinHotkeys); }
+        //@TOOLS@
+        ImGui::EndMenu();
+    }
     if (ImGui::BeginMenu("Debugger"))
     {
         // The two backends don't share hardware-breakpoint slots, so only switch when nothing is
@@ -1100,6 +1146,7 @@ void App::DrawResults()
                     ImGui::Separator();
                     if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(a); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
                     if (ImGui::MenuItem(ICON_SEARCH "  Pointer scan for this address")) OpenPointerScan(a);
+                    DrawAddressTools(a, st.type);
                     ImGui::Separator();
                     if (ImGui::MenuItem(n > 1 ? ICON_COPY "  Copy selected addresses" : ICON_COPY "  Copy address", "Ctrl+C"))
                         copySelected();
@@ -1552,6 +1599,9 @@ void App::DrawAddressList()
                         m_showHex = true;
                         ImGui::SetWindowFocus(kWinHex);
                     }
+                    ImGui::BeginDisabled(!w.resolved);
+                    DrawAddressTools(w.address, w.type);
+                    ImGui::EndDisabled();
                     ImGui::Separator();
                     if (ImGui::MenuItem("Find out what writes to this address", nullptr, false, w.resolved))
                         StartTrace(w.address, (int)std::min<size_t>(sz, 8), TraceKind::Writes);
@@ -1834,6 +1884,7 @@ void App::DrawModules()
                     m_opts.includeImage = true;
                     Log("Scan range set to " + m.name + " (enable/disable 'Writable only' as needed)");
                 }
+                if (ImGui::MenuItem("Find string references")) OpenStrings(m.name);
                 if (ImGui::MenuItem("Dump module to file...")) DumpMemory(m.base, m.size, m.name);
                 if (ImGui::MenuItem("Copy base address")) ImGui::SetClipboardText(ToHex(m.base).c_str());
                 if (ImGui::MenuItem("Copy path")) ImGui::SetClipboardText(m.path.c_str());

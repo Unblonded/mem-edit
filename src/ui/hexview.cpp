@@ -976,6 +976,7 @@ void HexView::DrawContextMenu(Process& proc)
             if (ImGui::MenuItem(ValueTypeName((ValueType)t))) onAddToList(a, (ValueType)t);
         ImGui::EndMenu();
     }
+    if (drawToolsMenu) drawToolsMenu(a);
     if (onFindAccess)
     {
         int size = (int)std::min<size_t>(n, 8);
