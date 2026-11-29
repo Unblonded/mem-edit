@@ -1,4 +1,4 @@
-// veh_agent.dll - injected into the target by mem-edit's VEH debugger.
+// veh_agent.dll - injected into the target by x90's VEH debugger.
 //
 // Two watchpoint methods, both handled by a vectored exception handler *inside* the target, so no
 // Windows debugger is ever attached:

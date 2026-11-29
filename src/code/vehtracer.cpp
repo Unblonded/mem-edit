@@ -182,7 +182,7 @@ bool VehTracer::InjectAgent(std::string& error)
     dll = (slash == std::wstring::npos ? L"" : dll.substr(0, slash + 1)) + L"veh_agent.dll";
     if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES)
     {
-        error = "veh_agent.dll was not found next to mem-edit.exe.";
+        error = "veh_agent.dll was not found next to x90.exe.";
         return false;
     }
 

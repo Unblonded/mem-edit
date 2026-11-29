@@ -1,4 +1,4 @@
-// memhook.h - the ABI mem-edit compiles your C++ against for the "C++ Hooks" window.
+// memhook.h - the ABI x90 compiles your C++ against for the "C++ Hooks" window.
 //
 // You write up to two functions; both are optional:
 //
@@ -82,7 +82,7 @@ template <class T> inline void Write(uint64_t addr, T v)
 } // namespace memhook
 
 // User entry points. /alternatename makes each optional: if you don't define it, it falls back to an
-// empty default, and mem-edit only arms the per-call hook when you actually wrote OnCall.
+// empty default, and x90 only arms the per-call hook when you actually wrote OnCall.
 extern "C" void OnCall(int site, memhook::Regs* r);
 extern "C" void OnRun(const char* args);
 extern "C" void memhook_DefaultOnCall(int, memhook::Regs*) {}

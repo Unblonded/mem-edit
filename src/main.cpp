@@ -1,4 +1,4 @@
-// Memory Browser - Dear ImGui + DirectX 11 front end.
+// x90 - Dear ImGui + DirectX 11 front end.
 #include "app/app.h"
 
 #include "imgui.h"
@@ -350,7 +350,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     HICON smallIcon = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                         GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     WNDCLASSEXW wc{ sizeof(wc), CS_CLASSDC, WndProc, 0, 0, hInstance, bigIcon ? bigIcon : LoadIconW(nullptr, IDI_APPLICATION),
-                    LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, L"MemoryBrowserClass", smallIcon };
+                    LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, L"X90Class", smallIcon };
     RegisterClassExW(&wc);
     // Fit the window inside the primary monitor's work area and center it.
     RECT work{ 0, 0, 1920, 1080 };
@@ -359,7 +359,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     int winW = (int)std::min(1600 * dpi, workW * 0.92f), winH = (int)std::min(950 * dpi, workH * 0.92f);
     // Without a redirection bitmap the window's pixels come only from DirectComposition.
     const bool wantGlass = SupportsSystemBackdrop();
-    HWND hwnd = CreateWindowExW(wantGlass ? WS_EX_NOREDIRECTIONBITMAP : 0, wc.lpszClassName, L"Memory Browser",
+    HWND hwnd = CreateWindowExW(wantGlass ? WS_EX_NOREDIRECTIONBITMAP : 0, wc.lpszClassName, L"x90",
                                 WS_OVERLAPPEDWINDOW, work.left + (workW - winW) / 2, work.top + (workH - winH) / 2, winW,
                                 winH, nullptr, nullptr, wc.hInstance, nullptr);
 
@@ -376,7 +376,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     {
         CleanupDeviceD3D();
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
-        MessageBoxW(nullptr, L"Failed to create a Direct3D 11 device.", L"Memory Browser", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Failed to create a Direct3D 11 device.", L"x90", MB_ICONERROR);
         return 1;
     }
     if (g_glass)

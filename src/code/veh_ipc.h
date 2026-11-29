@@ -1,5 +1,5 @@
 #pragma once
-// Shared memory layout for the VEH debugger. The host (mem-edit) creates one of these blocks in a
+// Shared memory layout for the VEH debugger. The host (x90) creates one of these blocks in a
 // named file mapping, injects veh_agent.dll into the target, and the agent opens the same mapping.
 // The agent installs a vectored exception handler + hardware breakpoints inside the target and
 // appends every hit here; the host polls and disassembles them. Both sides include this header, so

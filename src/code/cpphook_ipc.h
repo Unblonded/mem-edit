@@ -1,5 +1,5 @@
 #pragma once
-// Shared memory layout for the C++ hook runner. The host (mem-edit) compiles the user's C++ into a
+// Shared memory layout for the C++ hook runner. The host (x90) compiles the user's C++ into a
 // DLL, injects it, and both sides talk through one named file mapping (keyed by the target pid).
 //
 // The injected DLL, from a worker thread it starts in DllMain:

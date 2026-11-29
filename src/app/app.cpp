@@ -4410,7 +4410,7 @@ void App::SaveSigList()
         Log("Could not write the signature list");
         return;
     }
-    f << "# Memory Browser signatures: name = pattern\n";
+    f << "# x90 signatures: name = pattern\n";
     for (const auto& e : m_sigList)
     {
         std::string n = e.name;

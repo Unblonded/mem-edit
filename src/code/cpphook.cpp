@@ -93,7 +93,7 @@ bool CppHook::Available(std::string& whyNot) const
     std::string vc;
     if (FindCompiler(vc)) return true;
     whyNot = "No Visual C++ compiler was found. Install the \"Desktop development with C++\" workload "
-             "(the same one that builds mem-edit) so cl.exe is available.";
+             "(the same one that builds x90) so cl.exe is available.";
     return false;
 }
 

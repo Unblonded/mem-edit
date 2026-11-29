@@ -1,4 +1,4 @@
-// TestTarget - a small "game" to practice with Memory Browser.
+// TestTarget - a small "game" to practice with x90.
 // Every value here is something the browser can find, edit, freeze or follow.
 #include <windows.h>
 #include <conio.h>
@@ -208,7 +208,7 @@ static void Draw(double t)
 
 int main()
 {
-    SetConsoleTitleW(L"TestTarget - practice target for Memory Browser");
+    SetConsoleTitleW(L"TestTarget - practice target for x90");
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     CONSOLE_CURSOR_INFO ci = { 1, FALSE };
     SetConsoleCursorInfo(out, &ci);

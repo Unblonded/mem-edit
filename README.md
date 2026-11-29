@@ -1,4 +1,4 @@
-# Memory Browser
+# x90
 
 [![Build](https://github.com/Unblonded/mem-edit/actions/workflows/build.yml/badge.svg)](https://github.com/Unblonded/mem-edit/actions/workflows/build.yml)
 
@@ -9,7 +9,7 @@ A process memory browser / scanner / editor for Windows, built with C++20, Dear 
 ## Build
 
 Open `MemoryBrowser.sln` in Visual Studio 2026 (toolset v145, Windows 10/11 SDK) and build **Release | x64**.
-The exe lands in `bin\Release\mem-edit.exe`. Run it as administrator to attach to elevated processes.
+The exe lands in `bin\Release\x90.exe`. Run it as administrator to attach to elevated processes.
 
 Command line alternative (Developer PowerShell):
 
@@ -51,7 +51,7 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
   - **Patches** – every change is tracked here with the original bytes kept, so each can be toggled off/on or
     removed, individually or all at once. Patches live only in the target's memory.
 - **C++ hooks** – hook a function and write C++ that runs inside the target, recompiled live (Tools → C++ hooks,
-  or right-click a function → *Hook with C++*). mem-edit compiles your code with the Visual C++ toolchain, injects
+  or right-click a function → *Hook with C++*). x90 compiles your code with the Visual C++ toolchain, injects
   it, and hot-swaps it on each rebuild. Two entry points, both optional: `OnCall(Regs*)` runs on every call (edit
   `rcx`/`rdx`/`r8`/`r9` to change the arguments, or set `skipOriginal` to suppress the original), and `OnRun(args)`
   runs on demand from the window with custom parameters. `Original` calls the un-hooked function, and `Print` /
@@ -60,7 +60,7 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
 ## Practice target
 
 The solution also builds `bin\Release\TestTarget.exe`, a console "game" to practise on. Start it, then attach to it
-from Memory Browser (Ctrl+O). Press **A** in TestTarget to reveal the answers.
+from x90 (Ctrl+O). Press **A** in TestTarget to reveal the answers.
 
 1. **Exact value** – scan Int32 `100` (Health), press **D** in the target, Next Scan `93`. One green
    `TestTarget.exe+...` result remains. Double-click it, then tick *Freeze* and press **D** again: health no longer drops.
