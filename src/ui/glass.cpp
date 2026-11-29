@@ -51,15 +51,15 @@ void Halo(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, ImVec4 col, floa
 void DecoratePane(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, bool focused, bool drawBorder)
 {
     dl->PushClipRect(p0, p1, false);
-    Sheen(dl, p0, p1, rounding, ImGui::GetFontSize() * 3.2f, 0.055f);
+    Sheen(dl, p0, p1, rounding, ImGui::GetFontSize() * 2.4f, 0.025f);
     if (drawBorder)
         dl->AddRect(ImVec2(p0.x + 0.5f, p0.y + 0.5f), ImVec2(p1.x - 0.5f, p1.y - 0.5f), IM_COL32(255, 255, 255, 20), rounding);
     // Specular rim: brighter, accent-tinted on the focused pane.
     float inset = ImMax(rounding, 1.f);
-    ImU32 rim = focused ? Col(Glass::kAccentHi, 0.85f) : IM_COL32(255, 255, 255, 70);
+    ImU32 rim = focused ? Col(Glass::kAccentHi, 0.55f) : IM_COL32(255, 255, 255, 34);
     SpecularLine(dl, p0.x + inset, p1.x - inset, p0.y + 0.5f, rim);
     // Faint secondary reflection along the bottom edge.
-    SpecularLine(dl, p0.x + inset * 2, p1.x - inset * 2, p1.y - 1.5f, IM_COL32(255, 255, 255, 14));
+    SpecularLine(dl, p0.x + inset * 2, p1.x - inset * 2, p1.y - 1.5f, IM_COL32(255, 255, 255, 8));
     dl->PopClipRect();
 }
 } // namespace
@@ -118,18 +118,18 @@ static void DrawBackdrop(ImGuiViewport* vp)
     const float t = (float)ImGui::GetTime();
     const float diag = sqrtf(sz.x * sz.x + sz.y * sz.y);
 
-    // Base wash: ink, lifting slightly toward the steel tone at the top-left.
-    dl->AddRectFilledMultiColor(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(46, 56, 80, 70), IM_COL32(22, 26, 38, 60),
-                                IM_COL32(12, 14, 22, 70), IM_COL32(22, 26, 38, 60));
+    // Base wash: near-black, lifting slightly toward grey at the top-left.
+    dl->AddRectFilledMultiColor(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(34, 34, 36, 90), IM_COL32(18, 18, 20, 80),
+                                IM_COL32(8, 8, 9, 90), IM_COL32(18, 18, 20, 80));
 
-    // Drifting light pools on slow Lissajous paths, all in the one steel tone so the
-    // field stays duotone; the translucent panels refract them.
+    // Faint drifting light pools on slow Lissajous paths, all neutral grey so the
+    // field stays monochrome; the panes sit over them.
     struct Orb { ImVec4 col; float r, sx, sy, px, py, ax, ay, cx, cy; };
     const ImVec4 tone = kAccent;
     const Orb orbs[] = {
-        { ImVec4(tone.x, tone.y, tone.z, 0.30f), 0.45f, 0.050f, 0.071f, 0.0f, 1.3f, 0.32f, 0.30f, 0.30f, 0.35f },
-        { ImVec4(tone.x, tone.y, tone.z, 0.20f), 0.36f, 0.043f, 0.057f, 2.1f, 0.4f, 0.30f, 0.34f, 0.72f, 0.40f },
-        { ImVec4(kAccentDeep.x, kAccentDeep.y, kAccentDeep.z, 0.35f), 0.32f, 0.061f, 0.039f, 4.0f, 2.6f, 0.36f, 0.28f, 0.55f, 0.75f },
+        { ImVec4(tone.x, tone.y, tone.z, 0.07f), 0.45f, 0.050f, 0.071f, 0.0f, 1.3f, 0.32f, 0.30f, 0.30f, 0.35f },
+        { ImVec4(tone.x, tone.y, tone.z, 0.045f), 0.36f, 0.043f, 0.057f, 2.1f, 0.4f, 0.30f, 0.34f, 0.72f, 0.40f },
+        { ImVec4(kAccentDeep.x, kAccentDeep.y, kAccentDeep.z, 0.08f), 0.32f, 0.061f, 0.039f, 4.0f, 2.6f, 0.36f, 0.28f, 0.55f, 0.75f },
     };
     for (const Orb& o : orbs)
     {
@@ -231,37 +231,26 @@ Fonts& GetFonts()
     return fonts;
 }
 
-void RamLogo(ImDrawList* dl, ImVec2 p0, float s)
+void AsmLogo(ImDrawList* dl, ImVec2 p0, float s, ImFont* mono)
 {
     const ImVec2 p1(p0.x + s, p0.y + s);
-    const float r = s * 0.23f;
-    dl->AddRectFilled(p0, p1, IM_COL32(24, 30, 46, 255), r);
-    Sheen(dl, p0, p1, r, s * 0.5f, 0.10f);
-    dl->AddRect(p0, p1, Col(kAccentHi, 0.40f), r);
+    const float r = s * 0.22f;
+    dl->AddRectFilled(p0, p1, IM_COL32(22, 22, 24, 255), r);
+    dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 60), r);
 
-    // Board.
-    const float sw = s * 0.84f, sh = s * 0.44f;
-    const ImVec2 a(IM_ROUND(p0.x + (s - sw) * 0.5f), IM_ROUND(p0.y + (s - sh) * 0.5f + s * 0.02f));
-    const ImVec2 b(a.x + IM_ROUND(sw), a.y + IM_ROUND(sh));
-    dl->AddRectFilledMultiColor(a, b, IM_COL32(205, 222, 250, 255), IM_COL32(205, 222, 250, 255),
-                                IM_COL32(120, 145, 196, 255), IM_COL32(120, 145, 196, 255));
-
-    // Chips across the top.
-    const int n = s >= 28 ? 4 : 3;
-    const float padX = (b.x - a.x) * 0.08f, gap = ImMax(1.f, (b.x - a.x) * 0.05f);
-    const float cw = ((b.x - a.x) - 2 * padX - (n - 1) * gap) / n;
-    const float cy0 = a.y + (b.y - a.y) * 0.14f, cy1 = a.y + (b.y - a.y) * 0.60f;
-    for (int i = 0; i < n; i++)
-    {
-        float x = a.x + padX + i * (cw + gap);
-        dl->AddRectFilled(ImVec2(x, cy0), ImVec2(x + cw, cy1), IM_COL32(20, 24, 36, 255), s * 0.03f);
-    }
-
-    // Contact strip with the off-centre key notch.
-    const float py0 = a.y + (b.y - a.y) * 0.72f, py1 = a.y + (b.y - a.y) * 0.92f;
-    dl->AddRectFilled(ImVec2(a.x + padX * 0.6f, py0), ImVec2(b.x - padX * 0.6f, py1), IM_COL32(236, 242, 252, 255));
-    const float nx = a.x + (b.x - a.x) * 0.40f, nw = ImMax(1.f, (b.x - a.x) * 0.06f);
-    dl->AddRectFilled(ImVec2(nx, py0 - 1), ImVec2(nx + nw, b.y), IM_COL32(24, 30, 46, 255));
+    // "90" - the x86 NOP - with a block caret, centred.
+    ImFont* font = mono ? mono : ImGui::GetFont();
+    const float fs = IM_ROUND(s * 0.56f);
+    const char* text = "90";
+    ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, text);
+    const float caretW = ImMax(2.f, IM_ROUND(s * 0.11f)), gap = ImMax(1.f, IM_ROUND(s * 0.04f));
+    const float x = IM_ROUND(p0.x + (s - (ts.x + gap + caretW)) * 0.5f);
+    const float y = IM_ROUND(p0.y + (s - ts.y) * 0.5f);
+    dl->AddText(font, fs, ImVec2(x, y), IM_COL32(238, 238, 238, 255), text);
+    // The caret spans the digits' cap height (about 60% of the line, centred).
+    const float capH = ts.y * 0.62f, cy = IM_ROUND(y + (ts.y - capH) * 0.5f);
+    dl->AddRectFilled(ImVec2(x + ts.x + gap, cy), ImVec2(x + ts.x + gap + caretW, cy + IM_ROUND(capH)),
+                      IM_COL32(238, 238, 238, 170));
 }
 
 bool AccentButton(const char* label, const ImVec2& sizeArg)
@@ -281,12 +270,12 @@ bool AccentButton(const char* label, const ImVec2& sizeArg)
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float r = st.FrameRounding;
-    if (hovered) Halo(dl, p0, p1, r, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.30f), ImGui::GetFontSize() * 0.6f);
+    if (hovered) Halo(dl, p0, p1, r, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.12f), ImGui::GetFontSize() * 0.4f);
     ImVec4 fill = held ? kAccentDeep : hovered ? kAccentHi : kAccent;
     dl->AddRectFilled(p0, p1, ImGui::GetColorU32(fill), r);
     // Glassy highlight over the upper half, and a crisp light rim.
-    Sheen(dl, p0, ImVec2(p1.x, (p0.y + p1.y) * 0.5f), r, size.y * 0.5f, held ? 0.05f : 0.22f);
-    dl->AddRect(p0, p1, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.28f)), r);
+    // Flat fill: no glare, just a crisp rim.
+    dl->AddRect(p0, p1, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.18f)), r);
 
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));

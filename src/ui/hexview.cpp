@@ -17,14 +17,14 @@
 
 namespace
 {
-const ImU32 kColAddr = IM_COL32(120, 140, 175, 255);
-const ImU32 kColByte = IM_COL32(220, 222, 228, 255);
-const ImU32 kColZero = IM_COL32(110, 112, 120, 255);
-const ImU32 kColInvalid = IM_COL32(80, 80, 88, 255);
-const ImU32 kColAscii = IM_COL32(170, 185, 215, 255);
-const ImU32 kColChanged = IM_COL32(242, 148, 132, 255);
-const ImU32 kColSel = IM_COL32(143, 171, 219, 70);
-const ImU32 kColCursor = IM_COL32(199, 217, 247, 255);
+const ImU32 kColAddr = IM_COL32(128, 128, 132, 255);
+const ImU32 kColByte = IM_COL32(222, 222, 222, 255);
+const ImU32 kColZero = IM_COL32(98, 98, 102, 255);
+const ImU32 kColInvalid = IM_COL32(70, 70, 72, 255);
+const ImU32 kColAscii = IM_COL32(176, 176, 180, 255);
+const ImU32 kColChanged = IM_COL32(232, 160, 150, 255);
+const ImU32 kColSel = IM_COL32(255, 255, 255, 42);
+const ImU32 kColCursor = IM_COL32(240, 240, 240, 255);
 const ImU32 kColRowAlt = IM_COL32(255, 255, 255, 8);
 
 ImU32 LerpCol(ImU32 a, ImU32 b, float t)
@@ -459,8 +459,8 @@ void HexView::DrawBytes(Process& proc)
         {
             int i = (int)(m_cursor - rowAddr);
             float bx = byteX(i), ax = asciiX + i * cw;
-            ImU32 hexCol = m_asciiFocus ? IM_COL32(199, 217, 247, 90) : kColCursor;
-            ImU32 ascCol = m_asciiFocus ? kColCursor : IM_COL32(199, 217, 247, 90);
+            ImU32 hexCol = m_asciiFocus ? IM_COL32(240, 240, 240, 90) : kColCursor;
+            ImU32 ascCol = m_asciiFocus ? kColCursor : IM_COL32(240, 240, 240, 90);
             if (!m_asciiFocus && m_nibble == 1)
                 dl->AddRect(ImVec2(bx + cw - 1, y), ImVec2(bx + 2 * cw + 1, y + lh), hexCol);
             else
@@ -856,7 +856,7 @@ void HexView::DrawDisasm(Process& proc)
             ImVec2 p = ImGui::GetItemRectMin();
             dl->AddText(p, kColAddr, head);
             p.x += ImGui::CalcTextSize(head).x;
-            dl->AddText(p, IM_COL32(150, 158, 178, 255), bytes.c_str());
+            dl->AddText(p, IM_COL32(150, 150, 154, 255), bytes.c_str());
             p.x += ImGui::CalcTextSize((bytes + "  ").c_str()).x;
             if (ok) Syntax::DrawInstruction(dl, p, text);
             else dl->AddText(p, kColZero, "??");

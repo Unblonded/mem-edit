@@ -36,16 +36,21 @@ struct WatchEntry
     bool selected = false; // row selection in the address list; follows the entry when sorted
 };
 
-// One "find out what writes/accesses this address" window.
+// One "find out what writes/accesses this address" tab in the Debugger window. Stopping frees the
+// breakpoint slot but keeps the tab and its results; closing the tab discards it.
 struct TraceWindow
 {
-    int slot = -1;
+    int id = 0;            // unique per tab (stable ImGui id; slots get reused)
+    int slot = -1;         // breakpoint slot while running, -1 once stopped
     TraceKind kind = TraceKind::Writes;
     uint64_t address = 0;
     int size = 4;
     std::string label;
     bool open = true;
+    bool stopRequested = false;
+    std::vector<TraceHit> frozen; // results captured when the trace was stopped
     uint64_t selected = 0; // instruction address of the selected row
+    bool Running() const { return slot >= 0; }
 };
 
 class App
@@ -165,6 +170,10 @@ private:
     int m_debuggerMode = 0; // 0 = Windows debugger, 1 = VEH (injected)
     ITracer* Dbg() { return m_debuggerMode == 1 ? (ITracer*)&m_veh : (ITracer*)&m_tracer; }
     std::vector<TraceWindow> m_traces;
+    int m_nextTraceId = 1;
+    int m_traceFocus = 0;   // select this tab id on the next frame
+    bool StartTraceSlot(TraceWindow& t); // (re)arm a breakpoint for a tab; false + log on failure
+    void StopTrace(TraceWindow& t);
     std::map<uint64_t, std::vector<uint8_t>> m_patches; // instruction address -> original bytes
 
     // Decompile view

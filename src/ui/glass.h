@@ -3,17 +3,16 @@
 
 #include <string>
 
-// "Liquid glass" look: a slowly drifting colour field behind the interface, and
-// specular rims plus a soft top sheen on every panel so translucent windows read
-// as panes of glass over it.
+// Monochrome look: a near-black field with faint drifting grey light behind the interface,
+// and hairline rims plus a subtle top sheen on every panel.
 namespace Glass
 {
-// Duotone: deep ink plus a single pale steel-blue tone, in three strengths.
+// Monochrome: near-black ink plus neutral greys up to off-white, in three strengths.
 // Shared by the theme and custom-drawn widgets.
-inline const ImVec4 kInk(0.055f, 0.066f, 0.100f, 1.0f);
-inline const ImVec4 kAccent(0.56f, 0.67f, 0.86f, 1.0f);
-inline const ImVec4 kAccentHi(0.78f, 0.85f, 0.97f, 1.0f);
-inline const ImVec4 kAccentDeep(0.33f, 0.41f, 0.58f, 1.0f);
+inline const ImVec4 kInk(0.045f, 0.045f, 0.050f, 1.0f);
+inline const ImVec4 kAccent(0.86f, 0.86f, 0.87f, 1.0f);
+inline const ImVec4 kAccentHi(0.97f, 0.97f, 0.97f, 1.0f);
+inline const ImVec4 kAccentDeep(0.52f, 0.52f, 0.54f, 1.0f);
 
 // Soft radial falloff: `col` at the centre easing out to transparent at `radius`.
 void Glow(ImDrawList* dl, ImVec2 center, float radius, ImVec4 col);
@@ -44,10 +43,11 @@ struct Fonts
 };
 Fonts& GetFonts();
 
-// The brand mark (same design as res/app.ico): a RAM stick on a dark glass tile, `size` square.
-void RamLogo(ImDrawList* dl, ImVec2 p0, float size);
+// The brand mark (same design as res/app.ico): "90" (the x86 NOP) and a block caret on a charcoal
+// tile, `size` square. Pass the monospace font.
+void AsmLogo(ImDrawList* dl, ImVec2 p0, float size, ImFont* mono);
 
-// Filled steel-blue button for a panel's primary action. Honours BeginDisabled().
+// Filled off-white button for a panel's primary action. Honours BeginDisabled().
 bool AccentButton(const char* label, const ImVec2& size = ImVec2(0, 0));
 
 // Centred placeholder for a panel with nothing to show: icon badge, title, hint and an

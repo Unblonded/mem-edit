@@ -9,20 +9,20 @@
 namespace Syntax
 {
 // Instruction classes
-inline const ImVec4 kCall(0.94f, 0.76f, 0.46f, 1.f);    // amber   call
-inline const ImVec4 kJump(0.95f, 0.61f, 0.47f, 1.f);    // coral   jmp / jcc / loop
-inline const ImVec4 kRet(0.93f, 0.50f, 0.60f, 1.f);     // rose    ret
-inline const ImVec4 kMove(0.62f, 0.76f, 0.96f, 1.f);    // sky     mov / lea / push / pop
-inline const ImVec4 kArith(0.46f, 0.84f, 0.77f, 1.f);   // teal    add / sub / xor / shifts
-inline const ImVec4 kCompare(0.77f, 0.66f, 0.96f, 1.f); // violet  cmp / test
-inline const ImVec4 kSimd(0.88f, 0.66f, 0.91f, 1.f);    // orchid  SSE / AVX / x87
-inline const ImVec4 kSystem(0.96f, 0.47f, 0.47f, 1.f);  // red     syscall / int / cpuid
+inline const ImVec4 kCall(0.87f, 0.77f, 0.60f, 1.f);    // amber   call
+inline const ImVec4 kJump(0.84f, 0.65f, 0.57f, 1.f);    // coral   jmp / jcc / loop
+inline const ImVec4 kRet(0.80f, 0.56f, 0.62f, 1.f);     // rose    ret
+inline const ImVec4 kMove(0.67f, 0.75f, 0.86f, 1.f);    // sky     mov / lea / push / pop
+inline const ImVec4 kArith(0.58f, 0.79f, 0.75f, 1.f);   // teal    add / sub / xor / shifts
+inline const ImVec4 kCompare(0.75f, 0.69f, 0.86f, 1.f); // violet  cmp / test
+inline const ImVec4 kSimd(0.82f, 0.70f, 0.84f, 1.f);    // orchid  SSE / AVX / x87
+inline const ImVec4 kSystem(0.81f, 0.54f, 0.54f, 1.f);  // red     syscall / int / cpuid
 // Operands and other tokens
-inline const ImVec4 kRegister(0.84f, 0.88f, 0.97f, 1.f);
-inline const ImVec4 kNumber(0.71f, 0.87f, 0.56f, 1.f);  // green
-inline const ImVec4 kModule(0.62f, 0.84f, 0.78f, 1.f);  // module names (same green as static addresses)
-inline const ImVec4 kPunct(0.52f, 0.58f, 0.70f, 1.f);   // brackets, commas, "qword ptr"
-inline const ImVec4 kDim(0.46f, 0.50f, 0.60f, 1.f);     // nop / int3 / padding
+inline const ImVec4 kRegister(0.86f, 0.88f, 0.93f, 1.f);
+inline const ImVec4 kNumber(0.74f, 0.83f, 0.66f, 1.f);  // green
+inline const ImVec4 kModule(0.69f, 0.81f, 0.77f, 1.f);  // module names (same green as static addresses)
+inline const ImVec4 kPunct(0.55f, 0.58f, 0.64f, 1.f);   // brackets, commas, "qword ptr"
+inline const ImVec4 kDim(0.48f, 0.50f, 0.55f, 1.f);     // nop / int3 / padding
 
 // Colour for a mnemonic such as "call" or "vmovaps".
 ImVec4 MnemonicColor(const std::string& mnemonic);

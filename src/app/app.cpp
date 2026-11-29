@@ -38,11 +38,13 @@ const char* kWinDecompile = ICON_CODE "  Decompile###Decompile";
 const char* kWinAob = ICON_FLASH "  AOB Scan###AOB Scan";
 const char* kWinOpcodes = ICON_DOC "  Opcodes###Opcodes";
 const char* kWinCppHook = ICON_CODE "  C++ Hooks###C++ Hooks";
+const char* kWinDebugger = ICON_PULSE "  Debugger###Debugger";
 
-// Status colours stay distinguishable but are muted to sit in the duotone palette.
-const ImVec4 kColErr(0.93f, 0.55f, 0.58f, 1.0f);
-const ImVec4 kColOk(0.62f, 0.84f, 0.78f, 1.0f);
-const ImVec4 kColChanged(0.95f, 0.58f, 0.52f, 1.0f);
+// Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
+// monochrome palette.
+const ImVec4 kColErr(0.90f, 0.58f, 0.58f, 1.0f);
+const ImVec4 kColOk(0.70f, 0.82f, 0.74f, 1.0f);
+const ImVec4 kColChanged(0.92f, 0.64f, 0.58f, 1.0f);
 const ImVec4 kColAccent = Glass::kAccentHi;
 
 std::string Lower(std::string s)
@@ -187,11 +189,17 @@ void App::Detach()
 {
     if (m_scanner.Busy()) return;
     if (m_proc.IsOpen()) Log("Detached from " + m_proc.Name());
+    // Keep the debugger tabs (as stopped, with their results) so detaching doesn't lose them.
+    for (auto& t : m_traces)
+    {
+        if (!t.Running()) continue;
+        t.frozen = Dbg()->Hits(t.slot);
+        t.slot = -1;
+    }
     m_tracer.Shutdown();
     m_veh.Shutdown();
     m_cpp.Detach();
     m_cppSites.clear();
-    m_traces.clear();
     m_patches.clear();
     // Undo detours and free their caves while we still have the handle.
     if (m_proc.IsOpen() && m_proc.IsAlive())
@@ -358,6 +366,7 @@ void App::SetupDefaultLayout(unsigned int id)
     ImGui::DockBuilderDockWindow(kWinRegions, bottom);
     ImGui::DockBuilderDockWindow(kWinModules, bottom);
     ImGui::DockBuilderDockWindow(kWinLog, bottom);
+    ImGui::DockBuilderDockWindow(kWinDebugger, bottom);
     ImGui::DockBuilderFinish(id);
 }
 
@@ -386,7 +395,7 @@ void App::DrawMenuBar()
 
     // Brand mark, matching the app icon.
     const float logo = IM_ROUND(Px(26));
-    Glass::RamLogo(bar, ImVec2(IM_ROUND(barMin.x + Px(12)), IM_ROUND(barMin.y + (barMax.y - barMin.y - logo) * 0.5f)), logo);
+    Glass::AsmLogo(bar, ImVec2(IM_ROUND(barMin.x + Px(12)), IM_ROUND(barMin.y + (barMax.y - barMin.y - logo) * 0.5f)), logo, m_mono);
     ImGui::SetCursorPosX(Px(12) + logo + Px(8));
     const float menusX0 = ImGui::GetCursorScreenPos().x;
 
@@ -450,7 +459,7 @@ void App::DrawMenuBar()
     {
         // The two backends don't share hardware-breakpoint slots, so only switch when nothing is
         // being traced. Close the trace windows first otherwise.
-        bool canSwitch = m_traces.empty();
+        bool canSwitch = std::none_of(m_traces.begin(), m_traces.end(), [](const TraceWindow& t) { return t.Running(); });
         ImGui::BeginDisabled(!canSwitch);
         if (ImGui::MenuItem("Windows debugger", nullptr, m_debuggerMode == 0)) m_debuggerMode = 0;
         if (ImGui::MenuItem("VEH debugger (injected)", nullptr, m_debuggerMode == 1)) m_debuggerMode = 1;
@@ -462,7 +471,7 @@ void App::DrawMenuBar()
             if (ImGui::MenuItem("  Page-guard (no debug registers)", nullptr, m_veh.Method() == 1)) m_veh.SetMethod(1);
         }
         ImGui::EndDisabled();
-        if (!canSwitch) ImGui::TextDisabled("Close trace windows to switch");
+        if (!canSwitch) ImGui::TextDisabled("Stop running traces to switch");
         ImGui::Separator();
         if (m_debuggerMode == 1)
             ImGui::TextDisabled(m_veh.Method() == 1
@@ -1909,60 +1918,109 @@ void App::DrawAbout()
 void App::StartTrace(uint64_t address, int size, TraceKind kind)
 {
     if (!m_proc.IsOpen()) return;
+    // Already watching this live? Just bring its tab forward. Stopped tabs don't count: starting
+    // again gives a fresh tab next to the old results.
     for (auto& t : m_traces)
     {
-        if (t.address == address && t.kind == kind)
+        if (t.Running() && t.address == address && t.kind == kind)
         {
-            ImGui::SetWindowFocus(("###trace" + std::to_string(t.slot)).c_str());
+            m_traceFocus = t.id;
             return;
         }
     }
-    std::string err;
-    int slot = Dbg()->Add(m_proc.Pid(), m_proc.Is64(), address, size, kind, err);
-    if (slot < 0)
-    {
-        Log("Trace: " + err);
-        return;
-    }
     TraceWindow t;
-    t.slot = slot;
+    t.id = m_nextTraceId++;
     t.kind = kind;
     t.address = address;
     t.size = size;
     t.label = m_proc.Symbolize(address);
+    if (!StartTraceSlot(t)) return;
+    m_traceFocus = t.id;
     m_traces.push_back(t);
-    Log(std::string("Watching ") + (kind == TraceKind::Writes ? "writes to " : "accesses to ") + t.label +
+}
+
+bool App::StartTraceSlot(TraceWindow& t)
+{
+    std::string err;
+    int slot = Dbg()->Add(m_proc.Pid(), m_proc.Is64(), t.address, t.size, t.kind, err);
+    if (slot < 0)
+    {
+        Log("Trace: " + err + " (stop another trace to free a breakpoint)");
+        return false;
+    }
+    t.slot = slot;
+    t.frozen.clear();
+    Log(std::string("Watching ") + (t.kind == TraceKind::Writes ? "writes to " : "accesses to ") + t.label +
         " with hardware breakpoint DR" + std::to_string(slot));
+    return true;
+}
+
+void App::StopTrace(TraceWindow& t)
+{
+    if (!t.Running()) return;
+    t.frozen = Dbg()->Hits(t.slot);
+    Dbg()->Remove(t.slot);
+    t.slot = -1;
+    Log("Stopped watching " + t.label + " (" + std::to_string(t.frozen.size()) + " instruction(s) kept)");
 }
 
 void App::DrawTraceWindows()
 {
+    if (m_traces.empty()) return;
+
+    ImGui::SetNextWindowSize(ImVec2(Px(760), Px(480)), ImGuiCond_FirstUseEver);
+    Glass::PrepareWindow(kWinDebugger);
+    if (m_traceFocus) ImGui::SetNextWindowFocus();
+    if (!ImGui::Begin(kWinDebugger))
+    {
+        ImGui::End();
+        return;
+    }
+
+    ImGuiTabBarFlags tbf = ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_FittingPolicyScroll |
+                           ImGuiTabBarFlags_TabListPopupButton;
+    if (ImGui::BeginTabBar("##traces", tbf))
+    {
     for (auto& t : m_traces)
     {
-        std::string title = std::string(t.kind == TraceKind::Writes ? "Writes to " : "Accesses to ") + t.label +
-                            "###trace" + std::to_string(t.slot);
-        ImGui::SetNextWindowSize(ImVec2(Px(720), Px(460)), ImGuiCond_FirstUseEver);
-        Glass::PrepareWindow(title.c_str());
-        if (!ImGui::Begin(title.c_str(), &t.open))
-        {
-            ImGui::End();
-            continue;
-        }
+        std::string title = std::string(t.Running() ? "" : "[stopped] ") +
+                            (t.kind == TraceKind::Writes ? "Writes: " : "Accesses: ") + t.label +
+                            "###trace" + std::to_string(t.id);
+        ImGuiTabItemFlags tif = 0;
+        if (m_traceFocus == t.id) tif |= ImGuiTabItemFlags_SetSelected;
+        if (!ImGui::BeginTabItem(title.c_str(), &t.open, tif)) continue;
 
-        std::vector<TraceHit> hits = Dbg()->Hits(t.slot);
-        std::string err = Dbg()->Error();
+        std::vector<TraceHit> hits = t.Running() ? Dbg()->Hits(t.slot) : t.frozen;
+        std::string err = t.Running() ? Dbg()->Error() : std::string();
         const char* dbgName = m_debuggerMode == 1 ? "VEH debugger (injected)" : "Windows debugger";
-        if (!err.empty()) ImGui::TextColored(kColErr, "%s", err.c_str());
+        if (!t.Running())
+            ImGui::TextDisabled("Stopped - %d byte(s) at %s. Results kept; the breakpoint is free.", t.size,
+                                AddrText(t.address).c_str());
+        else if (!err.empty()) ImGui::TextColored(kColErr, "%s", err.c_str());
         else if (Dbg()->Attached())
             ImGui::TextColored(kColOk, "%s - watching %d byte(s) at %s (DR%d)", dbgName, t.size,
                                AddrText(t.address).c_str(), t.slot);
         else ImGui::TextDisabled("Starting debugger...");
 
-        if (ImGui::Button("Clear")) Dbg()->Clear(t.slot);
+        if (t.Running())
+        {
+            if (ImGui::Button("Clear")) Dbg()->Clear(t.slot);
+            ImGui::SameLine();
+            if (ImGui::Button("Stop")) t.stopRequested = true;
+            ImGui::SetItemTooltip("Remove the breakpoint but keep this tab and its results.");
+        }
+        else
+        {
+            if (ImGui::Button("Clear")) t.frozen.clear();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!m_proc.IsOpen());
+            if (Glass::AccentButton("Restart")) StartTraceSlot(t);
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Arm the breakpoint again (starts with an empty list).");
+        }
         ImGui::SameLine();
-        if (ImGui::Button("Stop")) t.open = false;
-        ImGui::SameLine();
-        ImGui::TextDisabled("%zu instruction(s). The target is paused briefly on every hit.", hits.size());
+        ImGui::TextDisabled("%zu instruction(s).%s", hits.size(),
+                            t.Running() ? " The target is paused briefly on every hit." : "");
 
         const TraceHit* sel = nullptr;
         float detailsH = Px(150);
@@ -2092,16 +2150,23 @@ void App::DrawTraceWindows()
             ImGui::TextDisabled("RIP/EIP is the instruction after the access, as reported by the CPU.");
         }
         ImGui::EndChild();
-        ImGui::End();
+        ImGui::EndTabItem();
     }
+        ImGui::EndTabBar();
+    }
+    ImGui::End();
+    m_traceFocus = 0;
 
-    // Closing a window frees its hardware breakpoint.
+    // Stop frees the breakpoint and keeps the tab; closing the tab also discards it.
     for (auto it = m_traces.begin(); it != m_traces.end();)
     {
+        if (it->stopRequested || !it->open)
+        {
+            it->stopRequested = false;
+            StopTrace(*it);
+        }
         if (!it->open)
         {
-            Dbg()->Remove(it->slot);
-            Log("Stopped watching " + it->label);
             it = m_traces.erase(it);
         }
         else ++it;
@@ -2715,7 +2780,7 @@ void App::DrawCppHooks()
     for (size_t i = 0; i < m_cppSites.size(); i++)
     {
         ImGui::PushID((int)i);
-        ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.5f, 1), ICON_SHIELD_FILL "  site %d:", (int)i);
+        ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  site %d:", (int)i);
         ImGui::SameLine();
         ImGui::TextUnformatted(m_proc.Symbolize(m_cppSites[i]).c_str());
         ImGui::SameLine();
