@@ -85,7 +85,11 @@ static bool CreateCompositionSwapChain(HWND hWnd, IDXGIFactory2* factory, IDXGID
 static bool CreateDeviceD3D(HWND hWnd, bool wantGlass)
 {
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT; // required by DirectComposition
+    // BGRA is required by DirectComposition. Only the UI thread touches D3D and it draws very little, so
+    // skip the runtime's locking and the driver's worker-thread pool (~55 threads on NVIDIA, each with
+    // its own stack and scratch memory).
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
+                       D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     D3D_FEATURE_LEVEL got;
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
                                    &g_device, &got, &g_context);
@@ -203,7 +207,13 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
     case WM_SIZE:
-        if (wParam == SIZE_MINIMIZED) return 0;
+        if (wParam == SIZE_MINIMIZED)
+        {
+            // Nothing is drawn while minimized: hand the idle pages back to Windows. They stay on the
+            // standby list and fault back in cheaply when the window is restored.
+            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+            return 0;
+        }
         g_resizeWidth = (UINT)LOWORD(lParam);
         g_resizeHeight = (UINT)HIWORD(lParam);
         return 0;
@@ -440,7 +450,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // Segoe Fluent Icons (Windows 11) merged into a text font, centred on the text's x-height.
     const char* iconPath = "C:\\Windows\\Fonts\\SegoeIcons.ttf";
     const bool haveIcons = GetFileAttributesA(iconPath) != INVALID_FILE_ATTRIBUTES;
-    static const ImWchar iconRanges[] = { ICON_MIN, ICON_MAX, 0 };
+    // Only the glyphs icons.h names. The whole private-use block is ~1,400 glyphs per face, which at
+    // 4K oversampling made a 4096x8192 atlas (160 MB of CPU copies) for the ~40 icons in use.
+    static ImVector<ImWchar> iconRanges;
+    {
+        static const char* const kIcons[] = {
+            ICON_SEARCH, ICON_LIST, ICON_CHIP, ICON_STAR, ICON_GRID, ICON_PUZZLE, ICON_LOG, ICON_CODE,
+            ICON_CALC, ICON_DOC, ICON_HELP, ICON_LINK, ICON_SHIELD, ICON_SHIELD_FILL, ICON_FORWARD,
+            ICON_UNDO, ICON_REFRESH, ICON_PLAY, ICON_PAUSE, ICON_STOP, ICON_DELETE, ICON_COPY, ICON_SAVE,
+            ICON_OPEN, ICON_ADD, ICON_SETTINGS, ICON_PIN, ICON_FLASH, ICON_PULSE, ICON_WARNING, ICON_INFO,
+            ICON_LAYERS, ICON_EYE, ICON_EDIT, ICON_WIN_MIN, ICON_WIN_MAX, ICON_WIN_RESTORE, ICON_WIN_CLOSE,
+        };
+        ImFontGlyphRangesBuilder rb;
+        for (const char* s : kIcons) rb.AddText(s);
+        rb.BuildRanges(&iconRanges);
+    }
     auto mergeIcons = [&](float size) {
         if (!haveIcons) return;
         ImFontConfig ic;
@@ -448,7 +472,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         ic.OversampleH = 2;
         ic.GlyphMinAdvanceX = size; // fixed-width icons line up in menus and buttons
         ic.GlyphOffset = ImVec2(0, size * 0.18f);
-        io.Fonts->AddFontFromFileTTF(iconPath, size * 0.92f, &ic, iconRanges);
+        io.Fonts->AddFontFromFileTTF(iconPath, size * 0.92f, &ic, iconRanges.Data);
     };
     mergeIcons(uiSize);
 
@@ -466,7 +490,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     {
         ImFontConfig big;
         big.OversampleH = 2;
-        gf.iconLarge = io.Fonts->AddFontFromFileTTF(iconPath, uiSize * 2.4f, &big, iconRanges);
+        gf.iconLarge = io.Fonts->AddFontFromFileTTF(iconPath, uiSize * 2.4f, &big, iconRanges.Data);
     }
 
     ImFontConfig mono;
@@ -549,6 +573,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         }
 
         ImGui_ImplDX11_NewFrame();
+        // The first NewFrame builds the font atlas and uploads it to the GPU. After that the CPU copies
+        // (alpha + RGBA) and the loaded .ttf files (~6 MB: each face loads its own copy) are never
+        // needed again; the glyph tables the fonts draw with stay.
+        static bool atlasFreed = false;
+        if (!atlasFreed)
+        {
+            io.Fonts->ClearTexData();
+            io.Fonts->ClearInputData();
+            atlasFreed = true;
+        }
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 

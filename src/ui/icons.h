@@ -2,6 +2,7 @@
 
 // Segoe Fluent Icons code points (Windows 11 system font), as UTF-8 for ImGui labels.
 // The glyphs are merged into the UI fonts, so they mix with text: ICON_SEARCH "  Scan".
+// Only the icons listed in main.cpp (kIcons) are baked into the font atlas: add new ones there too.
 #define ICON_MIN 0xE700
 #define ICON_MAX 0xF8FF
 
