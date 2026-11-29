@@ -42,30 +42,59 @@ struct ScanOptions
     uint64_t endAddress = 0x00007FFFFFFFFFFFull;
 };
 
+// Append-only blob holding a scan's result arrays. By default it is a temporary file (deleted by the
+// OS when closed) mapped read-only once the scan finishes: the bytes live in the file cache, which
+// Windows can drop or write out under pressure, instead of the app's private heap. Without a file it
+// is a reserved address range committed as it grows.
+class ResultStore
+{
+public:
+    ResultStore() = default;
+    ResultStore(const ResultStore&) = delete;
+    ResultStore& operator=(const ResultStore&) = delete;
+    ~ResultStore();
+
+    // `maxBytes` bounds the total only in memory mode (address space to reserve).
+    bool Open(bool useFile, uint64_t maxBytes, std::string& error);
+    // Thread-safe. Returns the 16-byte aligned offset of the copy, or kFail.
+    uint64_t Put(const void* data, size_t n);
+    // Call after the last Put; Data() is valid afterwards.
+    bool Seal(std::string& error);
+
+    const uint8_t* Data() const { return m_view; }
+    uint64_t Size() const { return m_size.load(); }
+    bool OnDisk() const { return m_file != INVALID_HANDLE_VALUE; }
+    bool Failed() const { return m_failed.load(); }
+
+    static constexpr uint64_t kFail = ~0ull;
+
+private:
+    HANDLE m_file = INVALID_HANDLE_VALUE;
+    HANDLE m_map = nullptr;
+    uint8_t* m_view = nullptr;   // file: read-only view after Seal; memory: the reserved range
+    uint64_t m_reserve = 0;
+    std::atomic<uint64_t> m_size{ 0 };
+    std::atomic<bool> m_failed{ false };
+};
+
 // Results for one chunk (at most 1 MB) of target memory, stored whichever way is smaller:
 //  - dense:  a copy of the chunk's bytes plus one bit per candidate slot (offset / step). Used when
 //            most slots match, e.g. "unknown initial value" or a broad first scan. The copy doubles
 //            as every result's previous value, so a hit costs a single bit.
 //  - sparse: the matching offsets (4 bytes each) and their values.
+// The arrays themselves sit in the scan's ResultStore at `at`:
+//  dense:  mem[memLen] (padded to 8) | bits[words] (uint64) | rank[(words + 7) / 8] (uint32)
+//  sparse: offs[count] (uint32) | vals[count * valueSize]
 struct ResultChunk
 {
     uint64_t base = 0;      // address of offset 0
+    uint64_t first = 0;     // index of this chunk's first result across the whole scan
+    uint64_t at = 0;        // offset of the arrays in the store
     uint32_t span = 0;      // candidate offsets are [0, span)
     uint32_t memLen = 0;    // bytes readable from base for values (span + value size - 1, clipped)
     uint32_t count = 0;     // results in this chunk
-    uint64_t first = 0;     // index of this chunk's first result across the whole scan
+    uint32_t words = 0;     // dense: bitset words
     bool dense = false;
-    std::vector<uint8_t> mem;   // dense: memLen bytes
-    std::vector<uint64_t> bits; // dense: bit k = offset k * step is a result
-    std::vector<uint32_t> rank; // dense: results before bits[8 * j]
-    std::vector<uint32_t> offs; // sparse: ascending offsets
-    std::vector<uint8_t> vals;  // sparse: value size bytes per offset
-
-    size_t Bytes() const
-    {
-        return sizeof(*this) + mem.capacity() + bits.capacity() * 8 + rank.capacity() * 4 + offs.capacity() * 4 +
-               vals.capacity();
-    }
 };
 
 struct ScanState
@@ -76,6 +105,7 @@ struct ScanState
     size_t valueSize = 4;
     size_t step = 4;
     std::vector<ResultChunk> chunks; // ascending addresses, empty chunks dropped
+    std::unique_ptr<ResultStore> store;
     uint64_t total = 0;
     uint64_t scanNumber = 0;
 
@@ -83,8 +113,20 @@ struct ScanState
     // Result i: its address and the value recorded when it was scanned (valueSize bytes).
     bool At(size_t i, uint64_t& address, const uint8_t** previous = nullptr) const;
     uint64_t Address(size_t i) const { uint64_t a = 0; At(i, a); return a; }
-    // Heap bytes held by the results.
+    // Bytes the results hold in RAM (the index, plus the arrays when not in a temp file).
     size_t MemoryBytes() const;
+    // Bytes of the arrays kept in the temp file.
+    size_t DiskBytes() const { return store && store->OnDisk() ? (size_t)store->Size() : 0; }
+    size_t StoredBytes() const { return store ? (size_t)store->Size() : 0; }
+
+    const uint8_t* Mem(const ResultChunk& c) const { return store->Data() + c.at; }
+    const uint64_t* Bits(const ResultChunk& c) const
+    {
+        return (const uint64_t*)(store->Data() + c.at + ((c.memLen + 7ull) & ~7ull));
+    }
+    const uint32_t* Rank(const ResultChunk& c) const { return (const uint32_t*)(Bits(c) + c.words); }
+    const uint32_t* Offs(const ResultChunk& c) const { return (const uint32_t*)(store->Data() + c.at); }
+    const uint8_t* Vals(const ResultChunk& c) const { return store->Data() + c.at + (size_t)c.count * 4; }
 };
 
 class Scanner
@@ -104,6 +146,10 @@ public:
     bool KeepUndo() const { return m_keepUndo; }
     void SetKeepUndo(bool on) { m_keepUndo = on; if (!on && !m_busy) m_undo.reset(); }
     size_t MemoryBytes() const { return m_state.MemoryBytes() + (m_undo ? m_undo->MemoryBytes() : 0); }
+    size_t DiskBytes() const { return m_state.DiskBytes() + (m_undo ? m_undo->DiskBytes() : 0); }
+    // Keep result arrays in a temp file instead of RAM (applies from the next scan).
+    bool UseTempFile() const { return m_useTempFile; }
+    void SetUseTempFile(bool on) { m_useTempFile = on; }
 
     bool Busy() const { return m_busy; }
     float Progress() const;
@@ -134,4 +180,5 @@ private:
     double m_lastMs = 0;
     std::string m_lastError;
     bool m_keepUndo = true;
+    bool m_useTempFile = true;
 };

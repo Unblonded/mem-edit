@@ -894,6 +894,12 @@ void App::DrawScanner()
         if (ImGui::Checkbox("Keep previous scan for Undo", &keepUndo)) m_scanner.SetKeepUndo(keepUndo);
         ImGui::SetItemTooltip("Off: Next Scan frees the old results right away, roughly halving the memory a\n"
                               "big scan holds, but Undo Scan is unavailable.");
+        bool tempFile = m_scanner.UseTempFile();
+        if (ImGui::Checkbox("Keep results in a temp file", &tempFile)) m_scanner.SetUseTempFile(tempFile);
+        ImGui::SetItemTooltip("On: result values and snapshots go to a temporary file (deleted automatically)\n"
+                              "instead of RAM. Windows caches it while memory is free and pages it out when\n"
+                              "it isn't, so even a multi-GB 'unknown initial value' scan stays light.\n"
+                              "Applies from the next scan.");
     }
     ImGui::EndDisabled(); // !attached || busy
 
@@ -965,8 +971,9 @@ void App::DrawResults()
     }
     if (st.snapshot)
     {
-        ImGui::TextWrapped("Captured %s of memory (%llu candidate addresses) for an unknown initial value.",
-                           HumanSize(st.MemoryBytes()).c_str(), (unsigned long long)st.Count());
+        ImGui::TextWrapped("Captured %s of memory (%llu candidate addresses) for an unknown initial value%s.",
+                           HumanSize(st.StoredBytes()).c_str(), (unsigned long long)st.Count(),
+                           st.DiskBytes() ? ", kept in a temp file" : "");
         ImGui::TextDisabled("Change the value in the target, then Next Scan with\nChanged / Unchanged / Increased / Decreased.");
         ImGui::End();
         return;
@@ -1001,8 +1008,13 @@ void App::DrawResults()
     // Toolbar: counts plus actions on the selection.
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%zu %s", count, count == 1 ? "result" : "results");
-    ImGui::SetItemTooltip("Results use %s of memory%s.", HumanSize(m_scanner.MemoryBytes()).c_str(),
-                          m_scanner.CanUndo() ? " (including the previous scan, kept for Undo)" : "");
+    if (m_scanner.DiskBytes())
+        ImGui::SetItemTooltip("Results use %s of memory and %s in a temp file%s.", HumanSize(m_scanner.MemoryBytes()).c_str(),
+                              HumanSize(m_scanner.DiskBytes()).c_str(),
+                              m_scanner.CanUndo() ? " (including the previous scan, kept for Undo)" : "");
+    else
+        ImGui::SetItemTooltip("Results use %s of memory%s.", HumanSize(m_scanner.MemoryBytes()).c_str(),
+                              m_scanner.CanUndo() ? " (including the previous scan, kept for Undo)" : "");
     if (m_resSel.Count())
     {
         ImGui::SameLine();

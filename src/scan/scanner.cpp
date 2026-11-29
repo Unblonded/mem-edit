@@ -339,6 +339,7 @@ struct Workspace
     std::vector<uint8_t> buf;
     std::vector<Gap> gaps;
     std::vector<uint32_t> offs;
+    std::vector<uint8_t> blob; // sparse chunk arrays before they go to the store
 };
 
 template <typename Fn>
@@ -373,46 +374,58 @@ struct WorkItem
 // 1 MB keeps each worker's scratch small and lets the dense/sparse choice adapt to local density.
 constexpr size_t kChunk = 1024 * 1024;
 
-void BuildRank(ResultChunk& ch)
-{
-    ch.rank.assign((ch.bits.size() + 7) / 8, 0);
-    uint32_t sum = 0;
-    for (size_t w = 0; w < ch.bits.size(); w++)
-    {
-        if ((w & 7) == 0) ch.rank[w >> 3] = sum;
-        sum += (uint32_t)std::popcount(ch.bits[w]);
-    }
-}
+inline size_t Align8(size_t n) { return (n + 7) & ~size_t(7); }
+inline size_t Align16(size_t n) { return (n + 15) & ~size_t(15); }
+inline size_t BitWords(size_t span, size_t step) { return ((span + step - 1) / step + 63) / 64; }
+inline size_t RankLen(size_t words) { return (words + 7) / 8; }
+// Bytes a dense chunk takes: the memory copy, the bitset and its rank array.
+inline size_t DenseBytes(size_t memLen, size_t words) { return Align8(memLen) + words * 8 + RankLen(words) * 4; }
 
-// Stores a chunk's matches the cheaper way. mem[0] is the byte at offset memOff of the chunk
-// (dense needs memOff == 0 and all memLen bytes).
-void BuildChunk(ResultChunk& ch, const uint8_t* mem, size_t memOff, const std::vector<uint32_t>& offs, size_t vs,
-                size_t step, bool allowDense)
+// Stores a chunk's matches (ws.offs) the cheaper way. mem[0] is the byte at offset memOff of the chunk.
+// Dense needs mem == ws.buf.data(), memOff == 0 and ws.buf sized to DenseBytes: the bitset and rank
+// are written after the bytes so the whole layout goes to the store in one copy.
+void BuildChunk(ResultChunk& ch, Workspace& ws, const uint8_t* mem, size_t memOff, size_t vs, size_t step,
+                bool allowDense, ResultStore& store)
 {
+    const std::vector<uint32_t>& offs = ws.offs;
     ch.count = (uint32_t)offs.size();
     if (!ch.count) return;
-    const size_t slots = (ch.span + step - 1) / step;
-    const size_t words = (slots + 63) / 64;
-    const size_t denseCost = ch.memLen + words * 8 + (words / 8 + 1) * 4;
+    const size_t words = BitWords(ch.span, step);
+    const size_t denseCost = DenseBytes(ch.memLen, words);
     const size_t sparseCost = (size_t)ch.count * (4 + vs);
-    if (allowDense && memOff == 0 && denseCost < sparseCost)
+    uint64_t at;
+    if (allowDense && memOff == 0 && mem == ws.buf.data() && denseCost < sparseCost && ws.buf.size() >= denseCost)
     {
         ch.dense = true;
-        ch.mem.assign(mem, mem + ch.memLen);
-        ch.bits.assign(words, 0);
+        ch.words = (uint32_t)words;
+        uint8_t* p = ws.buf.data();
+        uint64_t* bits = (uint64_t*)(p + Align8(ch.memLen));
+        uint32_t* rank = (uint32_t*)(bits + words);
+        memset(p + ch.memLen, 0, Align8(ch.memLen) - ch.memLen);
+        memset(bits, 0, words * 8);
         for (uint32_t o : offs)
         {
             size_t k = o / step;
-            ch.bits[k >> 6] |= 1ull << (k & 63);
+            bits[k >> 6] |= 1ull << (k & 63);
         }
-        BuildRank(ch);
+        uint32_t sum = 0;
+        for (size_t w = 0; w < words; w++)
+        {
+            if ((w & 7) == 0) rank[w >> 3] = sum;
+            sum += (uint32_t)std::popcount(bits[w]);
+        }
+        at = store.Put(p, denseCost);
     }
     else
     {
-        ch.offs.assign(offs.begin(), offs.end());
-        ch.vals.resize((size_t)ch.count * vs);
-        for (size_t k = 0; k < ch.count; k++) memcpy(&ch.vals[k * vs], mem + (offs[k] - memOff), vs);
+        ws.blob.resize(sparseCost);
+        memcpy(ws.blob.data(), offs.data(), (size_t)ch.count * 4);
+        uint8_t* vals = ws.blob.data() + (size_t)ch.count * 4;
+        for (size_t k = 0; k < ch.count; k++) memcpy(vals + k * vs, mem + (offs[k] - memOff), vs);
+        at = store.Put(ws.blob.data(), sparseCost);
     }
+    if (at == ResultStore::kFail) { ch.count = 0; ch.dense = false; return; }
+    ch.at = at;
 }
 
 // Drops empty chunks and numbers the results.
@@ -440,25 +453,28 @@ bool ScanState::At(size_t i, uint64_t& address, const uint8_t** previous) const
     size_t off;
     if (!c.dense)
     {
-        off = c.offs[k];
-        if (previous) *previous = c.vals.data() + (size_t)k * valueSize;
+        off = Offs(c)[k];
+        if (previous) *previous = Vals(c) + (size_t)k * valueSize;
     }
     else
     {
         // Last 8-word block whose running count is <= k, then the k-th set bit from there.
-        size_t j = (size_t)(std::upper_bound(c.rank.begin(), c.rank.end(), k) - c.rank.begin()) - 1;
-        uint32_t left = k - c.rank[j];
+        const uint64_t* bits = Bits(c);
+        const uint32_t* rank = Rank(c);
+        const size_t nRank = RankLen(c.words);
+        size_t j = (size_t)(std::upper_bound(rank, rank + nRank, k) - rank) - 1;
+        uint32_t left = k - rank[j];
         size_t w = j * 8;
         for (;; w++)
         {
-            uint32_t pc = (uint32_t)std::popcount(c.bits[w]);
+            uint32_t pc = (uint32_t)std::popcount(bits[w]);
             if (left < pc) break;
             left -= pc;
         }
-        uint64_t x = c.bits[w];
+        uint64_t x = bits[w];
         for (uint32_t n = 0; n < left; n++) x &= x - 1;
         off = (w * 64 + (size_t)std::countr_zero(x)) * step;
-        if (previous) *previous = c.mem.data() + off;
+        if (previous) *previous = Mem(c) + off;
     }
     address = c.base + off;
     return true;
@@ -467,8 +483,93 @@ bool ScanState::At(size_t i, uint64_t& address, const uint8_t** previous) const
 size_t ScanState::MemoryBytes() const
 {
     size_t n = chunks.capacity() * sizeof(ResultChunk);
-    for (const auto& c : chunks) n += c.Bytes() - sizeof(ResultChunk);
+    if (store && !store->OnDisk()) n += (size_t)store->Size();
     return n;
+}
+
+// ---- ResultStore ----
+
+ResultStore::~ResultStore()
+{
+    if (m_file != INVALID_HANDLE_VALUE)
+    {
+        if (m_view) UnmapViewOfFile(m_view);
+        if (m_map) CloseHandle(m_map);
+        CloseHandle(m_file); // FILE_FLAG_DELETE_ON_CLOSE removes it
+    }
+    else if (m_view) VirtualFree(m_view, 0, MEM_RELEASE);
+}
+
+bool ResultStore::Open(bool useFile, uint64_t maxBytes, std::string& error)
+{
+    if (useFile)
+    {
+        wchar_t dir[MAX_PATH + 1], path[MAX_PATH + 1];
+        DWORD n = GetTempPathW(MAX_PATH + 1, dir);
+        if (n && n <= MAX_PATH && GetTempFileNameW(dir, L"mes", 0, path))
+        {
+            // TEMPORARY: the cache manager keeps it in RAM while there is room rather than flushing it.
+            m_file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (m_file != INVALID_HANDLE_VALUE) return true;
+            DeleteFileW(path);
+        }
+        // No temp file: fall through to memory.
+    }
+    m_reserve = std::max<uint64_t>(maxBytes, 1);
+    m_view = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)m_reserve, MEM_RESERVE, PAGE_READWRITE);
+    if (!m_view) { error = "Not enough address space for the scan results"; return false; }
+    return true;
+}
+
+uint64_t ResultStore::Put(const void* data, size_t n)
+{
+    if (m_failed) return kFail;
+    const uint64_t off = m_size.fetch_add(Align16(n));
+    if (m_file != INVALID_HANDLE_VALUE)
+    {
+        const uint8_t* p = (const uint8_t*)data;
+        uint64_t pos = off;
+        size_t left = n;
+        while (left)
+        {
+            OVERLAPPED ov{};
+            ov.Offset = (DWORD)pos;
+            ov.OffsetHigh = (DWORD)(pos >> 32);
+            DWORD want = (DWORD)std::min<size_t>(left, 1u << 30), wrote = 0;
+            if (!WriteFile(m_file, p, want, &wrote, &ov) || !wrote) { m_failed = true; return kFail; }
+            p += wrote;
+            pos += wrote;
+            left -= wrote;
+        }
+        return off;
+    }
+    if (off + n > m_reserve || !VirtualAlloc(m_view + off, n, MEM_COMMIT, PAGE_READWRITE))
+    {
+        m_failed = true;
+        return kFail;
+    }
+    memcpy(m_view + off, data, n);
+    return off;
+}
+
+bool ResultStore::Seal(std::string& error)
+{
+    if (m_failed)
+    {
+        error = OnDisk() ? "Couldn't write scan results to the temp file (disk full?)" : "Out of memory for scan results";
+        return false;
+    }
+    if (m_file == INVALID_HANDLE_VALUE || m_size == 0) return true;
+    // The padding after the last Put was never written; extend the file so the view covers it.
+    LARGE_INTEGER end;
+    end.QuadPart = (LONGLONG)m_size.load();
+    SetFilePointerEx(m_file, end, nullptr, FILE_BEGIN);
+    SetEndOfFile(m_file);
+    m_map = CreateFileMappingW(m_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (m_map) m_view = (uint8_t*)MapViewOfFile(m_map, FILE_MAP_READ, 0, 0, 0);
+    if (!m_view) { error = "Couldn't map the scan results file"; return false; }
+    return true;
 }
 
 Scanner::~Scanner()
@@ -609,7 +710,18 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
     }
     m_total = std::max<uint64_t>(1, total);
 
+    // No chunk stores more than its dense layout, so that bounds an in-memory store.
+    uint64_t bound = 16;
+    for (const auto& it : items) bound += Align16(DenseBytes(it.memLen, BitWords(it.span, c.step)));
+
     auto st = std::make_unique<ScanState>();
+    st->store = std::make_unique<ResultStore>();
+    if (!st->store->Open(m_useTempFile, bound, err))
+    {
+        Finish(nullptr, 0, err);
+        return;
+    }
+    ResultStore& store = *st->store;
     st->type = o.type;
     st->valueSize = vs;
     st->step = c.step;
@@ -624,13 +736,14 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
         ch.base = it.base;
         ch.span = it.span;
         ch.memLen = it.memLen;
-        if (ws.buf.size() < it.memLen) ws.buf.resize(it.memLen);
+        const size_t need = DenseBytes(it.memLen, BitWords(it.span, c.step));
+        if (ws.buf.size() < need) ws.buf.resize(need);
         if (ReadChunk(proc, it.base, ws.buf.data(), it.memLen, ws.gaps) > 0)
         {
             ws.offs.clear();
             Output out{ &ws.offs };
             ScanChunk(c, ws.buf.data(), it.span, it.memLen, ws.gaps, out);
-            BuildChunk(ch, ws.buf.data(), 0, ws.offs, vs, c.step, true);
+            BuildChunk(ch, ws, ws.buf.data(), 0, vs, c.step, true, store);
         }
         m_done += it.span;
     });
@@ -642,6 +755,12 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
         return;
     }
 
+    if (!store.Seal(err))
+    {
+        st.reset();
+        Finish(nullptr, 0, err);
+        return;
+    }
     Finalize(*st);
     st->valid = true;
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -661,6 +780,14 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
     const MatchFn match = PickMatcher(old.type);
 
     auto st = std::make_unique<ScanState>();
+    st->store = std::make_unique<ResultStore>();
+    // A chunk never grows on a Next Scan, so the old size (plus alignment slack) bounds the new one.
+    if (!st->store->Open(m_useTempFile, old.StoredBytes() + old.chunks.size() * 16 + 16, err))
+    {
+        Finish(nullptr, 0, err);
+        return;
+    }
+    ResultStore& store = *st->store;
     st->type = old.type;
     st->valueSize = vs;
     st->step = step;
@@ -684,37 +811,42 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
         if (oc.dense)
         {
             // Re-read the whole chunk and test every remaining slot against the stored copy.
-            if (ws.buf.size() < oc.memLen) ws.buf.resize(oc.memLen);
+            const size_t need = DenseBytes(oc.memLen, oc.words);
+            if (ws.buf.size() < need) ws.buf.resize(need);
             if (ReadChunk(proc, oc.base, ws.buf.data(), oc.memLen, ws.gaps) > 0)
             {
                 const uint8_t* cur = ws.buf.data();
-                for (size_t w = 0; w < oc.bits.size(); w++)
+                const uint8_t* prev = old.Mem(oc);
+                const uint64_t* bits = old.Bits(oc);
+                for (size_t w = 0; w < oc.words; w++)
                 {
-                    for (uint64_t x = oc.bits[w]; x; x &= x - 1)
+                    for (uint64_t x = bits[w]; x; x &= x - 1)
                     {
                         size_t off = (w * 64 + (size_t)std::countr_zero(x)) * step;
                         if (HitsGap(ws.gaps, gi, off, off + vs)) continue;
-                        if (match(c, cur + off, oc.mem.data() + off)) ws.offs.push_back((uint32_t)off);
+                        if (match(c, cur + off, prev + off)) ws.offs.push_back((uint32_t)off);
                     }
                 }
-                BuildChunk(ch, cur, 0, ws.offs, vs, step, true);
+                BuildChunk(ch, ws, cur, 0, vs, step, true, store);
             }
         }
         else
         {
             // Only read the span the remaining results cover.
-            const size_t lo = oc.offs.front(), hi = (size_t)oc.offs.back() + vs;
+            const uint32_t* offs = old.Offs(oc);
+            const uint8_t* vals = old.Vals(oc);
+            const size_t lo = offs[0], hi = (size_t)offs[oc.count - 1] + vs;
             if (ws.buf.size() < hi - lo) ws.buf.resize(hi - lo);
             if (ReadChunk(proc, oc.base + lo, ws.buf.data(), hi - lo, ws.gaps) > 0)
             {
                 const uint8_t* cur = ws.buf.data();
                 for (size_t k = 0; k < oc.count; k++)
                 {
-                    size_t off = oc.offs[k];
+                    size_t off = offs[k];
                     if (HitsGap(ws.gaps, gi, off - lo, off - lo + vs)) continue;
-                    if (match(c, cur + (off - lo), oc.vals.data() + k * vs)) ws.offs.push_back((uint32_t)off);
+                    if (match(c, cur + (off - lo), vals + k * vs)) ws.offs.push_back((uint32_t)off);
                 }
-                BuildChunk(ch, cur, lo, ws.offs, vs, step, false);
+                BuildChunk(ch, ws, cur, lo, vs, step, false, store);
             }
         }
         m_done += oc.span;
@@ -727,6 +859,12 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
         return;
     }
 
+    if (!store.Seal(err))
+    {
+        st.reset();
+        Finish(nullptr, 0, err);
+        return;
+    }
     Finalize(*st);
     st->valid = true;
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
