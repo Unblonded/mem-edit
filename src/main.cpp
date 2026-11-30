@@ -498,7 +498,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     io.ConfigViewportsNoTaskBarIcon = true;
     // Resize windows whose monitor DPI changes (a panel dragged to another screen keeps its physical size).
     io.ConfigFlags |= ImGuiConfigFlags_DpiEnableScaleViewports;
-    io.IniFilename = "memory_browser.ini";
+    // Layout and settings. Older builds wrote memory_browser.ini: carry it over once.
+    if (GetFileAttributesW(L"x90cfg.ini") == INVALID_FILE_ATTRIBUTES)
+        MoveFileW(L"memory_browser.ini", L"x90cfg.ini");
+    io.IniFilename = "x90cfg.ini";
 
     ApplyTheme(dpi);
 
