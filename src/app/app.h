@@ -522,6 +522,12 @@ private:
     uint64_t m_settingsHash = 0;
     void CheckSettingsChanged(); // marks the ini dirty when any saved option changed
     bool m_autoReattach = false;   // re-attach when the attached game exits and starts again
+    int m_reattachDelayMs = 1500;  // wait this long after it starts before attaching
+    int m_injectTimeoutSec = 30;   // give up on an injection after this long
+    int m_uiZoom = 100;            // percent, on top of the monitor's DPI scale
+    bool m_showSettings = false;
+    int m_settingsPage = 0;
+    void DrawSettings();
     std::string m_reattachName;    // exe waiting to come back ("" = not waiting)
     uint64_t m_reattachPoll = 0;   // last time the process list was checked
     DWORD m_reattachSeenPid = 0;   // the new process, once found

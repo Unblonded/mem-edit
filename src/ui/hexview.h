@@ -21,6 +21,8 @@ public:
     // Saved with the app's settings.
     bool* DisasmSetting() { return &m_disasm; }
     int* BytesPerRowSetting() { return &m_bytesPerRow; }
+    int* WheelLinesSetting() { return &m_wheelLines; }     // rows / instructions per wheel notch
+    int* ChangeFadeSetting() { return &m_changeFadeMs; }   // how long a changed byte stays lit
 
     // Callback the host app installs so "Add to address list" works from here.
     std::function<void(uint64_t, ValueType)> onAddToList;
@@ -54,6 +56,8 @@ private:
     uint64_t m_selAnchor = 0;
     int m_bytesPerRow = 16;
     bool m_disasm = false;
+    int m_wheelLines = 3;
+    int m_changeFadeMs = 1500;
     // Disassembly: m_top is the target instruction; back it up a few whole instructions for context
     // on the next draw (it needs the process, which GoTo doesn't have).
     bool m_syncTop = false;

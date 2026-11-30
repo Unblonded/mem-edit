@@ -390,7 +390,7 @@ void HexView::DrawBytes(Process& proc)
     if (wheelHere && io.MouseWheel != 0)
     {
         // Small wheel steps (touchpads, smooth-scrolling mice) add up until they make a whole row.
-        m_wheel += -io.MouseWheel * 3;
+        m_wheel += -io.MouseWheel * m_wheelLines;
         const int64_t lines = (int64_t)m_wheel;
         m_wheel -= (float)lines;
         const int64_t delta = lines * bpr * (io.KeyShift ? rows / 3 + 1 : 1);
@@ -471,13 +471,14 @@ void HexView::DrawBytes(Process& proc)
             uint8_t v = m_data[idx];
             float age = now - m_changeTime[idx];
             ImU32 col = v == 0 ? kColZero : kColByte;
-            if (age < 1.5f) col = LerpCol(kColChanged, col, age / 1.5f);
+            const float fade = m_changeFadeMs / 1000.f;
+            if (age < fade) col = LerpCol(kColChanged, col, age / fade);
             snprintf(buf, sizeof(buf), "%02X", v);
             dl->AddText(ImVec2(bx, y), col, buf);
             char c = (v >= 32 && v < 127) ? (char)v : '.';
             buf[0] = c;
             buf[1] = 0;
-            dl->AddText(ImVec2(ax, y), age < 1.5f ? col : (c == '.' ? kColZero : kColAscii), buf);
+            dl->AddText(ImVec2(ax, y), age < fade ? col : (c == '.' ? kColZero : kColAscii), buf);
         }
 
         if (m_cursor >= rowAddr && m_cursor < rowAddr + bpr)
@@ -927,7 +928,7 @@ void HexView::DrawDisasm(Process& proc)
     // this working while the assembler input box is the active item.
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && io.MouseWheel != 0.f)
     {
-        int steps = 3;
+        int steps = m_wheelLines;
         if (io.MouseWheel > 0) // scroll up: back up whole instructions
             for (int i = 0; i < steps; i++) m_top = PrevInstr(proc, m_top);
         else // scroll down: advance past whole instructions

@@ -160,10 +160,12 @@ ImGuiStyle g_baseStyle;     // the theme at the main window's DPI
 float g_mainDpi = 1.f;      // DPI the style was built for
 float g_fontBase = 1.f;     // FontGlobalScale that shows fonts at g_mainDpi (mainDpi / atlasDpi)
 float g_scale = 1.f;        // scale currently applied, relative to g_mainDpi
+float g_userZoom = 1.f;     // the user's zoom (Settings > Appearance)
 bool g_dpiReady = false;
 
 void ApplyScale(float s)
 {
+    s *= g_userZoom;
     if (!g_dpiReady || fabsf(s - g_scale) < 0.01f) return;
     g_scale = s;
     ImGuiStyle& st = ImGui::GetStyle();
@@ -195,6 +197,11 @@ void PrepareWindow(const char* name)
     ImGuiWindow* w = ImGui::FindWindowByName(name);
     ApplyScale(ViewportScale(w && w->Viewport ? w->Viewport : ImGui::GetMainViewport()));
     if (!w || !w->DockIsActive) ImGui::SetNextWindowBgAlpha(0.99f);
+}
+
+void SetUserZoom(float zoom)
+{
+    g_userZoom = zoom < 0.5f ? 0.5f : zoom > 3.f ? 3.f : zoom;
 }
 
 void PrepareMain()

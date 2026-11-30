@@ -26,6 +26,8 @@ void InitDpi(float mainDpi, float atlasDpi);
 void PrepareWindow(const char* name);
 // Back to the main window's scale, for things not tied to one window (modal popups, end of frame).
 void PrepareMain();
+// Extra zoom the user picked (1 = none), on top of the per-monitor DPI scale.
+void SetUserZoom(float zoom);
 // A font's pixel size at the current scale (use instead of font->FontSize).
 float FontPx(const ImFont* font);
 

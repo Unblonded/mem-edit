@@ -5,6 +5,7 @@
 #include "code/decompiler.h"
 #include "code/embedded.h"
 #include "core/paths.h"
+#include <shellapi.h>
 #include "ui/glass.h"
 #include "ui/icons.h"
 #include "ui/syntax.h"
@@ -252,11 +253,12 @@ void App::InjectPath(const std::wstring& path, InjectMethod method)
     unsigned long pid = m_proc.Pid();
     std::string dllName = d.name;
     std::string procName = m_proc.Name();
-    std::thread([this, path, pid, method, dllName, procName]() {
+    const unsigned timeoutMs = (unsigned)m_injectTimeoutSec * 1000;
+    std::thread([this, path, pid, method, dllName, procName, timeoutMs]() {
         std::string error;
         HANDLE proc = (HANDLE)OpenForInjection(pid, error);
         InjectMethod used = method;
-        const bool ok = proc && InjectDll(proc, path, 30000, method, used, error);
+        const bool ok = proc && InjectDll(proc, path, timeoutMs, method, used, error);
         if (proc) CloseHandle(proc);
         std::string when = ClockNow();
         const char* via = InjectMethodName(used);
@@ -433,6 +435,10 @@ std::vector<App::SavedSetting> App::SettingsTable()
         B("SigWholeProcess", m_sigOpts.wholeProcess), I("SigMaxBytes", m_sigOpts.maxBytes, 8, 512),
         // Editors
         B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex),
+        // Settings window
+        I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
+        I("UiZoom", m_uiZoom, 75, 150), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
+        I("ChangeFadeMs", *m_hex.ChangeFadeSetting(), 0, 5000),
     };
 }
 
@@ -453,6 +459,206 @@ void App::CheckSettingsChanged()
     if (h == m_settingsHash) return;
     m_settingsHash = h;
     ImGui::MarkIniSettingsDirty();
+}
+
+// Settings window: pages on the left, that page's options on the right. Everything here is saved to
+// config.ini as soon as it changes (CheckSettingsChanged).
+void App::DrawSettings()
+{
+    static const char* const kTitle = ICON_SETTINGS "  Settings###Settings";
+    Glass::PrepareWindow(kTitle);
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(Px(620), Px(440)), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(kTitle, &m_showSettings, ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse))
+    {
+        ImGui::End();
+        return;
+    }
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+        m_showSettings = false;
+
+    static const char* const kPages[] = { ICON_SETTINGS "  General",  ICON_EYE "  Appearance",
+                                          ICON_CHIP "  Memory View",  ICON_SEARCH "  Scanner",
+                                          ICON_PULSE "  Debugger",    ICON_NEEDLE "  Injection",
+                                          ICON_LINK "  Pointers & AOB", ICON_SAVE "  Files" };
+    const int pageCount = (int)IM_ARRAYSIZE(kPages);
+
+    // Page list: as wide as its longest entry, within reason.
+    float listW = 0.f;
+    for (const char* p : kPages) listW = ImMax(listW, ImGui::CalcTextSize(p).x);
+    listW = ImMin(listW + Px(28), ImGui::GetContentRegionAvail().x * 0.4f);
+    ImGui::BeginChild("##pages", ImVec2(listW, 0), ImGuiChildFlags_Borders);
+    for (int i = 0; i < pageCount; i++)
+        if (ImGui::Selectable(kPages[i], m_settingsPage == i)) m_settingsPage = i;
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_None);
+    const float fieldW = ImMin(Px(200), ImGui::GetContentRegionAvail().x * 0.5f);
+    auto hint = [](const char* text) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", text);
+    };
+    auto note = [](const char* text) {
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextDisabled("%s", text);
+        ImGui::PopTextWrapPos();
+    };
+    auto sliderInt = [&](const char* label, int* v, int lo, int hi, const char* fmt) {
+        ImGui::SetNextItemWidth(fieldW);
+        ImGui::SliderInt(label, v, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
+    };
+
+    switch (m_settingsPage)
+    {
+    case 0: // General
+        ImGui::SeparatorText("Process");
+        if (ImGui::Checkbox("Re-attach when the game restarts", &m_autoReattach) && !m_autoReattach)
+            m_reattachName.clear();
+        hint("If the attached process closes, attach again when an exe of the same name starts.");
+        ImGui::BeginDisabled(!m_autoReattach);
+        sliderInt("Wait before re-attaching", &m_reattachDelayMs, 0, 10000, "%d ms");
+        hint("Time to let the game start before attaching. Too soon and few of its modules are loaded.");
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Hide processes x90 can't open", &m_hideInaccessible);
+        hint("In the Attach to process list.");
+        ImGui::Checkbox("Memory Regions: committed only", &m_regionsCommittedOnly);
+        break;
+
+    case 1: // Appearance
+        ImGui::SeparatorText("Size");
+        sliderInt("Interface zoom", &m_uiZoom, 75, 150, "%d%%");
+        hint("On top of each monitor's own scaling. Text is drawn from the same font at any zoom, so\n"
+             "it is sharpest at 100%.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##zoom")) m_uiZoom = 100;
+        ImGui::SeparatorText("Editors");
+        ImGui::Checkbox("Colour C++ Hooks source", &m_cppHighlight);
+        ImGui::Checkbox("Calculator starts in hex", &m_calcHex);
+        break;
+
+    case 2: // Memory View
+    {
+        ImGui::SeparatorText("View");
+        ImGui::Checkbox("Show disassembly", m_hex.DisasmSetting());
+        hint("Same as the </> button in Memory View.");
+        int& bpr = *m_hex.BytesPerRowSetting();
+        int wi = bpr == 8 ? 0 : bpr == 16 ? 1 : 2;
+        const char* widths[] = { "8", "16", "32" };
+        ImGui::SetNextItemWidth(fieldW);
+        if (ImGui::Combo("Bytes per row", &wi, widths, 3)) bpr = wi == 0 ? 8 : wi == 1 ? 16 : 32;
+        ImGui::SeparatorText("Scrolling and highlights");
+        sliderInt("Wheel step", m_hex.WheelLinesSetting(), 1, 20, "%d lines");
+        hint("Rows (or instructions) moved per mouse-wheel notch. Hold Shift for a page.");
+        sliderInt("Changed bytes stay lit", m_hex.ChangeFadeSetting(), 0, 5000, "%d ms");
+        hint("How long a byte that just changed keeps its highlight. 0 turns it off.");
+        break;
+    }
+
+    case 3: // Scanner
+    {
+        note("These are the Scanner window's options: changing them here changes them there.");
+        ImGui::SeparatorText("Memory to scan");
+        ImGui::Checkbox("Writable only", &m_opts.requireWritable);
+        ImGui::Checkbox("Include executable", &m_opts.includeExecutable);
+        ImGui::Checkbox("Image (exe and DLLs)", &m_opts.includeImage);
+        ImGui::SameLine();
+        ImGui::Checkbox("Private", &m_opts.includePrivate);
+        ImGui::SameLine();
+        ImGui::Checkbox("Mapped", &m_opts.includeMapped);
+        ImGui::SeparatorText("Speed");
+        ImGui::Checkbox("Fast scan", &m_opts.fastScan);
+        hint("Only look at addresses aligned to the value below: much faster, and values are almost\n"
+             "always aligned.");
+        ImGui::BeginDisabled(!m_opts.fastScan);
+        int ai = m_opts.alignment == 1 ? 0 : m_opts.alignment == 2 ? 1 : m_opts.alignment == 8 ? 3 : 2;
+        const char* aligns[] = { "1", "2", "4", "8" };
+        ImGui::SetNextItemWidth(fieldW);
+        if (ImGui::Combo("Alignment", &ai, aligns, 4)) m_opts.alignment = 1 << ai;
+        ImGui::EndDisabled();
+        ImGui::SeparatorText("Memory use");
+        bool keepUndo = m_scanner.KeepUndo();
+        if (ImGui::Checkbox("Keep previous scan for Undo", &keepUndo)) m_scanner.SetKeepUndo(keepUndo);
+        hint("Off: Next Scan frees the old results right away, roughly halving what a big scan holds,\n"
+             "but Undo Scan is unavailable.");
+        bool tempFile = m_scanner.UseTempFile();
+        if (ImGui::Checkbox("Keep results in a temp file", &tempFile)) m_scanner.SetUseTempFile(tempFile);
+        hint("Results go to a temporary file (deleted automatically) instead of RAM. Windows caches it\n"
+             "while memory is free, so even huge scans stay light.");
+        break;
+    }
+
+    case 4: // Debugger
+        ImGui::SeparatorText("Find what writes / accesses");
+        if (ImGui::RadioButton("Windows debugger", m_debuggerMode == 0)) m_debuggerMode = 0;
+        hint("Attaches as a debugger. Simple, but some games notice a debugger.");
+        if (ImGui::RadioButton("VEH debugger (injected)", m_debuggerMode == 1)) m_debuggerMode = 1;
+        hint("Loads a small DLL into the game that catches the breakpoints itself. No debugger attached.");
+        break;
+
+    case 5: // Injection
+    {
+        ImGui::SeparatorText("Method");
+        for (int i = 0; i < (int)InjectMethod::Count; i++)
+            if (ImGui::RadioButton(InjectMethodName((InjectMethod)i), m_injectMethod == (InjectMethod)i))
+                m_injectMethod = (InjectMethod)i;
+        note("Auto tries each method in turn until one works.");
+        ImGui::SeparatorText("Timing");
+        sliderInt("Give up after", &m_injectTimeoutSec, 5, 120, "%d s");
+        hint("How long to wait for the DLL to load (and its DllMain to return) before reporting a failure.");
+        ImGui::SeparatorText("Saved DLLs");
+        if (m_savedDlls.empty()) ImGui::TextDisabled("None. Star a DLL in the DLL Injection window to save it.");
+        std::wstring forget;
+        for (int i = 0; i < (int)m_savedDlls.size(); i++)
+        {
+            ImGui::PushID(i);
+            if (ImGui::SmallButton(ICON_DELETE)) forget = m_savedDlls[i];
+            hint("Forget this one");
+            ImGui::SameLine();
+            ImGui::TextUnformatted(WideToUtf8(m_savedDlls[i].c_str()).c_str());
+            ImGui::PopID();
+        }
+        if (!forget.empty()) ToggleSavedDll(forget);
+        break;
+    }
+
+    case 6: // Pointers & AOB
+        ImGui::SeparatorText("Pointer scan");
+        sliderInt("Max depth", &m_ptrMaxDepth, 1, 16, "%d levels");
+        ImGui::SetNextItemWidth(fieldW);
+        ImGui::InputText("Max offset (hex)", m_ptrMaxOffset, sizeof(m_ptrMaxOffset), ImGuiInputTextFlags_CharsHexadecimal);
+        ImGui::Checkbox("Allow negative offsets", &m_ptrAllowNeg);
+        ImGui::SeparatorText("AOB scan");
+        ImGui::Checkbox("Executable only##aob", &m_aobExecOnly);
+        ImGui::SameLine();
+        ImGui::Checkbox("Writable only##aob", &m_aobWritableOnly);
+        ImGui::SameLine();
+        ImGui::Checkbox("Mapped##aob", &m_aobIncludeMapped);
+        ImGui::SeparatorText("Signature maker");
+        ImGui::Checkbox("Wildcard relative addresses", &m_sigOpts.wildcardRelative);
+        ImGui::Checkbox("Also 32-bit offsets and constants", &m_sigOpts.wildcardWide);
+        ImGui::Checkbox("Unique across all executable memory", &m_sigOpts.wholeProcess);
+        sliderInt("Max bytes", &m_sigOpts.maxBytes, 8, 512, "%d");
+        break;
+
+    case 7: // Files
+    {
+        ImGui::SeparatorText("Where x90 keeps its files");
+        const std::string dir = WideToUtf8(DataDir().c_str());
+        ImGui::TextUnformatted(dir.c_str());
+        if (ImGui::Button(ICON_OPEN "  Open folder"))
+            ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ImGui::SameLine();
+        if (ImGui::Button(ICON_COPY "  Copy path")) ImGui::SetClipboardText(dir.c_str());
+        ImGui::Spacing();
+        note("config.ini - layout and these settings\nhotkeys.txt - hotkeys\nstructs.txt - structures\n"
+             "hooks.cpp - the C++ Hooks source");
+        break;
+    }
+    }
+    ImGui::EndChild();
+    ImGui::End();
 }
 
 bool App::IsSavedDll(const std::wstring& path) const
@@ -479,7 +685,7 @@ void App::PollReattach()
     const uint64_t now = GetTickCount64();
     if (m_reattachSeenPid)
     {
-        if (now - m_reattachSeenAt < 1500) return;
+        if (now - m_reattachSeenAt < (uint64_t)m_reattachDelayMs) return;
         const DWORD pid = m_reattachSeenPid;
         const std::string name = m_reattachName;
         m_reattachSeenPid = 0;
@@ -501,15 +707,7 @@ void App::PollReattach()
 
 void App::DrawSettingsMenu()
 {
-    if (!ImGui::BeginMenu(ICON_SETTINGS "  Settings")) return;
-    if (ImGui::MenuItem("Re-attach when the game restarts", nullptr, &m_autoReattach))
-    {
-        ImGui::MarkIniSettingsDirty();
-        if (!m_autoReattach) m_reattachName.clear();
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("If the attached process closes, attach again when an exe of the same name starts.");
-    ImGui::EndMenu();
+    if (ImGui::MenuItem(ICON_SETTINGS "  Settings...", "Ctrl+,")) m_showSettings = true;
 }
 
 // The methods as a radio list (the chosen one is checked), under the inject submenu.
@@ -1005,6 +1203,7 @@ void App::Frame()
 
     PollReattach();
     CheckSettingsChanged();
+    Glass::SetUserZoom(m_uiZoom / 100.f);
 
     bool wasBusy = m_scanner.Busy();
     m_scanner.Update();
@@ -1041,6 +1240,7 @@ void App::Frame()
 
     ImGuiIO& io = ImGui::GetIO();
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) m_openPicker = true;
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Comma, false)) m_showSettings = !m_showSettings;
 
     Glass::DrawBackdrop();
     // Each window is drawn at the DPI of the monitor it's on (see Glass::PrepareWindow).
@@ -1092,6 +1292,7 @@ void App::Frame()
     DrawTraceWindows();
     if (!m_showInjected) DrainInjectResults();
     if (m_showInjected) DrawInjected();
+    if (m_showSettings) DrawSettings();
     Glass::PrepareMain(); // the modals open over the main window
     DrawProcessPicker();
     DrawEditValuePopup();
