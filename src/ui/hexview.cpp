@@ -886,6 +886,8 @@ void HexView::DrawDisasm(Process& proc)
             if (onFindAccess)
             {
                 int sz = std::min((int)len, 8);
+                if (ImGui::MenuItem("Find what addresses this instruction accesses", nullptr, false, ok))
+                    onFindAccess(a, 1, TraceKind::Instruction);
                 if (ImGui::MenuItem("Find what writes here")) onFindAccess(a, sz, TraceKind::Writes);
                 if (ImGui::MenuItem("Find what accesses here")) onFindAccess(a, sz, TraceKind::Accesses);
             }
