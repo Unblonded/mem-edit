@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+// Opens the target and connects to its veh_agent.dll, injecting it first if this process has none.
+// Shared by the VEH debugger and the code filter. Returns the shared block (nullptr + error).
+vehipc::Block* ConnectVehAgent(DWORD pid, HANDLE& process, HANDLE& mapping, std::string& error);
+
 // The VEH ("vectored exception handler") debugger. Instead of attaching the Windows debugger, it
 // injects veh_agent.dll into the target; the agent installs the breakpoints and a VEH *inside* the
 // process and streams hits back through shared memory. No debug port is opened, so simple anti-debug
@@ -31,8 +35,7 @@ public:
     int Method() const { return m_method; }
 
 private:
-    bool EnsureAgent(std::string& error);  // open target, map shared block, inject the agent
-    bool InjectAgent(std::string& error);
+    bool EnsureAgent(std::string& error);  // ConnectVehAgent + our method
     void PushConfig();                     // copy slots into the shared block and bump the generation
     void PollLoop();                       // drain the hit ring and disassemble
 

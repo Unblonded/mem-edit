@@ -14,6 +14,7 @@
 #include "ui/selection.h"
 #include "code/tracer.h"
 #include "code/vehtracer.h"
+#include "code/codefilter.h"
 #include "core/values.h"
 #include "app/structs.h"
 #include "app/cheattable.h"
@@ -341,6 +342,12 @@ private:
     int m_strSel = -1;                 // selected string (index into the result)
     std::vector<int> m_strView;        // filtered string indices
     const void* m_strViewFor = nullptr;
+
+    // Code filter (codefilterview.cpp)
+    void DrawCodeFilter();
+    CodeFilter m_codeFilter;
+    bool m_showCodeFilter = false;
+    std::string m_cfModule;            // module to filter (main module by default)
 
     // Global hotkeys (hotkeys.cpp)
     void DrawHotkeys();

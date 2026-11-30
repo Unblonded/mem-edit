@@ -11,6 +11,9 @@
 //
 // Either way, hits (faulting instruction pointer + registers) are streamed to the host through the
 // shared block.
+//
+// The code filter is separate from both: the host sends a table of function entry points, the agent
+// puts a one-shot int3 on each and, when one fires, restores the byte and marks the function as run.
 #include "code/veh_ipc.h"
 
 #include <windows.h>
@@ -179,6 +182,125 @@ static bool IsGuardedPage(uint64_t pageBase)
 }
 
 // ---------------------------------------------------------------------------
+// Code filter.
+
+static CRITICAL_SECTION g_cfcs;          // guards the table and every code byte it patches
+static HANDLE g_cfMap = nullptr;
+static FilterEntry* g_cf = nullptr;      // sorted by address
+static uint32_t g_cfCount = 0;
+
+// arm: put an int3 on every entry; otherwise put back the byte of every entry still armed. Each
+// page's protection changes once, not once per function.
+static void PatchTable(FilterEntry* t, uint32_t n, bool arm)
+{
+    uint64_t page = 0;
+    DWORD prot = 0;
+    bool open = false;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        FilterEntry& e = t[i];
+        if (!arm && !e.armed) continue;
+        const uint64_t p = e.address & ~(uint64_t)(g_pageSize - 1);
+        if (!open || p != page)
+        {
+            DWORD tmp = 0;
+            if (open) VirtualProtect((LPVOID)page, g_pageSize, prot, &tmp);
+            page = p;
+            open = VirtualProtect((LPVOID)page, g_pageSize, PAGE_EXECUTE_READWRITE, &prot) != 0;
+        }
+        if (!open) continue;
+        volatile uint8_t* code = (volatile uint8_t*)e.address;
+        if (arm)
+        {
+            e.hit = 0;
+            if (*code == 0xCC) continue; // already a breakpoint (padding, or someone else's)
+            e.orig = *code;
+            *code = 0xCC;
+            e.armed = 1;
+        }
+        else
+        {
+            if (*code == 0xCC) *code = e.orig;
+            e.armed = 0;
+        }
+    }
+    DWORD tmp = 0;
+    if (open) VirtualProtect((LPVOID)page, g_pageSize, prot, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
+}
+
+static FilterEntry* FindFilterEntry(uint64_t address)
+{
+    uint32_t lo = 0, hi = g_cfCount;
+    while (lo < hi)
+    {
+        const uint32_t mid = (lo + hi) / 2;
+        if (g_cf[mid].address < address) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < g_cfCount && g_cf[lo].address == address ? &g_cf[lo] : nullptr;
+}
+
+// Swap to the table the host just published (or to none): disarm the old one, arm the new one.
+static void ApplyFilter(Block* b)
+{
+    const uint32_t gen = b->filterGen, count = b->filterCount;
+    HANDLE map = nullptr;
+    FilterEntry* t = nullptr;
+    if (count)
+    {
+        wchar_t name[64];
+        FilterName(GetCurrentProcessId(), gen, name, 64);
+        map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+        if (map) t = (FilterEntry*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)count * sizeof(FilterEntry));
+        if (!t && map) { CloseHandle(map); map = nullptr; }
+    }
+    EnterCriticalSection(&g_cfcs);
+    if (g_cf)
+    {
+        PatchTable(g_cf, g_cfCount, false);
+        UnmapViewOfFile(g_cf);
+        CloseHandle(g_cfMap);
+    }
+    g_cf = t;
+    g_cfMap = map;
+    g_cfCount = t ? count : 0;
+    if (g_cf) PatchTable(g_cf, g_cfCount, true);
+    LeaveCriticalSection(&g_cfcs);
+    b->filterAck = gen;
+}
+
+// An int3 fired. Ours: note the function ran, put the byte back and re-run it.
+static bool HandleFilterBreakpoint(EXCEPTION_POINTERS* ep)
+{
+    const uint64_t at = (uint64_t)ep->ExceptionRecord->ExceptionAddress;
+    bool ours = false;
+    EnterCriticalSection(&g_cfcs);
+    if (FilterEntry* e = FindFilterEntry(at))
+    {
+        e->hit = 1;
+        if (e->armed)
+        {
+            DWORD prot = 0, tmp = 0;
+            if (VirtualProtect((LPVOID)at, 1, PAGE_EXECUTE_READWRITE, &prot))
+            {
+                *(volatile uint8_t*)at = e->orig;
+                VirtualProtect((LPVOID)at, 1, prot, &tmp);
+                FlushInstructionCache(GetCurrentProcess(), (LPCVOID)at, 1);
+            }
+            e->armed = 0;
+        }
+    }
+    // Also ours when the int3 is already gone: another thread restored it, or the table was swapped
+    // between the trap and this handler. A real int3 in the program is still there.
+    ours = *(volatile uint8_t*)at != 0xCC;
+    LeaveCriticalSection(&g_cfcs);
+    if (!ours) return false;
+    ep->ContextRecord->Rip = at;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 
 static void RecordHit(int slot, CONTEXT* c)
 {
@@ -197,6 +319,8 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep)
     if (!g_block) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = ep->ContextRecord;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_BREAKPOINT)
+        return HandleFilterBreakpoint(ep) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 
     if (g_mode == 0) // hardware: our data breakpoints raise a single-step with DR6 bits set
     {
@@ -282,6 +406,7 @@ static DWORD WINAPI AgentMain(LPVOID)
     g_pageSize = si.dwPageSize ? si.dwPageSize : 0x1000;
     g_tls = TlsAlloc();
     InitializeCriticalSection(&g_cs);
+    InitializeCriticalSection(&g_cfcs);
 
     wchar_t name[64];
     MappingName(GetCurrentProcessId(), name, 64);
@@ -304,6 +429,7 @@ static DWORD WINAPI AgentMain(LPVOID)
 
     ApplyConfig();
     b->appliedGen = b->configGen;
+    if (b->filterGen != b->filterAck) ApplyFilter(b);
     b->agentReady = 1;
 
     int sinceRescan = 0;
@@ -314,6 +440,8 @@ static DWORD WINAPI AgentMain(LPVOID)
             ApplyConfig();
             b->appliedGen = b->configGen;
         }
+        else if (b->filterGen != b->filterAck)
+            ApplyFilter(b);
         else if (g_mode == 0 && ++sinceRescan >= 12) // ~250ms: catch new threads (hardware mode only)
         {
             // New threads every time; everything every ~5 s, in case a thread id was reused.
@@ -324,6 +452,8 @@ static DWORD WINAPI AgentMain(LPVOID)
         Sleep(20);
     }
 
+    b->filterCount = 0;
+    ApplyFilter(b); // put every function's first byte back
     EnterCriticalSection(&g_cs);
     ClearGuards();
     for (int i = 0; i < kSlots; i++) b->slots[i].active = 0;

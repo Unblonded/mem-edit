@@ -156,6 +156,7 @@ void App::Detach()
     }
     m_tracer.Shutdown();
     m_veh.Shutdown();
+    m_codeFilter.Stop();
     m_cpp.Detach();
     m_cppSites.clear();
     m_cppAppliedSites.clear();
@@ -362,6 +363,7 @@ void App::Frame()
     if (m_showSpeed) DrawSpeedhack();
     if (m_showUnity) DrawUnity();
     if (m_showStrings) DrawStrings();
+    if (m_showCodeFilter) DrawCodeFilter();
     if (m_showHotkeys) DrawHotkeys();
     TablePoll();
     if (m_showTable) DrawTable();
@@ -487,6 +489,7 @@ void App::DrawMenuBar()
         if (ImGui::MenuItem(kWinStrings)) OpenStrings("");
         ImGui::SeparatorText("Code");
         tool(m_showCppHook, kWinCppHook);
+        tool(m_showCodeFilter, kWinCodeFilter);
         tool(m_showStructs, kWinStruct);
         tool(m_showUnity, kWinUnity);
         tool(m_showOpcodes, kWinOpcodes);
@@ -515,7 +518,6 @@ void App::DrawMenuBar()
             else Log("Trace: " + err);
         }
         ImGui::EndDisabled();
-        //@TOOLS@
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Debugger"))

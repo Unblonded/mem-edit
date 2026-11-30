@@ -30,6 +30,7 @@ inline const char* const kWinHotkeys = ICON_FLASH "  Hotkeys###Hotkeys";
 inline const char* const kWinCalc = ICON_GRID "  Calculator###Calculator";
 inline const char* const kWinPtrScan = ICON_SEARCH "  Pointer Scan###Pointer scan";
 inline const char* const kWinTable = ICON_PIN "  Cheat Table###Cheat Table";
+inline const char* const kWinCodeFilter = ICON_FLASH "  Code Filter###Code Filter";
 
 // Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
 // monochrome palette.

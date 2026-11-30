@@ -74,54 +74,59 @@ void VehTracer::Shutdown()
     ClearSlots();
 }
 
-bool VehTracer::EnsureAgent(std::string& error)
+Block* ConnectVehAgent(DWORD pid, HANDLE& process, HANDLE& mapping, std::string& error)
 {
-    m_process = OpenForInjection(m_pid, error);
-    if (!m_process) return false;
+    process = OpenForInjection(pid, error);
+    if (!process) return nullptr;
+    auto fail = [&](Block* b) -> Block* {
+        if (b) UnmapViewOfFile(b);
+        if (mapping) CloseHandle(mapping);
+        CloseHandle(process);
+        process = mapping = nullptr;
+        return nullptr;
+    };
 
-    // Reconnect to an agent already injected earlier this run, otherwise create a fresh block.
+    // Reconnect to an agent injected earlier (by the debugger or the code filter), otherwise create
+    // a fresh block and inject.
     wchar_t name[64];
-    MappingName(m_pid, name, 64);
+    MappingName(pid, name, 64);
     bool created = false;
-    void* mapping = nullptr;
-    m_block = (Block*)MapSharedBlock(name, sizeof(Block), mapping, created, error);
-    m_mapping = mapping;
-    if (!m_block) { CloseHandle(m_process); m_process = nullptr; return false; }
+    void* map = nullptr;
+    Block* b = (Block*)MapSharedBlock(name, sizeof(Block), map, created, error);
+    mapping = map;
+    if (!b) return fail(nullptr);
 
     if (created)
     {
-        m_block->magic = kMagic;
-        m_block->version = kVersion;
-        m_block->is64 = 1;
-        m_block->mode = (uint32_t)m_method;
-        m_block->configGen = 0;
-        m_block->appliedGen = 0;
-        m_block->stop = 0;
-        m_block->agentReady = 0;
-        m_block->hitSeq = 0;
-        for (auto& s : m_block->slots) s = vehipc::Slot{};
-        if (!InjectAgent(error)) { Shutdown(); return false; }
+        ZeroMemory(b, sizeof(Block));
+        b->magic = kMagic;
+        b->version = kVersion;
+        b->is64 = 1;
+        std::wstring dll;
+        if (!EmbeddedDllPath(101 /*res/app.rc*/, L"veh_agent.dll", L"veh_agent", dll, error) ||
+            !InjectDll(process, dll, 5000, error))
+            return fail(b);
     }
-    else
+    else if (b->magic != kMagic || b->version != kVersion)
     {
-        // Reconnecting to a resident agent: make sure it's on our chosen method.
-        m_block->mode = (uint32_t)m_method;
-        InterlockedIncrement((volatile LONG*)&m_block->configGen);
+        error = "An older x90 agent is still loaded in this process. Restart the game to use this.";
+        return fail(b);
     }
 
     // Wait for the agent to signal the handler is live.
-    for (int i = 0; i < 300 && !m_block->agentReady; i++) Sleep(10);
-    if (!m_block->agentReady) { error = "The VEH agent did not start inside the target."; Shutdown(); return false; }
-
-    m_tail = m_block->hitSeq; // ignore anything from before we connected
-    return true;
+    for (int i = 0; i < 300 && !b->agentReady; i++) Sleep(10);
+    if (!b->agentReady) { error = "The VEH agent did not start inside the target."; return fail(b); }
+    return b;
 }
 
-bool VehTracer::InjectAgent(std::string& error)
+bool VehTracer::EnsureAgent(std::string& error)
 {
-    std::wstring dll;
-    return EmbeddedDllPath(101 /*res/app.rc*/, L"veh_agent.dll", L"veh_agent", dll, error) &&
-           InjectDll(m_process, dll, 5000, error);
+    m_block = ConnectVehAgent(m_pid, m_process, m_mapping, error);
+    if (!m_block) return false;
+    m_block->mode = (uint32_t)m_method;
+    InterlockedIncrement((volatile LONG*)&m_block->configGen);
+    m_tail = m_block->hitSeq; // ignore anything from before we connected
+    return true;
 }
 
 void VehTracer::PushConfig()

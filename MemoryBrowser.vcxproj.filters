@@ -34,6 +34,8 @@
     <ClCompile Include="src\scan\scanner.cpp"><Filter>src\scan</Filter></ClCompile>
     <ClCompile Include="src\core\values.cpp"><Filter>src\core</Filter></ClCompile>
     <ClCompile Include="src\code\tracer.cpp"><Filter>src\code</Filter></ClCompile>
+    <ClCompile Include="src\code\codefilter.cpp"><Filter>src\code</Filter></ClCompile>
+    <ClCompile Include="src\app\codefilterview.cpp"><Filter>src\app</Filter></ClCompile>
     <ClCompile Include="src\code\decompiler.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\code\patches.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\code\detour.cpp"><Filter>src\code</Filter></ClCompile>
@@ -68,6 +70,7 @@
     <ClInclude Include="src\code\cpphook.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\cpphook_ipc.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\disasm.h"><Filter>src\code</Filter></ClInclude>
+    <ClInclude Include="src\code\codefilter.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\memhook.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\opcodes.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\asmline.h"><Filter>src\code</Filter></ClInclude>
