@@ -328,10 +328,10 @@ static void ApplyTheme(float scale)
 
     // Spacing
     s.WindowPadding = ImVec2(14, 12);
-    s.FramePadding = ImVec2(11, 6);
-    s.ItemSpacing = ImVec2(10, 8);
-    s.ItemInnerSpacing = ImVec2(8, 6);
-    s.CellPadding = ImVec2(8, 5);
+    s.FramePadding = ImVec2(9, 3);   // frame height = text + 6: compact checkboxes, buttons and inputs
+    s.ItemSpacing = ImVec2(9, 6);
+    s.ItemInnerSpacing = ImVec2(7, 5);
+    s.CellPadding = ImVec2(7, 4);
     s.IndentSpacing = 22.f;
     s.ScrollbarSize = 11.f;
     s.GrabMinSize = 11.f;

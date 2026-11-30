@@ -290,9 +290,6 @@ bool EmptyState(const char* icon, const char* title, const char* hint, const cha
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 c(cx, y + badge * 0.5f);
-    dl->AddCircleFilled(c, badge * 0.5f, IM_COL32(255, 255, 255, 12), 64);
-    dl->AddCircle(c, badge * 0.5f, IM_COL32(255, 255, 255, 34), 64, 1.f);
-    dl->AddCircle(c, badge * 0.5f - em * 0.45f, Col(kAccent, 0.18f), 64, 1.f);
     ImVec2 iconSize = iconFont->CalcTextSizeA(FontPx(iconFont), FLT_MAX, 0, icon);
     dl->AddText(iconFont, FontPx(iconFont), ImVec2(c.x - iconSize.x * 0.5f, c.y - iconSize.y * 0.5f), Col(kAccentHi, 1.f),
                 icon);
