@@ -16,6 +16,15 @@ std::string WideToUtf8(const wchar_t* w)
     return s;
 }
 
+std::wstring Utf8ToWide(const std::string& s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+
 std::string ProtectToString(DWORD p)
 {
     std::string s;

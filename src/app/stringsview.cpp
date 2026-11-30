@@ -155,7 +155,7 @@ void App::DrawStrings()
                     m_strSel = idx;
                     if (ImGui::MenuItem(ICON_COPY "  Copy string")) ImGui::SetClipboardText(e.text.c_str());
                     if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(e.address).c_str());
-                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(e.address); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
+                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(e.address);
                     ImGui::EndPopup();
                 }
                 ImGui::TableNextColumn();
@@ -196,9 +196,8 @@ void App::DrawStrings()
                     if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) StartDecompile(ref.address);
                     if (ImGui::BeginPopupContextItem("##rctx"))
                     {
-                        if (ImGui::MenuItem(ICON_CODE "  Decompile")) StartDecompile(ref.address);
-                        if (ref.function && ImGui::MenuItem(ICON_FLASH "  Hook this function with C++")) OpenCppHooks(ref.function);
-                        if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(ref.address); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
+                        DrawCodeTools(ref.function ? ref.function : ref.address); // the containing function
+                        if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(ref.address);
                         if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(ref.address).c_str());
                         ImGui::EndPopup();
                     }

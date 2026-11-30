@@ -59,6 +59,8 @@
     <ClInclude Include="src\core\target.h"><Filter>src\core</Filter></ClInclude>
     <ClInclude Include="src\scan\scanner.h"><Filter>src\scan</Filter></ClInclude>
     <ClInclude Include="src\core\values.h"><Filter>src\core</Filter></ClInclude>
+    <ClInclude Include="src\core\strutil.h"><Filter>src\core</Filter></ClInclude>
+    <ClInclude Include="src\core\parallel.h"><Filter>src\core</Filter></ClInclude>
     <ClInclude Include="src\code\tracer.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\decompiler.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\patches.h"><Filter>src\code</Filter></ClInclude>

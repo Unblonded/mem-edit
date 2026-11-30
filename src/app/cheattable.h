@@ -105,6 +105,8 @@ struct CheatTable
 
 std::string SerializeTable(const CheatTable& t);
 bool ParseTable(const std::string& text, CheatTable& out, std::string& error);
+// The old address-list format (.mtbl); entries become value entries. False if it isn't one.
+bool ParseAddressTableV1(const std::string& text, CheatTable& out);
 
 // Walks every entry (depth first) with its depth.
 template <class Fn> void ForEachEntry(std::vector<CtEntry>& v, Fn&& fn, int depth = 0)

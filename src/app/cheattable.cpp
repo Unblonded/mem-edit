@@ -1,4 +1,5 @@
 #include "app/cheattable.h"
+#include "core/strutil.h"
 #include "code/asmline.h"
 #include "code/detour.h"
 #include "scan/aobscan.h"
@@ -13,27 +14,6 @@
 
 namespace
 {
-std::string Trim(const std::string& s)
-{
-    size_t a = s.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return "";
-    size_t b = s.find_last_not_of(" \t\r\n");
-    return s.substr(a, b - a + 1);
-}
-
-std::string Lower(std::string s)
-{
-    for (auto& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-
-std::string Hex(uint64_t v)
-{
-    char b[24];
-    snprintf(b, sizeof(b), "0x%llX", (unsigned long long)v);
-    return b;
-}
-
 // Single-line field values: newlines and backslashes escaped.
 std::string Escape(const std::string& s)
 {
@@ -206,6 +186,34 @@ std::string SerializeTable(const CheatTable& t)
     o << "\n";
     WriteEntries(o, t.entries, 0);
     return o.str();
+}
+
+// The old address-list format: "MTBL1", then type<TAB>length<TAB>hex<TAB>description<TAB>expression.
+bool ParseAddressTableV1(const std::string& text, CheatTable& t)
+{
+    std::istringstream in(text);
+    std::string line;
+    if (!std::getline(in, line) || line.rfind("MTBL1", 0) != 0) return false;
+    while (std::getline(in, line))
+    {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> parts;
+        std::stringstream ss(line);
+        for (std::string part; std::getline(ss, part, '\t');) parts.push_back(part);
+        if (parts.size() < 5) continue;
+        int type = atoi(parts[0].c_str());
+        if (type < 0 || type >= (int)ValueType::Count) continue;
+        CtEntry e;
+        e.id = t.nextId++;
+        e.kind = CtKind::Value;
+        e.type = (ValueType)type;
+        e.length = std::clamp(atoi(parts[1].c_str()), 1, 4096);
+        e.hex = parts[2] == "1";
+        e.name = parts[3];
+        e.address = parts[4];
+        t.entries.push_back(std::move(e));
+    }
+    return true;
 }
 
 bool ParseTable(const std::string& text, CheatTable& out, std::string& error)

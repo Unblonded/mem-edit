@@ -1,4 +1,5 @@
 #include "code/decompiler.h"
+#include "core/strutil.h"
 
 #include <Zydis/Zydis.h>
 
@@ -56,13 +57,6 @@ bool FindFunctionBounds(const Process& proc, uint64_t address, uint64_t& begin, 
     begin = mod.base + it->begin;
     end = mod.base + it->end;
     return true;
-}
-
-std::string Hex(uint64_t v)
-{
-    char buf[32];
-    snprintf(buf, sizeof(buf), "0x%llX", (unsigned long long)v);
-    return buf;
 }
 
 std::string UIntType(int bits)
@@ -1198,18 +1192,6 @@ bool EncodeImmediate(const std::vector<uint8_t>& insnBytes, bool x64, uint64_t v
 
 namespace
 {
-std::string Lower(std::string s)
-{
-    for (char& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-std::string Trim(const std::string& s)
-{
-    size_t a = s.find_first_not_of(" \t");
-    size_t b = s.find_last_not_of(" \t");
-    return a == std::string::npos ? "" : s.substr(a, b - a + 1);
-}
-
 const std::unordered_map<std::string, ZydisMnemonic>& MnemonicMap()
 {
     static std::unordered_map<std::string, ZydisMnemonic> m = [] {

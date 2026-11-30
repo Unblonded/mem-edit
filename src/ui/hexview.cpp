@@ -865,9 +865,8 @@ void HexView::DrawDisasm(Process& proc)
         {
             m_cursor = m_selAnchor = a;
             if (onExplain && ok && ImGui::MenuItem("Explain this instruction")) onExplain(text);
-            if (onDecompile && ImGui::MenuItem("Decompile this function")) onDecompile(a);
+            if (drawCodeMenu) drawCodeMenu(a);
             if (drawDetourMenu) drawDetourMenu(a);
-            if (onMakeSignature && ImGui::MenuItem("Make AOB signature here")) onMakeSignature(a);
             if (onFindAccess)
             {
                 int sz = std::min((int)len, 8);
@@ -976,16 +975,9 @@ void HexView::DrawContextMenu(Process& proc)
             if (ImGui::MenuItem(ValueTypeName((ValueType)t))) onAddToList(a, (ValueType)t);
         ImGui::EndMenu();
     }
-    if (drawToolsMenu) drawToolsMenu(a);
-    if (onFindAccess)
-    {
-        int size = (int)std::min<size_t>(n, 8);
-        if (ImGui::MenuItem("Find out what writes to this address")) onFindAccess(a, size, TraceKind::Writes);
-        if (ImGui::MenuItem("Find out what accesses this address")) onFindAccess(a, size, TraceKind::Accesses);
-    }
-    if (onDecompile && ImGui::MenuItem("Decompile function here")) onDecompile(a);
+    if (drawToolsMenu) drawToolsMenu(a, (int)std::min<size_t>(n, 8));
+    if (drawCodeMenu) drawCodeMenu(a);
     if (drawDetourMenu) drawDetourMenu(a);
-    if (onMakeSignature && ImGui::MenuItem("Make AOB signature here")) onMakeSignature(a);
     if (ImGui::BeginMenu("Fill selection"))
     {
         auto fill = [&](uint8_t v) {

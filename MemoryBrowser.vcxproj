@@ -158,6 +158,8 @@
     <ClInclude Include="src\core\target.h" />
     <ClInclude Include="src\scan\scanner.h" />
     <ClInclude Include="src\core\values.h" />
+    <ClInclude Include="src\core\strutil.h" />
+    <ClInclude Include="src\core\parallel.h" />
     <ClInclude Include="src\code\tracer.h" />
     <ClInclude Include="src\code\vehtracer.h" />
     <ClInclude Include="src\code\veh_ipc.h" />

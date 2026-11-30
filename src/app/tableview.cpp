@@ -14,6 +14,9 @@
 namespace
 {
 const wchar_t* kTableFilter = L"x90 cheat table (*.x90t)\0*.x90t\0All files\0*.*\0";
+const wchar_t* kOpenFilter = L"Tables (*.x90t, *.mtbl)\0*.x90t;*.mtbl\0x90 cheat table (*.x90t)\0*.x90t\0"
+                             L"Old address table (*.mtbl)\0*.mtbl\0All files\0*.*\0";
+
 
 const char* KindName(CtKind k)
 {
@@ -275,32 +278,75 @@ void App::TableDeactivateAll(bool processAlive)
 void App::TableOpenFile()
 {
     std::wstring path;
-    if (!PickFile(m_hwnd, false, kTableFilter, L"x90t", path)) return;
+    if (!PickFile(m_hwnd, false, kOpenFilter, L"x90t", path)) return;
     std::ifstream f(path, std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
     CheatTable t;
     std::string err;
-    if (!f || !ParseTable(ss.str(), t, err))
+    const bool legacy = f && ParseAddressTableV1(ss.str(), t);
+    if (!legacy && (!f || !ParseTable(ss.str(), t, err)))
     {
         Log("Could not open the cheat table: " + (err.empty() ? std::string("unreadable file") : err));
         return;
     }
     TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
-    t.path = WideToUtf8(path.c_str());
-    t.fromFile = true;
+    if (legacy)
+    {
+        // Converted, not overwritten: Save asks where to put the .x90t.
+        std::wstring stem = path.substr(path.find_last_of(L"\\/") + 1);
+        stem = stem.substr(0, stem.find_last_of(L'.'));
+        t.name = WideToUtf8(stem.c_str());
+        if (m_proc.IsOpen()) t.game = m_proc.Name();
+        t.dirty = true;
+    }
+    else
+    {
+        t.path = WideToUtf8(path.c_str());
+        t.fromFile = true;
+    }
     m_table = std::move(t);
     m_tableSel = 0;
     m_tableListing.clear();
     Log("Opened cheat table " + m_table.name);
 }
 
+void App::TableRequestOpen()
+{
+    OpenWindow(m_showTable, kWinTable);
+    m_tableConfirm = m_table.dirty ? 2 : -2; // DrawTable asks first when there are unsaved changes
+}
+
+void App::TableAddWatches(bool selectedOnly)
+{
+    int n = 0;
+    for (const auto& w : m_watches)
+    {
+        if (selectedOnly && !w.selected) continue;
+        CtEntry e;
+        e.id = m_table.nextId++;
+        e.kind = CtKind::Value;
+        e.name = w.description;
+        e.address = w.expression;
+        e.type = w.type;
+        e.length = w.length;
+        e.hex = w.hex;
+        m_table.entries.push_back(std::move(e));
+        n++;
+    }
+    if (!n) return;
+    if (m_table.game.empty() && m_proc.IsOpen()) m_table.game = m_proc.Name();
+    m_table.dirty = true;
+    OpenWindow(m_showTable, kWinTable);
+    Log("Added " + std::to_string(n) + (n == 1 ? " entry" : " entries") + " to cheat table " + m_table.name);
+}
+
 bool App::TableSave(bool saveAs)
 {
-    std::wstring path = WidenUtf8(m_table.path);
+    std::wstring path = Utf8ToWide(m_table.path);
     if (saveAs || path.empty())
     {
-        if (path.empty()) path = WidenUtf8(m_table.name);
+        if (path.empty()) path = Utf8ToWide(m_table.name);
         for (auto& c : path)
             if (wcschr(L"\\/:*?\"<>|", c)) c = L'_';
         if (!PickFile(m_hwnd, true, kTableFilter, L"x90t", path)) return false;
@@ -554,7 +600,7 @@ void App::DrawTable()
     // Toolbar
     if (ImGui::Button(ICON_ADD "  New")) m_tableConfirm = m_table.dirty ? 1 : -1;
     ImGui::SameLine();
-    if (ImGui::Button(ICON_OPEN "  Open...")) m_tableConfirm = m_table.dirty ? 2 : -2;
+    if (ImGui::Button(ICON_OPEN "  Open...")) TableRequestOpen();
     ImGui::SameLine();
     if (ImGui::Button(ICON_SAVE "  Save")) TableSave(false);
     ImGui::SameLine();
@@ -569,22 +615,7 @@ void App::DrawTable()
         for (CtKind k : { CtKind::Value, CtKind::Asm, CtKind::Cpp, CtKind::Group })
             if (ImGui::MenuItem(KindName(k))) TableAdd(k, m_tableSel);
         ImGui::Separator();
-        if (ImGui::MenuItem("Everything in the address list", nullptr, false, !m_watches.empty()))
-        {
-            for (const auto& w : m_watches)
-            {
-                CtEntry e;
-                e.id = m_table.nextId++;
-                e.kind = CtKind::Value;
-                e.name = w.description;
-                e.address = w.expression;
-                e.type = w.type;
-                e.length = w.length;
-                e.hex = w.hex;
-                m_table.entries.push_back(std::move(e));
-            }
-            m_table.dirty = true;
-        }
+        if (ImGui::MenuItem("Everything in the address list", nullptr, false, !m_watches.empty())) TableAddWatches(false);
         ImGui::EndPopup();
     }
     ImGui::SameLine();

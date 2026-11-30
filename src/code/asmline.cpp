@@ -1,4 +1,5 @@
 #include "code/asmline.h"
+#include "core/strutil.h"
 
 #include "code/decompiler.h"
 
@@ -9,18 +10,6 @@
 
 namespace
 {
-std::string Trim(const std::string& s)
-{
-    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
-    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
-}
-
-std::string Lower(std::string s)
-{
-    for (auto& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-
 void Put32(std::vector<uint8_t>& v, uint32_t x)
 {
     for (int i = 0; i < 4; i++) v.push_back((uint8_t)(x >> (8 * i)));

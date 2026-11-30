@@ -23,10 +23,9 @@ public:
     std::function<void(uint64_t, ValueType)> onAddToList;
     std::function<void(const std::string&)> onLog;
     std::function<void(uint64_t, int, TraceKind)> onFindAccess;
-    std::function<void(uint64_t)> onDecompile;
     std::function<void()> onRequestAttach; // the empty state's "Attach to process" button
-    std::function<void(uint64_t)> onMakeSignature; // "Make AOB signature here"
-    std::function<void(uint64_t)> drawToolsMenu;   // extra right-click items (dissect, graph, ...)
+    std::function<void(uint64_t, int)> drawToolsMenu; // data right-click items (dissect, graph, trace, ...)
+    std::function<void(uint64_t)> drawCodeMenu;       // code right-click items (decompile, hook, signature)
     std::function<void(uint64_t)> drawDetourMenu;  // draws the Detour items into the right-click menu
     std::function<void(const std::string&)> onExplain; // "Explain this instruction" (its text)
     // Install a larger assembled instruction via a trampoline cave (returns false + a reason on

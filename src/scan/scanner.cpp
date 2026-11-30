@@ -1,4 +1,5 @@
 #include "scan/scanner.h"
+#include "core/parallel.h"
 
 #include <algorithm>
 #include <bit>
@@ -170,7 +171,6 @@ MatchFn PickMatcher(ValueType t)
     }
 }
 
-
 // Collects match offsets (relative to the chunk being scanned).
 struct Output
 {
@@ -341,28 +341,6 @@ struct Workspace
     std::vector<uint32_t> offs;
     std::vector<uint8_t> blob; // sparse chunk arrays before they go to the store
 };
-
-template <typename Fn>
-void ParallelFor(size_t count, Fn&& fn)
-{
-    unsigned n = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(), 32));
-    if (count < n) n = (unsigned)std::max<size_t>(1, count);
-    std::atomic<size_t> next{ 0 };
-    std::vector<std::thread> pool;
-    for (unsigned t = 0; t < n; t++)
-    {
-        pool.emplace_back([&]() {
-            Workspace ws;
-            for (;;)
-            {
-                size_t i = next.fetch_add(1);
-                if (i >= count) break;
-                fn(i, ws);
-            }
-        });
-    }
-    for (auto& th : pool) th.join();
-}
 
 struct WorkItem
 {
@@ -729,7 +707,7 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
     st->snapshot = o.compare == ScanCompare::Unknown;
     st->chunks.resize(items.size());
 
-    ParallelFor(items.size(), [&](size_t i, Workspace& ws) {
+    ParallelForWith<Workspace>(items.size(), 32, [&](size_t i, Workspace& ws) {
         if (m_cancel) return;
         const WorkItem& it = items[i];
         ResultChunk& ch = st->chunks[i];
@@ -798,7 +776,7 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
     for (const auto& oc : old.chunks) total += oc.span;
     m_total = std::max<uint64_t>(1, total);
 
-    ParallelFor(old.chunks.size(), [&](size_t i, Workspace& ws) {
+    ParallelForWith<Workspace>(old.chunks.size(), 32, [&](size_t i, Workspace& ws) {
         if (m_cancel) return;
         const ResultChunk& oc = old.chunks[i];
         ResultChunk& ch = st->chunks[i];

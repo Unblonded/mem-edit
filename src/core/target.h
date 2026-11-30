@@ -40,6 +40,7 @@ bool IsReadable(DWORD protect);
 bool IsWritable(DWORD protect);
 bool IsExecutable(DWORD protect);
 std::string WideToUtf8(const wchar_t* w);
+std::wstring Utf8ToWide(const std::string& s);
 
 bool EnableDebugPrivilege();
 bool IsElevated();

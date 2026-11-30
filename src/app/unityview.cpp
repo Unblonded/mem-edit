@@ -321,9 +321,8 @@ void App::DrawUnity()
                     if (m.address && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) StartDecompile(m.address);
                     if (m.address && ImGui::BeginPopupContextItem("##mctx"))
                     {
-                        if (ImGui::MenuItem(ICON_CODE "  Decompile")) StartDecompile(m.address);
-                        if (ImGui::MenuItem(ICON_FLASH "  Hook with C++")) OpenCppHooks(m.address);
-                        if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(m.address); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
+                        DrawCodeTools(m.address);
+                        if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(m.address);
                         if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(m.address).c_str());
                         ImGui::EndPopup();
                     }
@@ -360,7 +359,7 @@ void App::DrawUnity()
                         ImGui::TableNextColumn();
                         if (ImGui::SmallButton(ICON_LAYERS " Dissect")) DissectUnityInstance(c, a);
                         ImGui::SameLine();
-                        if (ImGui::SmallButton(ICON_CHIP " Memory")) { m_hex.GoTo(a); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
+                        if (ImGui::SmallButton(ICON_CHIP " Memory")) BrowseMemory(a);
                         ImGui::PopID();
                     }
                     ImGui::EndTable();

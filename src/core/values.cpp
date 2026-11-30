@@ -1,4 +1,5 @@
 #include "core/values.h"
+#include "core/strutil.h"
 
 #include <windows.h>
 #include <cerrno>
@@ -42,14 +43,6 @@ size_t ValueTypeSize(ValueType t)
     case ValueType::Int64: case ValueType::UInt64: case ValueType::Double: return 8;
     default: return 0;
     }
-}
-
-static std::string Trim(const std::string& s)
-{
-    size_t a = s.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return {};
-    size_t b = s.find_last_not_of(" \t\r\n");
-    return s.substr(a, b - a + 1);
 }
 
 std::string ToHex(uint64_t v, int width)

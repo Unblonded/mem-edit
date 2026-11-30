@@ -94,12 +94,6 @@ void App::OpenStructure(uint64_t address)
     m_structSaveAt = ImGui::GetTime() + 1.0;
 }
 
-void App::DrawAddressTools(uint64_t address, ValueType type)
-{
-    if (ImGui::MenuItem(ICON_LAYERS "  Dissect structure here")) OpenStructure(address);
-    if (ImGui::MenuItem(ICON_PULSE "  Graph this value")) OpenGraph(address, type);
-}
-
 void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::vector<uint64_t>& bases, int depth,
                      const std::string& path)
 {
@@ -187,10 +181,7 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
             if (n > 1) ImGui::TextDisabled("Instance #%d", inst + 1);
             ImGui::BeginDisabled(!a);
             if (ImGui::MenuItem(ICON_ADD "  Add to address list")) AddWatch(a, WatchType(f.kind, is64), (int)fs);
-            if (ImGui::MenuItem("Find out what writes to this")) StartTrace(a, (int)std::min<uint32_t>(fs, 8), TraceKind::Writes);
-            if (ImGui::MenuItem("Find out what accesses this")) StartTrace(a, (int)std::min<uint32_t>(fs, 8), TraceKind::Accesses);
-            if (ImGui::MenuItem(ICON_PULSE "  Graph this value")) OpenGraph(a, WatchType(f.kind, is64));
-            if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(a); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
+            DrawAddressTools(a, WatchType(f.kind, is64), (int)fs);
             if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(a).c_str());
             ImGui::EndDisabled();
             char offText[32];
@@ -382,8 +373,7 @@ void App::DrawStructures()
                         m_cppSource.insert(ins, "\n" + code);
                     }
                     m_cppSaveAt = ImGui::GetTime() + 0.5;
-                    m_showCppHook = true;
-                    ImGui::SetWindowFocus(kWinCppHook);
+                    OpenWindow(m_showCppHook, kWinCppHook);
                     Log("Sent struct " + s.name + " to C++ Hooks");
                 }
 

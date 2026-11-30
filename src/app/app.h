@@ -129,8 +129,6 @@ private:
     void Detach();
     void UpdateWatches();
     void AddWatch(uint64_t address, ValueType type, int length = 32);
-    void SaveTable();
-    void LoadTable();
     void DumpMemory(uint64_t base, uint64_t size, const std::string& suggestedName);
     void Log(const std::string& msg);
     std::string AddrText(uint64_t a) const;
@@ -250,7 +248,14 @@ private:
     // Structure dissector (structview.cpp)
     void DrawStructures();
     void OpenStructure(uint64_t address);                    // dissect `address` in a (new) tab
-    void DrawAddressTools(uint64_t address, ValueType type); // shared right-click items: dissect, graph
+    // Shared right-click groups, so every window offers the same actions with the same labels.
+    // Data: browse, dissect, graph, pointer scan, find what writes / accesses (size > 0).
+    void DrawAddressTools(uint64_t address, ValueType type, int size, bool browse = true);
+    // Code: decompile, hook with C++, make AOB signature.
+    void DrawCodeTools(uint64_t address);
+    void BrowseMemory(uint64_t address); // Memory View bytes at `address`, shown and focused
+    void ShowDisasm(uint64_t address);   // Memory View disassembly at `address`, shown and focused
+    void OpenWindow(bool& show, const char* window); // open + focus a tool window
     void StructRows(StructDef& s, std::vector<StructField>& fields, const std::vector<uint64_t>& bases, int depth,
                     const std::string& path);
     std::string CachedRtti(uint64_t obj);
@@ -351,7 +356,9 @@ private:
     void TablePoll();                       // every frame: C++ script builds and their output
     void TableFreeze();                     // with UpdateWatches: frozen value entries
     void TableDeactivateAll(bool processAlive);
-    void TableOpenFile();
+    void TableOpenFile();     // .x90t, or a legacy .mtbl address table (imported as value entries)
+    void TableRequestOpen();  // Open... with the "discard changes?" check
+    void TableAddWatches(bool selectedOnly); // address list entries -> value entries
     bool TableSave(bool saveAs);
     void TableAdd(CtKind kind, int nearId);
     CheatTable m_table;

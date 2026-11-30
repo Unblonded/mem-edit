@@ -27,6 +27,8 @@ inline const char* const kWinGraph = ICON_PULSE "  Value Graph###Value Graph";
 inline const char* const kWinUnity = ICON_PUZZLE "  Unity Classes###Unity Classes";
 inline const char* const kWinStrings = ICON_DOC "  String References###String References";
 inline const char* const kWinHotkeys = ICON_FLASH "  Hotkeys###Hotkeys";
+inline const char* const kWinCalc = ICON_GRID "  Calculator###Calculator";
+inline const char* const kWinPtrScan = ICON_SEARCH "  Pointer Scan###Pointer scan";
 inline const char* const kWinTable = ICON_PIN "  Cheat Table###Cheat Table";
 
 // Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
@@ -48,4 +50,3 @@ inline std::string HumanSize(uint64_t b)
 
 // Open / save dialogs (app.cpp). `path` is the suggested name in, the chosen file out.
 bool PickFile(void* owner, bool save, const wchar_t* filter, const wchar_t* defExt, std::wstring& path);
-std::wstring WidenUtf8(const std::string& s);

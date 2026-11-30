@@ -1,4 +1,5 @@
 #include "scan/pointerscan.h"
+#include "core/parallel.h"
 
 #include "core/values.h"
 
@@ -34,25 +35,6 @@ int SpanIndex(const std::vector<Span>& spans, uint64_t a)
 }
 
 bool InSpans(const std::vector<Span>& spans, uint64_t a) { return SpanIndex(spans, a) >= 0; }
-
-template <typename Fn>
-void ParallelFor(size_t count, Fn&& fn)
-{
-    unsigned n = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(), 32));
-    if (count < n) n = (unsigned)std::max<size_t>(1, count);
-    std::atomic<size_t> next{ 0 };
-    std::vector<std::thread> pool;
-    for (unsigned t = 0; t < n; t++)
-        pool.emplace_back([&]() {
-            for (;;)
-            {
-                size_t i = next.fetch_add(1);
-                if (i >= count) break;
-                fn(i);
-            }
-        });
-    for (auto& th : pool) th.join();
-}
 
 // One pointer found in the target: location L holds pointer value V (so read_ptr(L) == V).
 struct Entry
@@ -232,7 +214,7 @@ void PointerScanner::Run(const Process* proc, PointerScanOptions o)
     m_total = std::max<uint64_t>(1, total);
 
     std::vector<std::vector<Entry>> perChunk(chunks.size());
-    ParallelFor(chunks.size(), [&](size_t ci) {
+    ParallelFor(chunks.size(), 32, [&](size_t ci) {
         if (m_cancel) return;
         const Chunk& c = chunks[ci];
         std::vector<uint8_t> buf(c.size);
@@ -300,7 +282,7 @@ void PointerScanner::Run(const Process* proc, PointerScanOptions o)
         std::vector<std::vector<Node>> nodeNext(frontier.size());
         const bool lastHop = depth + 1 >= o.maxDepth;
 
-        ParallelFor(frontier.size(), [&](size_t ni) {
+        ParallelFor(frontier.size(), 32, [&](size_t ni) {
             if (m_cancel || emitted.load(std::memory_order_relaxed) >= o.maxResults) return;
             const Node& node = frontier[ni];
 

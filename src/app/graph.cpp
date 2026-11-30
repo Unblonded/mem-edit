@@ -31,8 +31,7 @@ std::string FmtNum(double v)
 
 void App::OpenGraph(uint64_t address, ValueType type)
 {
-    m_showGraph = true;
-    ImGui::SetWindowFocus(kWinGraph);
+    OpenWindow(m_showGraph, kWinGraph);
     if (!address) return;
     if (!IsNumeric(type)) type = ValueType::Int32;
     for (auto& g : m_graphs)

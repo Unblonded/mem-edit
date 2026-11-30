@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "core/strutil.h"
 #include "app/app_ui.h"
 
 #include "code/decompiler.h"
@@ -29,41 +30,10 @@
 
 namespace
 {
-std::string Lower(std::string s)
-{
-    for (auto& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-
 bool Contains(const std::string& hay, const char* needle)
 {
     if (!needle || !*needle) return true;
     return Lower(hay).find(Lower(needle)) != std::string::npos;
-}
-
-std::wstring Utf8ToWide(const std::string& s)
-{
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
-    return w;
-}
-
-bool FileDialog(HWND owner, bool save, const wchar_t* filter, const wchar_t* defExt, std::wstring& path)
-{
-    wchar_t buf[MAX_PATH * 2] = {};
-    if (!path.empty()) wcsncpy_s(buf, path.c_str(), _TRUNCATE);
-    OPENFILENAMEW ofn{ sizeof(ofn) };
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = (DWORD)std::size(buf);
-    ofn.lpstrDefExt = defExt;
-    ofn.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
-    BOOL ok = save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
-    if (ok) path = buf;
-    return ok != FALSE;
 }
 
 bool CompareAllowed(ScanCompare c, ValueType t, bool first)
@@ -81,9 +51,19 @@ bool CompareAllowed(ScanCompare c, ValueType t, bool first)
 
 bool PickFile(void* owner, bool save, const wchar_t* filter, const wchar_t* defExt, std::wstring& path)
 {
-    return FileDialog((HWND)owner, save, filter, defExt, path);
+    wchar_t buf[MAX_PATH * 2] = {};
+    if (!path.empty()) wcsncpy_s(buf, path.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn{ sizeof(ofn) };
+    ofn.hwndOwner = (HWND)owner;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = (DWORD)std::size(buf);
+    ofn.lpstrDefExt = defExt;
+    ofn.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    BOOL ok = save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
+    if (ok) path = buf;
+    return ok != FALSE;
 }
-std::wstring WidenUtf8(const std::string& s) { return Utf8ToWide(s); }
 
 // ---------------------------------------------------------------------------
 
@@ -96,10 +76,9 @@ void App::Init(void* hwnd, ImFont* uiFont, ImFont* monoFont)
     m_hex.onAddToList = [this](uint64_t a, ValueType t) { AddWatch(a, t); };
     m_hex.onLog = [this](const std::string& s) { Log(s); };
     m_hex.onFindAccess = [this](uint64_t a, int size, TraceKind k) { StartTrace(a, size, k); };
-    m_hex.onDecompile = [this](uint64_t a) { StartDecompile(a); };
     m_hex.onRequestAttach = [this] { m_openPicker = true; };
-    m_hex.onMakeSignature = [this](uint64_t a) { OpenSigMaker(a); };
-    m_hex.drawToolsMenu = [this](uint64_t a) { DrawAddressTools(a, ValueType::Int32); };
+    m_hex.drawToolsMenu = [this](uint64_t a, int size) { DrawAddressTools(a, ValueType::Int32, size, false); };
+    m_hex.drawCodeMenu = [this](uint64_t a) { DrawCodeTools(a); };
     m_hex.drawDetourMenu = [this](uint64_t a) { DrawDetourMenu(a); };
     m_hex.onExplain = [this](const std::string& insn) { OpenOpcodes(insn); };
     m_hex.onAssembleHook = [this](uint64_t a, const std::vector<uint8_t>& bytes, std::string& status) -> bool {
@@ -454,8 +433,10 @@ void App::DrawMenuBar()
         if (ImGui::MenuItem("Attach to process...", "Ctrl+O")) m_openPicker = true;
         if (ImGui::MenuItem("Detach", nullptr, false, m_proc.IsOpen() && !m_scanner.Busy())) Detach();
         ImGui::Separator();
-        if (ImGui::MenuItem("Load address table...")) LoadTable();
-        if (ImGui::MenuItem("Save address table...", nullptr, false, !m_watches.empty())) SaveTable();
+        if (ImGui::MenuItem("Open table...")) TableRequestOpen();
+        if (ImGui::MenuItem("Save table")) { OpenWindow(m_showTable, kWinTable); TableSave(false); }
+        if (ImGui::MenuItem("Save table as...")) { OpenWindow(m_showTable, kWinTable); TableSave(true); }
+        if (ImGui::MenuItem("Add address list to table", nullptr, false, !m_watches.empty())) TableAddWatches(false);
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) m_quit = true;
         ImGui::EndMenu();
@@ -489,8 +470,6 @@ void App::DrawMenuBar()
         ImGui::MenuItem(kWinModules, nullptr, &m_showModules);
         ImGui::MenuItem(kWinLog, nullptr, &m_showLog);
         ImGui::MenuItem(kWinDecompile, nullptr, &m_showDecompile);
-        ImGui::MenuItem(kWinAob, nullptr, &m_showAob);
-        ImGui::MenuItem(kWinCppHook, nullptr, &m_showCppHook);
         ImGui::Separator();
         if (ImGui::MenuItem("Reset layout"))
         {
@@ -500,20 +479,25 @@ void App::DrawMenuBar()
         }
         ImGui::EndMenu();
     }
-    if (ImGui::MenuItem("Calculator")) m_showCalc = true;
-    if (ImGui::MenuItem("Opcodes")) m_showOpcodes = true;
-    if (ImGui::MenuItem("Pointer scan")) m_showPtrScan = true;
-    if (ImGui::MenuItem("AOB scan")) m_showAob = true;
-    if (ImGui::MenuItem("C++ hooks")) { m_showCppHook = true; ImGui::SetWindowFocus(kWinCppHook); }
+    // Every tool window lives here, once (View only toggles the docked panes).
     if (ImGui::BeginMenu("Tools"))
     {
-        if (ImGui::MenuItem(kWinStruct)) { m_showStructs = true; ImGui::SetWindowFocus(kWinStruct); }
-        if (ImGui::MenuItem(kWinGraph)) { m_showGraph = true; ImGui::SetWindowFocus(kWinGraph); }
-        if (ImGui::MenuItem(kWinSpeed)) { m_showSpeed = true; ImGui::SetWindowFocus(kWinSpeed); }
-        if (ImGui::MenuItem(kWinUnity)) { m_showUnity = true; ImGui::SetWindowFocus(kWinUnity); }
+        auto tool = [&](bool& show, const char* win) { if (ImGui::MenuItem(win)) OpenWindow(show, win); };
+        ImGui::SeparatorText("Search");
+        tool(m_showPtrScan, kWinPtrScan);
+        tool(m_showAob, kWinAob);
         if (ImGui::MenuItem(kWinStrings)) OpenStrings("");
-        if (ImGui::MenuItem(kWinHotkeys)) { m_showHotkeys = true; ImGui::SetWindowFocus(kWinHotkeys); }
-        if (ImGui::MenuItem(kWinTable)) { m_showTable = true; ImGui::SetWindowFocus(kWinTable); }
+        ImGui::SeparatorText("Code");
+        tool(m_showCppHook, kWinCppHook);
+        tool(m_showStructs, kWinStruct);
+        tool(m_showUnity, kWinUnity);
+        tool(m_showOpcodes, kWinOpcodes);
+        ImGui::SeparatorText("Values");
+        tool(m_showTable, kWinTable);
+        tool(m_showGraph, kWinGraph);
+        tool(m_showSpeed, kWinSpeed);
+        tool(m_showHotkeys, kWinHotkeys);
+        tool(m_showCalc, kWinCalc);
         //@TOOLS@
         ImGui::EndMenu();
     }
@@ -1187,9 +1171,7 @@ void App::DrawResults()
                         snprintf(m_editBuf, sizeof(m_editBuf), "%s", ok ? FormatValue(st.type, cur.data(), vs, false).c_str() : "");
                     }
                     ImGui::Separator();
-                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(a); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
-                    if (ImGui::MenuItem(ICON_SEARCH "  Pointer scan for this address")) OpenPointerScan(a);
-                    DrawAddressTools(a, st.type);
+                    DrawAddressTools(a, st.type, (int)vs);
                     ImGui::Separator();
                     if (ImGui::MenuItem(n > 1 ? ICON_COPY "  Copy selected addresses" : ICON_COPY "  Copy address", "Ctrl+C"))
                         copySelected();
@@ -1336,10 +1318,11 @@ void App::DrawAddressList()
     }
     ImGui::SetItemTooltip("Adds the memory view's cursor address. Edit the address cell to change it.");
     ImGui::SameLine();
-    if (ImGui::Button("Load...")) LoadTable();
-    ImGui::SameLine();
     ImGui::BeginDisabled(m_watches.empty());
-    if (ImGui::Button("Save...")) SaveTable();
+    const bool anySel = std::any_of(m_watches.begin(), m_watches.end(), [](const WatchEntry& w) { return w.selected; });
+    if (ImGui::Button(ICON_PIN "  To cheat table")) TableAddWatches(anySel);
+    ImGui::SetItemTooltip(anySel ? "Add the selected entries to the cheat table (save it from there)"
+                                 : "Add every entry to the cheat table (save it from there)");
     ImGui::SameLine();
     if (ImGui::Button("Clear")) m_watches.clear();
     ImGui::EndDisabled();
@@ -1640,26 +1623,11 @@ void App::DrawAddressList()
                         m_openEditPopup = true;
                     }
                     if (ImGui::MenuItem(ICON_PIN "  Freeze", "Space", w.frozen)) setFrozen(w, !w.frozen);
-                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here", nullptr, false, w.resolved))
-                    {
-                        m_hex.GoTo(w.address);
-                        m_showHex = true;
-                        ImGui::SetWindowFocus(kWinHex);
-                    }
                     ImGui::BeginDisabled(!w.resolved);
-                    DrawAddressTools(w.address, w.type);
-                    ImGui::EndDisabled();
+                    DrawAddressTools(w.address, w.type, (int)sz);
                     ImGui::Separator();
-                    if (ImGui::MenuItem("Find out what writes to this address", nullptr, false, w.resolved))
-                        StartTrace(w.address, (int)std::min<size_t>(sz, 8), TraceKind::Writes);
-                    if (ImGui::MenuItem("Find out what accesses this address", nullptr, false, w.resolved))
-                        StartTrace(w.address, (int)std::min<size_t>(sz, 8), TraceKind::Accesses);
-                    if (ImGui::MenuItem(ICON_CODE "  Decompile function here", nullptr, false, w.resolved))
-                        StartDecompile(w.address);
-                    if (ImGui::MenuItem(ICON_SEARCH "  Pointer scan for this address", nullptr, false, w.resolved))
-                        OpenPointerScan(w.address);
-                    if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here", nullptr, false, w.resolved))
-                        OpenSigMaker(w.address);
+                    DrawCodeTools(w.address);
+                    ImGui::EndDisabled();
                     ImGui::Separator();
                     if (ImGui::MenuItem(ICON_COPY "  Copy address", nullptr, false, w.resolved))
                         ImGui::SetClipboardText(ToHex(w.address).c_str());
@@ -1667,6 +1635,7 @@ void App::DrawAddressList()
                     ImGui::MenuItem("Show as hex", nullptr, &w.hex);
                     if (ImGui::MenuItem("Dereference (wrap in [ ])")) w.expression = "[" + w.expression + "]";
                     if (ImGui::MenuItem(ICON_ADD "  Duplicate", "Ctrl+D")) dupIdx = i;
+                    if (ImGui::MenuItem(ICON_PIN "  Add to cheat table")) TableAddWatches(true);
                     ImGui::Separator();
                     if (ImGui::MenuItem("Move up", nullptr, false, i > 0)) { moveFrom = i; moveTo = i - 1; }
                     if (ImGui::MenuItem("Move down", nullptr, false, i + 1 < (int)m_watches.size())) { moveFrom = i; moveTo = i + 1; }
@@ -1802,10 +1771,7 @@ void App::DrawRegions()
                 ImGui::PushID(i);
                 if (m_mono) ImGui::PushFont(m_mono);
                 if (ImGui::Selectable(AddrText(r.base).c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
-                {
-                    m_hex.GoTo(r.base);
-                    m_showHex = true;
-                }
+                    BrowseMemory(r.base);
                 if (m_mono) ImGui::PopFont();
                 if (ImGui::BeginPopupContextItem("##regctx"))
                 {
@@ -1918,10 +1884,7 @@ void App::DrawModules()
             bool picked = ImGui::Selectable(m.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns);
             ImGui::PopStyleColor();
             if (picked)
-            {
-                m_hex.GoTo(m.base);
-                m_showHex = true;
-            }
+                BrowseMemory(m.base);
             if (ImGui::BeginPopupContextItem("##modctx"))
             {
                 if (ImGui::MenuItem("Browse memory")) m_hex.GoTo(m.base);
@@ -2169,16 +2132,13 @@ void App::DrawTraceWindows()
                 {
                     t.selected = h.address;
                     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-                    {
-                        m_hex.GoTo(h.address);
-                        m_showHex = true;
-                    }
+                        BrowseMemory(h.address);
                 }
                 if (ImGui::BeginPopupContextItem("##hitctx"))
                 {
                     t.selected = h.address;
-                    if (ImGui::MenuItem("Decompile this function")) StartDecompile(h.address);
-                    if (ImGui::MenuItem("Show in memory view")) { m_hex.GoTo(h.address); m_showHex = true; }
+                    DrawCodeTools(h.address);
+                    if (ImGui::MenuItem("Show in memory view")) BrowseMemory(h.address);
                     if (ImGui::MenuItem("Copy")) ImGui::SetClipboardText((m_proc.Symbolize(h.address) + " - " + h.text).c_str());
                     ImGui::EndPopup();
                 }
@@ -2206,10 +2166,7 @@ void App::DrawTraceWindows()
         {
             bool patched = m_patches.count(sel->address) != 0;
             if (ImGui::Button("Show in memory view"))
-            {
-                m_hex.GoTo(sel->address);
-                m_showHex = true;
-            }
+                BrowseMemory(sel->address);
             ImGui::SameLine();
             if (ImGui::Button("Decompile function")) StartDecompile(sel->address);
             ImGui::SameLine();
@@ -2517,11 +2474,7 @@ void App::DrawDisasm()
                 m_patchStatus.clear();
                 // Double-click jumps to this instruction in the Memory View to edit/assemble it.
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-                {
-                    m_hex.FocusDisasm(r.address);
-                    m_showHex = true;
-                    ImGui::SetWindowFocus(kWinHex);
-                }
+                    ShowDisasm(r.address);
             }
             ImGui::SetItemTooltip("Double-click to edit this instruction in the Memory View");
             if (ImGui::BeginPopupContextItem("##insctx"))
@@ -2531,11 +2484,7 @@ void App::DrawDisasm()
                 DrawDetourMenu(r.address);
                 if (ImGui::MenuItem(ICON_HELP "  Explain this instruction")) OpenOpcodes(r.text);
                 if (ImGui::MenuItem(ICON_CHIP "  Edit in Memory View"))
-                {
-                    m_hex.FocusDisasm(r.address);
-                    m_showHex = true;
-                    ImGui::SetWindowFocus(kWinHex);
-                }
+                    ShowDisasm(r.address);
                 if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(ToHex(r.address).c_str());
                 if (m_mono) ImGui::PushFont(m_mono);
                 ImGui::EndPopup();
@@ -2706,10 +2655,7 @@ void App::InstallCaveAt(uint64_t entry)
     RunDecompile();
     // Straight to the cave, where the new code goes.
     if (cave)
-    {
-        m_hex.FocusDisasm(cave);
-        m_showHex = true;
-    }
+        ShowDisasm(cave);
 }
 
 void App::DrawDetourMenu(uint64_t a)
@@ -2722,10 +2668,7 @@ void App::DrawDetourMenu(uint64_t a)
         // Already hooked: manage it instead of offering a second detour.
         const uint64_t cave = d->cave;
         if (ImGui::MenuItem(ICON_EDIT "  Edit detour cave", nullptr, false, cave != 0))
-        {
-            m_hex.FocusDisasm(cave);
-            m_showHex = true;
-        }
+            ShowDisasm(cave);
         if (ImGui::MenuItem(ICON_FORWARD "  Show in Detours tab")) OpenDetours(a);
         if (ImGui::MenuItem(ICON_DELETE "  Remove detour"))
         {
@@ -2757,8 +2700,7 @@ void App::DrawDetourMenu(uint64_t a)
 
 void App::OpenCppHooks(uint64_t entry)
 {
-    m_showCppHook = true;
-    ImGui::SetWindowFocus(kWinCppHook);
+    OpenWindow(m_showCppHook, kWinCppHook);
     if (entry) snprintf(m_cppEntry, sizeof(m_cppEntry), "%llX", (unsigned long long)entry);
 }
 
@@ -3331,9 +3273,7 @@ void App::DrawDetours()
                 {
                     // Land on the first byte of the cave - the original (stolen) instructions -
                     // so you see the function first, with your free bytes below them.
-                    m_hex.FocusDisasm(d.cave);
-                    m_showHex = true;
-                    ImGui::SetWindowFocus(kWinHex);
+                    ShowDisasm(d.cave);
                 }
                 ImGui::SetItemTooltip("Jumps to the cave's free bytes (the highlighted NOP block) in the Memory View.\n"
                                       "Type hex there to add your code; the stolen instructions run right after it.");
@@ -3424,8 +3364,7 @@ void App::OpenOpcodes(const std::string& query)
     snprintf(m_opcSearch, sizeof(m_opcSearch), "%s", pick.empty() ? query.c_str() : pick.c_str());
     m_opcCategory = 0;
     m_opcPickBest = true;
-    m_showOpcodes = true;
-    ImGui::SetWindowFocus(kWinOpcodes);
+    OpenWindow(m_showOpcodes, kWinOpcodes);
 }
 
 void App::DrawOpcodes()
@@ -3728,8 +3667,8 @@ void App::DrawOpcodes()
 void App::DrawCalculator()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(440), Px(330)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow("Calculator");
-    if (!ImGui::Begin("Calculator", &m_showCalc))
+    Glass::PrepareWindow(kWinCalc);
+    if (!ImGui::Begin(kWinCalc, &m_showCalc))
     {
         ImGui::End();
         return;
@@ -3854,14 +3793,14 @@ void App::OpenPointerScan(uint64_t target)
     m_showPtrScan = true;
     snprintf(m_ptrTarget, sizeof(m_ptrTarget), "%llX", (unsigned long long)target);
     m_ptrOpts.target = target;
-    ImGui::SetWindowFocus("Pointer scan");
+    ImGui::SetWindowFocus(kWinPtrScan);
 }
 
 void App::DrawPointerScan()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(640), Px(460)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow("Pointer scan");
-    if (!ImGui::Begin("Pointer scan", &m_showPtrScan))
+    Glass::PrepareWindow(kWinPtrScan);
+    if (!ImGui::Begin(kWinPtrScan, &m_showPtrScan))
     {
         ImGui::End();
         return;
@@ -4078,7 +4017,7 @@ void App::DrawPointerScan()
                         else addWatchFor(ch);
                     }
                     if (ImGui::MenuItem("Copy path")) ImGui::SetClipboardText(expr.c_str());
-                    if (ImGui::MenuItem("Browse memory here")) { m_hex.GoTo(ch.resolved); m_showHex = true; }
+                    if (ImGui::MenuItem("Browse memory here")) BrowseMemory(ch.resolved);
                     ImGui::EndPopup();
                 }
 
@@ -4131,6 +4070,45 @@ void App::OpenAobScan(const std::string& pattern, bool run)
     m_aobTabRequest = 0;
     ImGui::SetWindowFocus(kWinAob);
     if (run && m_proc.IsOpen() && !m_aob.Busy()) StartAobScan();
+}
+
+void App::BrowseMemory(uint64_t address)
+{
+    m_hex.GoTo(address);
+    OpenWindow(m_showHex, kWinHex);
+}
+
+void App::ShowDisasm(uint64_t address)
+{
+    m_hex.FocusDisasm(address);
+    OpenWindow(m_showHex, kWinHex);
+}
+
+void App::OpenWindow(bool& show, const char* window)
+{
+    show = true;
+    ImGui::SetWindowFocus(window);
+}
+
+void App::DrawAddressTools(uint64_t address, ValueType type, int size, bool browse)
+{
+    if (browse && ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(address);
+    if (ImGui::MenuItem(ICON_LAYERS "  Dissect structure here")) OpenStructure(address);
+    if (ImGui::MenuItem(ICON_PULSE "  Graph this value")) OpenGraph(address, type);
+    if (ImGui::MenuItem(ICON_SEARCH "  Pointer scan for this address")) OpenPointerScan(address);
+    if (size > 0)
+    {
+        const int n = std::min(size, 8);
+        if (ImGui::MenuItem("Find out what writes to this address")) StartTrace(address, n, TraceKind::Writes);
+        if (ImGui::MenuItem("Find out what accesses this address")) StartTrace(address, n, TraceKind::Accesses);
+    }
+}
+
+void App::DrawCodeTools(uint64_t address)
+{
+    if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(address);
+    if (ImGui::MenuItem(ICON_FLASH "  Hook with C++ here")) OpenCppHooks(address);
+    if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(address);
 }
 
 void App::OpenSigMaker(uint64_t address)
@@ -4365,11 +4343,7 @@ void App::DrawAobScanTab()
                                       ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
                 {
                     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-                    {
-                        m_hex.FocusDisasm(start);
-                        m_showHex = true;
-                        ImGui::SetWindowFocus(kWinHex);
-                    }
+                        ShowDisasm(start);
                     else m_aobSel.Click(i);
                 }
                 if (isStatic) ImGui::PopStyleColor();
@@ -4379,16 +4353,11 @@ void App::DrawAobScanTab()
                 {
                     if (m_mono) ImGui::PopFont();
                     const size_t n = m_aobSel.Count();
-                    if (ImGui::MenuItem(ICON_CHIP "  Disassemble here")) { m_hex.FocusDisasm(start); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
-                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) { m_hex.GoTo(a); m_showHex = true; ImGui::SetWindowFocus(kWinHex); }
+                    if (ImGui::MenuItem(ICON_CHIP "  Disassemble here")) ShowDisasm(start);
+                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(a);
                     if (ImGui::MenuItem(ICON_FORWARD "  Follow target", nullptr, false, insn.hasTarget))
-                    {
-                        m_hex.GoTo(insn.target);
-                        m_showHex = true;
-                        ImGui::SetWindowFocus(kWinHex);
-                    }
-                    if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(start);
-                    if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(start);
+                        BrowseMemory(insn.target);
+                    DrawCodeTools(start);
                     ImGui::Separator();
                     if (ImGui::MenuItem(n > 1 ? (ICON_ADD "  Add " + std::to_string(n) + " selected to address list").c_str()
                                               : ICON_ADD "  Add to address list"))
@@ -4666,11 +4635,7 @@ void App::DrawSigListTab()
             {
                 if (m_mono) ImGui::PushFont(m_mono);
                 if (ImGui::Selectable(m_proc.Symbolize(e.first).c_str()))
-                {
-                    m_hex.FocusDisasm(e.first);
-                    m_showHex = true;
-                    ImGui::SetWindowFocus(kWinHex);
-                }
+                    ShowDisasm(e.first);
                 if (m_mono) ImGui::PopFont();
                 ImGui::SetItemTooltip("Open in the Memory View's disassembly");
             }
@@ -4691,7 +4656,7 @@ void App::DrawSigListTab()
 void App::SaveSigList()
 {
     std::wstring path = L"signatures.sig";
-    if (!FileDialog((HWND)m_hwnd, true, L"Signature list (*.sig)\0*.sig\0Text files\0*.txt\0All files\0*.*\0", L"sig", path))
+    if (!PickFile(m_hwnd, true, L"Signature list (*.sig)\0*.sig\0Text files\0*.txt\0All files\0*.*\0", L"sig", path))
         return;
     std::ofstream f(path, std::ios::binary);
     if (!f)
@@ -4712,7 +4677,7 @@ void App::SaveSigList()
 void App::LoadSigList()
 {
     std::wstring path;
-    if (!FileDialog((HWND)m_hwnd, false, L"Signature list (*.sig)\0*.sig\0Text files\0*.txt\0All files\0*.*\0", L"sig", path))
+    if (!PickFile(m_hwnd, false, L"Signature list (*.sig)\0*.sig\0Text files\0*.txt\0All files\0*.*\0", L"sig", path))
         return;
     std::ifstream f(path, std::ios::binary);
     if (!f)
@@ -4746,67 +4711,12 @@ void App::LoadSigList()
     Log("Loaded " + std::to_string(added) + " signatures");
 }
 
-void App::SaveTable()
-{
-    std::wstring path = L"table.mtbl";
-    if (!FileDialog((HWND)m_hwnd, true, L"Memory table (*.mtbl)\0*.mtbl\0All files\0*.*\0", L"mtbl", path)) return;
-    std::ofstream f(path, std::ios::binary);
-    if (!f)
-    {
-        Log("Could not write table");
-        return;
-    }
-    f << "MTBL1\n";
-    for (const auto& w : m_watches)
-    {
-        std::string d = w.description, e = w.expression;
-        std::replace(d.begin(), d.end(), '\t', ' ');
-        std::replace(e.begin(), e.end(), '\t', ' ');
-        f << (int)w.type << '\t' << w.length << '\t' << (w.hex ? 1 : 0) << '\t' << d << '\t' << e << '\n';
-    }
-    Log("Saved " + std::to_string(m_watches.size()) + " entries");
-}
-
-void App::LoadTable()
-{
-    std::wstring path;
-    if (!FileDialog((HWND)m_hwnd, false, L"Memory table (*.mtbl)\0*.mtbl\0All files\0*.*\0", L"mtbl", path)) return;
-    std::ifstream f(path, std::ios::binary);
-    std::string line;
-    if (!f || !std::getline(f, line) || line.rfind("MTBL1", 0) != 0)
-    {
-        Log("Not a memory table file");
-        return;
-    }
-    int n = 0;
-    while (std::getline(f, line))
-    {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        std::vector<std::string> parts;
-        std::stringstream ss(line);
-        std::string p;
-        while (std::getline(ss, p, '\t')) parts.push_back(p);
-        if (parts.size() < 5) continue;
-        WatchEntry w;
-        int t = atoi(parts[0].c_str());
-        if (t < 0 || t >= (int)ValueType::Count) continue;
-        w.type = (ValueType)t;
-        w.length = std::clamp(atoi(parts[1].c_str()), 1, 4096);
-        w.hex = parts[2] == "1";
-        w.description = parts[3];
-        w.expression = parts[4];
-        m_watches.push_back(std::move(w));
-        n++;
-    }
-    Log("Loaded " + std::to_string(n) + " entries");
-}
-
 void App::DumpMemory(uint64_t base, uint64_t size, const std::string& suggestedName)
 {
     std::wstring path = Utf8ToWide(suggestedName);
     for (auto& c : path)
         if (c == L'"' || c == L':' || c == L'\\' || c == L'/') c = L'_';
-    if (!FileDialog((HWND)m_hwnd, true, L"Binary (*.bin)\0*.bin\0All files\0*.*\0", L"bin", path)) return;
+    if (!PickFile(m_hwnd, true, L"Binary (*.bin)\0*.bin\0All files\0*.*\0", L"bin", path)) return;
     FILE* f = _wfopen(path.c_str(), L"wb");
     if (!f)
     {

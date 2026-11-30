@@ -1,4 +1,5 @@
 #include "code/detour.h"
+#include "core/strutil.h"
 
 #include "code/decompiler.h"
 
@@ -8,13 +9,6 @@
 
 namespace
 {
-std::string Hex(uint64_t v)
-{
-    char b[32];
-    snprintf(b, sizeof(b), "0x%llX", (unsigned long long)v);
-    return b;
-}
-
 // Stolen instructions get copied into the cave at a new address, so any RIP-relative
 // memory access or relative branch inside them would now point somewhere else and
 // crash the target. Rewrite those displacements/offsets so they still refer to the

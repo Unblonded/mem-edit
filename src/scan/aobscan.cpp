@@ -1,4 +1,5 @@
 #include "scan/aobscan.h"
+#include "core/parallel.h"
 
 #include <Zydis/Zydis.h>
 
@@ -87,20 +88,6 @@ struct WorkItem
     uint64_t readEnd = 0;   // read up to here so matches straddling `end` are complete
 };
 
-template <typename Fn>
-void ParallelFor(size_t count, Fn&& fn)
-{
-    unsigned n = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(), 16));
-    if (count < n) n = (unsigned)std::max<size_t>(1, count);
-    std::atomic<size_t> next{ 0 };
-    std::vector<std::thread> pool;
-    for (unsigned t = 0; t < n; t++)
-        pool.emplace_back([&]() {
-            for (size_t i; (i = next.fetch_add(1)) < count;) fn(i);
-        });
-    for (auto& th : pool) th.join();
-}
-
 // The shared search used by the async scanner and AobFind.
 void Search(const Process& proc, const AobPattern& p, const AobScanOptions& o, size_t limit, std::atomic<bool>* cancel,
             std::atomic<uint64_t>* done, std::atomic<uint64_t>* total, std::vector<uint64_t>& out, uint64_t& bytes,
@@ -129,7 +116,7 @@ void Search(const Process& proc, const AobPattern& p, const AobScanOptions& o, s
     std::vector<std::vector<uint64_t>> found(items.size());
     std::atomic<size_t> hits{ 0 };
     std::atomic<bool> full{ false };
-    ParallelFor(items.size(), [&](size_t i) {
+    ParallelFor(items.size(), 16, [&](size_t i) {
         if ((cancel && *cancel) || full) return;
         const WorkItem& it = items[i];
         std::vector<uint8_t> buf((size_t)(it.readEnd - it.begin));
