@@ -403,6 +403,27 @@ bool IsIdentifier(const std::string& s)
     return true;
 }
 
+// aobscan(name, pattern) / aobscanmodule(name, module, pattern), comment already removed.
+bool ParseAobLine(const std::string& t, int line, ScriptAob& out, std::string& error)
+{
+    const size_t paren = t.find('('), close = t.rfind(')');
+    if (paren == std::string::npos) return false;
+    const std::string head = Lower(Trim(t.substr(0, paren)));
+    if (head != "aobscan" && head != "aobscanmodule") return false;
+    const bool mod = head == "aobscanmodule";
+    auto a = SplitArgs(t.substr(paren + 1, close == std::string::npos || close < paren ? std::string::npos : close - paren - 1));
+    if (a.size() != (mod ? 3u : 2u) || !IsIdentifier(a[0]))
+    {
+        error = mod ? "aobscanmodule(name, module.dll, pattern)" : "aobscan(name, pattern)";
+        return false;
+    }
+    out.line = line;
+    out.name = a[0];
+    out.module = mod ? a[1] : "";
+    out.pattern = a.back();
+    return true;
+}
+
 struct Chunk { uint64_t address; std::vector<uint8_t> bytes; std::string listing; };
 
 // Runs one section: directives, then lays out and assembles the code. `doAlloc` false = Check mode
@@ -430,32 +451,12 @@ bool Assemble(const Process& proc, const std::vector<std::pair<int, std::string>
         };
         if (head == "aobscan" || head == "aobscanmodule")
         {
-            auto a = args();
-            const bool mod = head == "aobscanmodule";
-            if (a.size() != (mod ? 3u : 2u) || !IsIdentifier(a[0]))
-                return fail(ln, mod ? "aobscanmodule(name, module.dll, pattern)" : "aobscan(name, pattern)");
-            AobPattern p;
-            std::string perr;
-            if (!p.Parse(a.back(), perr)) return fail(ln, "bad pattern: " + perr);
-            AobScanOptions o;
-            if (mod)
-            {
-                ModuleInfo m;
-                if (!proc.FindModule(a[1], m)) return fail(ln, "no module named " + a[1]);
-                o.start = m.base;
-                o.end = m.base + m.size;
-            }
-            // Code first: a copy of the same bytes in a heap or data buffer must not win over the
-            // real instructions. Data patterns (no executable match) still fall back to all memory.
-            o.executableOnly = true;
-            auto hits = AobFind(proc, p, o, 2);
-            if (hits.empty())
-            {
-                o.executableOnly = false;
-                hits = AobFind(proc, p, o, 2);
-            }
-            if (hits.empty()) return fail(ln, "pattern for " + a[0] + " not found (game updated?)");
-            st.symbols[Lower(a[0])] = hits[0];
+            ScriptAob sig;
+            std::string serr;
+            if (!ParseAobLine(t, ln, sig, serr)) return fail(ln, serr);
+            auto hits = FindScriptAob(proc, sig, serr);
+            if (hits.empty()) return fail(ln, serr);
+            st.symbols[Lower(sig.name)] = hits[0];
             continue;
         }
         if (head == "alloc")
@@ -607,6 +608,72 @@ bool WriteChunks(const Process& proc, const std::vector<Chunk>& chunks, AsmState
     return true;
 }
 } // namespace
+
+std::vector<uint64_t> FindScriptAob(const Process& proc, const ScriptAob& sig, std::string& error)
+{
+    AobPattern p;
+    std::string perr;
+    if (!p.Parse(sig.pattern, perr)) { error = "bad pattern: " + perr; return {}; }
+    AobScanOptions o;
+    if (!sig.module.empty())
+    {
+        ModuleInfo m;
+        if (!proc.FindModule(sig.module, m)) { error = "no module named " + sig.module; return {}; }
+        o.start = m.base;
+        o.end = m.base + m.size;
+    }
+    // Code first: a copy of the same bytes in a heap or data buffer must not win over the real
+    // instructions. Data patterns (no executable match) still fall back to all memory.
+    o.executableOnly = true;
+    auto hits = AobFind(proc, p, o, 2);
+    if (hits.empty())
+    {
+        o.executableOnly = false;
+        hits = AobFind(proc, p, o, 2);
+    }
+    if (hits.empty()) error = "pattern for " + sig.name + " not found (game updated?)";
+    return hits;
+}
+
+std::vector<ScriptAob> ScriptAobScans(const std::string& script)
+{
+    std::vector<std::pair<int, std::string>> en, dis;
+    bool hasDisable;
+    SplitSections(script, en, dis, hasDisable);
+    std::vector<ScriptAob> out;
+    for (const auto* sec : { &en, &dis })
+        for (const auto& [ln, t] : *sec)
+        {
+            ScriptAob sig;
+            std::string err;
+            if (ParseAobLine(t, ln, sig, err)) out.push_back(sig);
+        }
+    return out;
+}
+
+bool ReplaceScriptAob(std::string& script, const std::string& name, const std::string& pattern)
+{
+    for (const ScriptAob& sig : ScriptAobScans(script))
+    {
+        if (Lower(sig.name) != Lower(name)) continue;
+        // Find that line in the original text and swap the pattern (the last argument) in place.
+        size_t pos = 0;
+        for (int n = 1; n < sig.line && pos != std::string::npos; n++)
+        {
+            pos = script.find('\n', pos);
+            if (pos != std::string::npos) pos++;
+        }
+        if (pos == std::string::npos) return false;
+        const size_t eol = std::min(script.find('\n', pos), script.size());
+        std::string line = script.substr(pos, eol - pos);
+        const size_t at = line.find(sig.pattern), close = line.rfind(')');
+        if (at == std::string::npos || close == std::string::npos || at > close) return false;
+        line.replace(at, sig.pattern.size(), pattern);
+        script.replace(pos, eol - pos, line);
+        return true;
+    }
+    return false;
+}
 
 bool AsmEnable(const Process& proc, const std::string& script, AsmState& st, std::string& error)
 {

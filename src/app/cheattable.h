@@ -155,3 +155,19 @@ bool AsmEnable(const Process& proc, const std::string& script, AsmState& st, std
 bool AsmDisable(const Process& proc, const std::string& script, AsmState& st, std::string& error);
 // Assembles without writing anything (Check button): fills `listing` with "address: bytes  source".
 bool AsmCheck(const Process& proc, const std::string& script, std::string& listing, std::string& error);
+
+// The aobscan / aobscanmodule lines of an asm script (both sections), for checking and re-finding
+// signatures after a game update.
+struct ScriptAob
+{
+    int line = 0;             // 1-based line in the script
+    std::string name;         // the symbol it defines
+    std::string module;       // aobscanmodule's module, "" for aobscan
+    std::string pattern;      // as written
+};
+std::vector<ScriptAob> ScriptAobScans(const std::string& script);
+// Resolves a signature the way the script does (code first, then all memory). Up to 2 matches;
+// none = error says why.
+std::vector<uint64_t> FindScriptAob(const Process& proc, const ScriptAob& sig, std::string& error);
+// Puts `pattern` in place of the pattern on the line that defines `name`. False if there is none.
+bool ReplaceScriptAob(std::string& script, const std::string& name, const std::string& pattern);

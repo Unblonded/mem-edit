@@ -121,6 +121,11 @@ private:
     void StartAobScan();
     AobScanOptions AobOptions() const;
     void OpenAobScan(const std::string& pattern, bool run); // show the AOB window with a pattern
+    // A signature that stopped matching: scan for it and, when nothing matches, list the closest
+    // places. `entryId` != 0: the cheat table script it came from, offered a one-click update.
+    void OpenAobRefind(const std::string& pattern, const std::string& module, int entryId, const std::string& name);
+    void StartAobNear();
+    void DrawAobNear();
     void OpenSigMaker(uint64_t address);                     // "Make AOB signature here"
     void SaveSigList();
     void LoadSigList();
@@ -427,6 +432,14 @@ private:
     bool m_aobIncludeMapped = false;
     RowSelection m_aobSel;
     std::string m_aobStatus;
+    std::future<std::vector<AobNearMatch>> m_aobNearJob; // closest matches for a broken pattern
+    std::atomic<bool> m_aobNearCancel{ false };
+    std::vector<AobNearMatch> m_aobNear;
+    AobPattern m_aobNearPattern;         // the pattern m_aobNear was searched for
+    bool m_aobNearDone = false;
+    bool m_aobNearAuto = false;          // start the near search if the pending scan finds nothing
+    int m_aobFixEntry = 0;               // cheat table entry whose signature is being re-found
+    std::string m_aobFixName;            // ... the aobscan symbol
     char m_sigAddress[128] = "";
     SigMakerOptions m_sigOpts;
     SigMakerResult m_sigResult;

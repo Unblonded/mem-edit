@@ -614,6 +614,19 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                 if (IsCodeAddress(at)) DrawCodeTools(at);
                 ImGui::Separator();
             }
+            if (e.kind == CtKind::Asm)
+            {
+                const auto sigs = ScriptAobScans(e.script);
+                if (ImGui::BeginMenu(ICON_SEARCH "  Re-find signature", m_proc.IsOpen() && !sigs.empty()))
+                {
+                    for (const auto& sig : sigs)
+                        if (ImGui::MenuItem(sig.name.c_str(), sig.pattern.substr(0, 32).c_str()))
+                            OpenAobRefind(sig.pattern, sig.module, e.id, sig.name);
+                    ImGui::EndMenu();
+                }
+                ImGui::SetItemTooltip("For a script that stopped working after a game update: find where the\n"
+                                      "signature's code went and put a new signature in the script.");
+            }
             if (ImGui::MenuItem("Move up")) m_tableOp = { 1, e.id };
             if (ImGui::MenuItem("Move down")) m_tableOp = { 2, e.id };
             ImGui::Separator();
@@ -631,6 +644,20 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
         }
         else if (!e.status.empty())
         {
+            // A signature that no longer matches: one click to look for where the code went.
+            if (e.kind == CtKind::Asm && !e.busy && m_proc.IsOpen() && e.status.find("not found (game updated?)") != std::string::npos)
+            {
+                const size_t a = e.status.find("pattern for ") + 12, b = e.status.find(" not found");
+                const std::string name = a >= 12 && b > a ? e.status.substr(a, b - a) : "";
+                for (const auto& sig : ScriptAobScans(e.script))
+                {
+                    if (sig.name != name) continue;
+                    if (ImGui::TextLink(ICON_SEARCH " Re-find")) OpenAobRefind(sig.pattern, sig.module, e.id, sig.name);
+                    ImGui::SetItemTooltip("Look for where %s's code went after the update", name.c_str());
+                    ImGui::SameLine();
+                    break;
+                }
+            }
             ImGui::TextColored(e.busy ? kColAccent : kColErr, "%s", e.status.c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.status.c_str());
         }

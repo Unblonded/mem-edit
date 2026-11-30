@@ -96,6 +96,21 @@ private:
 // Synchronous search for small jobs (signature lists, uniqueness checks). Stops after `limit` hits.
 std::vector<uint64_t> AobFind(const Process& proc, const AobPattern& pattern, const AobScanOptions& opts, size_t limit);
 
+// Re-finding a signature that stopped matching (usually after a game update): the places in the
+// chosen memory that come closest to the pattern. A few changed bytes (new struct offsets, another
+// register) and a few inserted or removed bytes (a longer instruction) are tolerated.
+struct AobNearMatch
+{
+    uint64_t address = 0;          // where the pattern starts (no '|' offset applied)
+    int similarity = 0;            // percent of the pattern's fixed bytes that still match
+    bool shifted = false;          // bytes were inserted or removed: wildcarding can't fix it
+    std::vector<uint8_t> differs;  // per pattern byte, when !shifted: 1 = the byte changed
+};
+std::vector<AobNearMatch> AobFindSimilar(const Process& proc, const AobPattern& pattern, const AobScanOptions& opts,
+                                         size_t limit, int minSimilarity = 60, const std::atomic<bool>* cancel = nullptr);
+// The old pattern with every byte that changed at `m` wildcarded: it matches the old and new code.
+AobPattern AobWildcardDiffs(const AobPattern& pattern, const AobNearMatch& m);
+
 // One decoded instruction at an address, for result lists.
 struct AobInsn
 {

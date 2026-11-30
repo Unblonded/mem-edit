@@ -89,27 +89,36 @@ struct WorkItem
     uint64_t readEnd = 0;   // read up to here so matches straddling `end` are complete
 };
 
+// The wanted memory in chunks of at most 8 MB; each reads `overlap` bytes past its end so a match
+// that starts in it is whole. `sum` = bytes covered.
+std::vector<WorkItem> PlanWork(const Process& proc, const AobScanOptions& o, uint64_t overlap, uint64_t& sum)
+{
+    constexpr uint64_t kChunk = 8ull << 20;
+    std::vector<WorkItem> items;
+    sum = 0;
+    for (const auto& r : proc.QueryRegions(true))
+    {
+        if (!RegionWanted(r, o)) continue;
+        uint64_t b = std::max(r.base, o.start), e = std::min(r.base + r.size, o.end);
+        if (e <= b || e - b <= overlap) continue;
+        for (uint64_t x = b; x < e; x += kChunk)
+        {
+            uint64_t ce = std::min(e, x + kChunk);
+            items.push_back({ x, ce, std::min(e, ce + overlap) });
+        }
+        sum += e - b;
+    }
+    return items;
+}
+
 // The shared search used by the async scanner and AobFind.
 void Search(const Process& proc, const AobPattern& p, const AobScanOptions& o, size_t limit, std::atomic<bool>* cancel,
             std::atomic<uint64_t>* done, std::atomic<uint64_t>* total, std::vector<uint64_t>& out, uint64_t& bytes,
             bool& truncated)
 {
-    constexpr uint64_t kChunk = 8ull << 20;
     const uint64_t len = p.Size();
-    std::vector<WorkItem> items;
     uint64_t sum = 0;
-    for (const auto& r : proc.QueryRegions(true))
-    {
-        if (!RegionWanted(r, o)) continue;
-        uint64_t b = std::max(r.base, o.start), e = std::min(r.base + r.size, o.end);
-        if (e <= b || e - b < len) continue;
-        for (uint64_t x = b; x < e; x += kChunk)
-        {
-            uint64_t ce = std::min(e, x + kChunk);
-            items.push_back({ x, ce, std::min(e, ce + len - 1) });
-        }
-        sum += e - b;
-    }
+    const std::vector<WorkItem> items = PlanWork(proc, o, len - 1, sum);
     if (total) *total = std::max<uint64_t>(sum, 1);
     bytes = sum;
 
@@ -378,6 +387,168 @@ std::vector<uint64_t> AobFind(const Process& proc, const AobPattern& pattern, co
     bool truncated = false;
     if (proc.IsOpen() && !pattern.Empty())
         Search(proc, pattern, opts, std::max<size_t>(limit, 1), nullptr, nullptr, nullptr, out, bytes, truncated);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Re-finding a broken signature
+
+namespace
+{
+constexpr int kMaxShift = 8; // bytes a match may grow or shrink by
+
+bool ByteMatches(const AobPattern& p, size_t k, uint8_t b) { return ((b ^ p.bytes[k]) & p.mask[k]) == 0; }
+
+// Edit distance between the pattern and any stretch of data[0, n): changed, inserted and removed
+// bytes cost 1, wildcards match anything, and the match may start and end anywhere in the window.
+int AlignCost(const AobPattern& p, const uint8_t* data, size_t n)
+{
+    const size_t L = p.Size();
+    const size_t W = std::min(n, L + 2 * kMaxShift);
+    std::vector<int> prev(W + 1, 0), cur(W + 1);
+    for (size_t i = 1; i <= L; i++)
+    {
+        cur[0] = (int)i;
+        for (size_t j = 1; j <= W; j++)
+        {
+            const int sub = prev[j - 1] + (p.mask[i - 1] && !ByteMatches(p, i - 1, data[j - 1]) ? 1 : 0);
+            cur[j] = std::min({ sub, prev[j] + 1, cur[j - 1] + 1 });
+        }
+        std::swap(prev, cur);
+    }
+    return *std::min_element(prev.begin(), prev.end());
+}
+
+// Runs of at least `minRun` fixed bytes the search jumps to with memchr + memcmp, rarest first,
+// at most one per quarter of the pattern so a changed region doesn't hide every anchor.
+struct Anchor { int offset, length; };
+std::vector<Anchor> ChooseAnchors(const AobPattern& p)
+{
+    for (int minRun : { 4, 3, 2 })
+    {
+        std::vector<std::pair<int, Anchor>> runs; // (commonness score, anchor)
+        const int L = (int)p.Size();
+        for (int i = 0; i < L;)
+        {
+            if (p.mask[i] != 0xFF) { i++; continue; }
+            int j = i;
+            while (j < L && p.mask[j] == 0xFF) j++;
+            for (int k = i; k + minRun <= j; k += minRun) // split long runs so each quarter gets one
+            {
+                int score = 0;
+                for (int b = k; b < k + minRun; b++) score += Commonness(p.bytes[b]);
+                runs.push_back({ score, { k, minRun } });
+            }
+            i = j;
+        }
+        if (runs.empty()) continue;
+        std::sort(runs.begin(), runs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<Anchor> out;
+        bool used[4] = {};
+        for (const auto& r : runs)
+        {
+            const int q = std::min(3, r.second.offset * 4 / std::max(1, L));
+            if (used[q]) continue;
+            used[q] = true;
+            out.push_back(r.second);
+        }
+        return out;
+    }
+    return {};
+}
+} // namespace
+
+std::vector<AobNearMatch> AobFindSimilar(const Process& proc, const AobPattern& p, const AobScanOptions& o,
+                                         size_t limit, int minSimilarity, const std::atomic<bool>* cancel)
+{
+    std::vector<AobNearMatch> out;
+    if (!proc.IsOpen() || p.Empty()) return out;
+    int counted = 0; // bytes that aren't wholly wildcards
+    for (uint8_t m : p.mask) counted += m != 0;
+    const std::vector<Anchor> anchors = ChooseAnchors(p);
+    if (!counted || anchors.empty()) return out;
+
+    const size_t L = p.Size();
+    uint64_t sum = 0;
+    const std::vector<WorkItem> items = PlanWork(proc, o, L + kMaxShift, sum);
+    std::vector<std::vector<AobNearMatch>> found(items.size());
+    ParallelFor(items.size(), 16, [&](size_t i) {
+        if (cancel && *cancel) return;
+        const WorkItem& it = items[i];
+        std::vector<uint8_t> buf((size_t)(it.readEnd - it.begin));
+        if (!proc.Read(it.begin, buf.data(), buf.size())) return;
+        const size_t n = buf.size(), starts = (size_t)(it.end - it.begin);
+        std::vector<size_t> cand;
+        for (const Anchor& a : anchors)
+        {
+            const uint8_t* first = &p.bytes[a.offset];
+            const uint8_t* cur = buf.data() + a.offset;
+            const uint8_t* stop = buf.data() + std::min(n, starts + a.offset);
+            while (cur < stop)
+            {
+                const uint8_t* hit = (const uint8_t*)memchr(cur, *first, (size_t)(stop - cur));
+                if (!hit) break;
+                cur = hit + 1;
+                if (hit + a.length > buf.data() + n || memcmp(hit, first, a.length)) continue;
+                cand.push_back((size_t)(hit - buf.data()) - a.offset);
+            }
+        }
+        std::sort(cand.begin(), cand.end());
+        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+        for (size_t s : cand)
+        {
+            if (s + L > n) continue;
+            int same = 0;
+            for (size_t k = 0; k < L; k++) same += p.mask[k] && ByteMatches(p, k, buf[s + k]);
+            if (same == counted) continue; // an exact match: not what we're after
+            AobNearMatch m;
+            m.address = it.begin + s;
+            m.similarity = same * 100 / counted;
+            if (m.similarity < 95)
+            {
+                // Maybe bytes were inserted or removed (then an anchor after the change gives a start
+                // that is off by the shift): align over a window a few bytes either side.
+                const size_t from = s > (size_t)kMaxShift ? s - kMaxShift : 0;
+                const int aligned = std::max(0, counted - AlignCost(p, buf.data() + from, n - from)) * 100 / counted;
+                if (aligned > m.similarity + 5) { m.similarity = aligned; m.shifted = true; }
+            }
+            if (m.similarity < minSimilarity) continue;
+            if (!m.shifted)
+            {
+                m.differs.resize(L);
+                for (size_t k = 0; k < L; k++) m.differs[k] = p.mask[k] && !ByteMatches(p, k, buf[s + k]);
+            }
+            found[i].push_back(std::move(m));
+        }
+    });
+
+    for (auto& f : found) out.insert(out.end(), f.begin(), f.end());
+    // Neighbouring starts are one place (a shift seen from two anchors): keep the best of each.
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.address < b.address; });
+    std::vector<AobNearMatch> merged;
+    for (auto& m : out)
+    {
+        if (!merged.empty() && m.address - merged.back().address <= (uint64_t)kMaxShift)
+        {
+            if (m.similarity > merged.back().similarity) merged.back() = std::move(m);
+            continue;
+        }
+        merged.push_back(std::move(m));
+    }
+    std::stable_sort(merged.begin(), merged.end(), [](const auto& a, const auto& b) { return a.similarity > b.similarity; });
+    if (merged.size() > limit) merged.resize(limit);
+    return merged;
+}
+
+AobPattern AobWildcardDiffs(const AobPattern& pattern, const AobNearMatch& m)
+{
+    AobPattern out = pattern;
+    for (size_t k = 0; k < out.Size() && k < m.differs.size(); k++)
+        if (m.differs[k])
+        {
+            out.mask[k] = 0;
+            out.bytes[k] = 0;
+        }
     return out;
 }
 

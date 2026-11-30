@@ -4311,6 +4311,165 @@ void App::StartAobScan()
     std::string err;
     if (!p.Parse(m_aobPattern, err) || !m_aob.Start(m_proc, p, AobOptions(), err)) m_aobStatus = err;
     else m_aobStatus.clear();
+    m_aobNearCancel = true;
+    if (m_aobNearJob.valid()) m_aobNearJob.wait();
+    m_aobNearJob = {};
+    m_aobNear.clear();
+    m_aobNearDone = false;
+    m_aobNearAuto = false;
+    m_aobFixEntry = 0; // a new search is no longer about the table's signature (OpenAobRefind sets it after)
+}
+
+void App::OpenAobRefind(const std::string& pattern, const std::string& module, int entryId, const std::string& name)
+{
+    m_aobModules = m_proc.Modules();
+    m_aobScope = 0;
+    for (size_t k = 0; k < m_aobModules.size(); k++)
+        if (!module.empty() && _stricmp(m_aobModules[k].name.c_str(), module.c_str()) == 0) m_aobScope = (int)k + 1;
+    m_aobExecOnly = true;
+    m_aobWritableOnly = false;
+    OpenAobScan(pattern, true);
+    m_aobFixEntry = entryId;
+    m_aobFixName = name;
+    m_aobNearAuto = true;
+}
+
+void App::StartAobNear()
+{
+    AobPattern p;
+    std::string err;
+    if (!p.Parse(m_aobPattern, err)) { m_aobStatus = err; return; }
+    m_aobNear.clear();
+    m_aobNearDone = false;
+    m_aobNearPattern = p;
+    m_aobNearCancel = false;
+    const AobScanOptions o = AobOptions();
+    m_aobNearJob = std::async(std::launch::async, [this, p, o] { return AobFindSimilar(m_proc, p, o, 50, 60, &m_aobNearCancel); });
+}
+
+void App::DrawAobNear()
+{
+    const AobPattern& pat = m_aobNearPattern;
+    CtEntry* fix = m_aobFixEntry ? FindEntry(m_table.entries, m_aobFixEntry) : nullptr;
+    if (m_aobNear.empty())
+    {
+        Glass::EmptyState(ICON_SEARCH, "Nothing close",
+                          "No place in the chosen memory matches even 60% of the pattern. Try All memory, or make a new "
+                          "signature from the code you find by other means.");
+        return;
+    }
+    ImGui::TextColored(kColAccent, ICON_SEARCH " %zu closest match%s", m_aobNear.size(), m_aobNear.size() == 1 ? "" : "es");
+    ImGui::SameLine();
+    ImGui::TextDisabled(fix ? "- right-click one to update \"%s\" in %s" : "- changed bytes in red; right-click for a new signature",
+                        m_aobFixName.c_str(), fix ? fix->name.c_str() : "");
+
+    // Puts a pattern into the cheat table script being repaired.
+    auto updateScript = [&](const std::string& newPattern) {
+        if (!fix) return;
+        if (ReplaceScriptAob(fix->script, m_aobFixName, newPattern))
+        {
+            m_table.dirty = true;
+            fix->status.clear();
+            Log("Cheat table: " + fix->name + ": " + m_aobFixName + " now uses " + newPattern);
+        }
+        else Log("Cheat table: could not find the aobscan line for " + m_aobFixName + " in " + fix->name);
+    };
+
+    const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
+                               ImGuiTableFlags_Resizable;
+    if (!ImGui::BeginTable("##aobnear", 4, tf)) return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Match", ImGuiTableColumnFlags_WidthFixed, Px(70));
+    ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+    ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+    ImGui::TableHeadersRow();
+    if (m_mono) ImGui::PushFont(m_mono);
+    const float space = ImGui::CalcTextSize(" ").x;
+    for (int i = 0; i < (int)m_aobNear.size(); i++)
+    {
+        const AobNearMatch& m = m_aobNear[i];
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::PushID(i);
+        if (ImGui::Selectable(m_proc.Symbolize(m.address).c_str(), false,
+                              ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick) &&
+            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+            ShowDisasm(m.address);
+        ImGui::SetItemTooltip("Double-click to open in the Memory View's disassembly");
+        if (ImGui::BeginPopupContextItem("##nearctx"))
+        {
+            if (m_mono) ImGui::PopFont();
+            const AobPattern merged = AobWildcardDiffs(pat, m);
+            if (fix)
+            {
+                if (ImGui::MenuItem(ICON_FLASH "  Update the script with a new signature here"))
+                {
+                    const SigMakerResult sig = MakeSignature(m_proc, m.address, m_sigOpts);
+                    if (sig.ok && sig.unique) updateScript(sig.pattern.ToIda());
+                    else Log("Signature maker: " + (sig.error.empty() ? std::string("no unique signature here") : sig.error));
+                }
+                ImGui::SetItemTooltip("Builds a fresh signature at this address and puts it in place of\n"
+                                      "the old one in the %s line.", m_aobFixName.c_str());
+                if (ImGui::MenuItem(ICON_EDIT "  Update the script with the old pattern, changes wildcarded", nullptr, false,
+                                    !m.shifted))
+                {
+                    AobScanOptions o = AobOptions();
+                    const size_t n = AobFind(m_proc, merged, o, 2).size();
+                    if (n == 1) updateScript(merged.ToIda());
+                    else Log("Signature: with the changes wildcarded the pattern matches " + std::to_string(n) +
+                             " places; use a new signature instead.");
+                }
+                ImGui::Separator();
+            }
+            if (ImGui::MenuItem(ICON_CHIP "  Disassemble here")) ShowDisasm(m.address);
+            if (ImGui::MenuItem(ICON_EDIT "  Make a new signature here")) OpenSigMaker(m.address);
+            if (ImGui::MenuItem(ICON_SEARCH "  Search with the changes wildcarded", nullptr, false, !m.shifted))
+            {
+                snprintf(m_aobPattern, sizeof(m_aobPattern), "%s", merged.ToIda().c_str());
+                StartAobScan();
+            }
+            if (ImGui::MenuItem(ICON_COPY "  Copy the pattern with the changes wildcarded", nullptr, false, !m.shifted))
+                ImGui::SetClipboardText(merged.ToIda().c_str());
+            if (m.shifted) ImGui::TextDisabled("Bytes were inserted or removed here: make a new signature.");
+            DrawCodeTools(m.address);
+            ImGui::EndPopup();
+            if (m_mono) ImGui::PushFont(m_mono);
+        }
+        ImGui::PopID();
+
+        ImGui::TableNextColumn();
+        ImGui::TextColored(m.similarity >= 85 ? kColOk : kColAccent, "%d%%%s", m.similarity, m.shifted ? " ~" : "");
+        if (m.shifted) ImGui::SetItemTooltip("Some bytes were inserted or removed");
+
+        // The bytes there: changed ones in red, the pattern's wildcards dimmed.
+        ImGui::TableNextColumn();
+        uint8_t bytes[24] = {};
+        const size_t show = std::min<size_t>(pat.Size(), sizeof(bytes));
+        const size_t got = m_proc.Read(m.address, bytes, show);
+        for (size_t k = 0; k < show; k++)
+        {
+            if (k) ImGui::SameLine(0, space);
+            char hx[4];
+            snprintf(hx, sizeof(hx), "%02X", bytes[k]);
+            if (k >= got) ImGui::TextDisabled("??");
+            else if (k < m.differs.size() && m.differs[k]) ImGui::TextColored(kColErr, "%s", hx);
+            else if (pat.mask[k] != 0xFF) ImGui::TextDisabled("%s", hx);
+            else ImGui::TextUnformatted(hx);
+        }
+        if (pat.Size() > show)
+        {
+            ImGui::SameLine(0, space);
+            ImGui::TextDisabled("...");
+        }
+
+        ImGui::TableNextColumn();
+        const AobInsn insn = AobDecode(m_proc, m.address);
+        if (insn.ok) Syntax::Instruction(insn.text.c_str());
+        else ImGui::TextDisabled("(not code)");
+    }
+    if (m_mono) ImGui::PopFont();
+    ImGui::EndTable();
 }
 
 void App::OpenAobScan(const std::string& pattern, bool run)
@@ -4543,12 +4702,43 @@ void App::DrawAobScanTab()
         }
     }
 
+    // A pattern that matches nothing: look for the closest places (a signature broken by an update).
+    if (m_aobNearJob.valid() && m_aobNearJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        m_aobNear = m_aobNearJob.get();
+        m_aobNearDone = true;
+    }
+    if (scanned && res.empty() && m_aobNearAuto && !m_aobNearJob.valid())
+    {
+        m_aobNearAuto = false;
+        StartAobNear();
+    }
+    if (scanned && !res.empty()) m_aobNearAuto = false;
+    if (scanned && !res.empty() && m_aobFixEntry)
+    {
+        ImGui::TextColored(kColOk, ICON_INFO " \"%s\" still matches here, so the script's signature is fine.", m_aobFixName.c_str());
+    }
+    if (res.empty() && m_aobNearJob.valid())
+    {
+        ImGui::TextDisabled("Looking for the closest matches...");
+        if (ImGui::Button(ICON_STOP "  Cancel")) m_aobNearCancel = true;
+        return;
+    }
+    if (res.empty() && m_aobNearDone)
+    {
+        DrawAobNear();
+        return;
+    }
     if (res.empty())
     {
         if (scanned)
-            Glass::EmptyState(ICON_SEARCH, "No matches",
-                              "Nothing in the chosen memory matches. Try fewer bytes, more wildcards, All memory, or "
-                              "turning off Executable only.");
+        {
+            if (Glass::EmptyState(ICON_SEARCH, "No matches",
+                                  "Nothing in the chosen memory matches. If the game was updated, look for the closest "
+                                  "places: changed bytes and a few inserted or removed ones are tolerated.",
+                                  ICON_SEARCH "  Find the closest matches"))
+                StartAobNear();
+        }
         else
             Glass::EmptyState(ICON_FLASH, "Find code by its bytes",
                               "Type a pattern and press Enter. To make one that survives updates, right-click an "
