@@ -1,10 +1,10 @@
 # x90
 
-[![Build](https://github.com/Unblonded/mem-edit/actions/workflows/build.yml/badge.svg)](https://github.com/Unblonded/mem-edit/actions/workflows/build.yml)
+[![Build](https://github.com/Unblonded/x90/actions/workflows/build.yml/badge.svg)](https://github.com/Unblonded/x90/actions/workflows/build.yml)
 
 A process memory browser / scanner / editor for Windows, built with C++20, Dear ImGui (docking branch) and DirectX 11.
 
-**Download:** the latest build of `main` is always on the [Nightly release](https://github.com/Unblonded/mem-edit/releases/tag/nightly); tagged versions are under [Releases](https://github.com/Unblonded/mem-edit/releases).
+**Download:** the latest build of `main` is always on the [Nightly release](https://github.com/Unblonded/x90/releases/tag/nightly); tagged versions are under [Releases](https://github.com/Unblonded/x90/releases).
 
 **Requirements:** Windows 10/11 x64. x90 is a single exe, but it needs:
 

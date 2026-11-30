@@ -2903,7 +2903,9 @@ void App::DrawCppHooks()
     std::string whyNot;
     if (!m_cpp.Available(whyNot))
     {
-        ImGui::TextColored(kColErr, ICON_WARNING "  %s", whyNot.c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
+        ImGui::TextWrapped(ICON_WARNING "  %s", whyNot.c_str());
+        ImGui::PopStyleColor();
         ImGui::TextLinkOpenURL("Download Visual Studio Build Tools", CppHook::kBuildToolsUrl);
     }
 

@@ -444,7 +444,7 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
         if (e.kind == CtKind::Cpp && e.status.rfind("No Visual C++ compiler", 0) == 0)
         {
             // The one error the user fixes outside x90: link straight to the installer.
-            ImGui::TextLinkOpenURL(ICON_WARNING " No C++ compiler - download Build Tools", CppHook::kBuildToolsUrl);
+            ImGui::TextLinkOpenURL(ICON_WARNING " Get Build Tools", CppHook::kBuildToolsUrl);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.status.c_str());
         }
         else if (!e.status.empty())
