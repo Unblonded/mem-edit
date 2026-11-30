@@ -1435,6 +1435,10 @@ void App::DrawAddressList()
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
                          ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | ImGuiTableFlags_Sortable |
                          ImGuiTableFlags_SortTristate;
+    // Compact rows: tighter frame/cell padding shrinks GetFrameHeight(), which sizes every row and its widgets.
+    const ImGuiStyle& st0 = ImGui::GetStyle();
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st0.FramePadding.x, Px(1)));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(st0.CellPadding.x, Px(1)));
     if (ImGui::BeginTable("##watch", 6, tf))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -1674,6 +1678,7 @@ void App::DrawAddressList()
         }
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar(2);
 
     // Structural changes after the loop, so indices stayed valid while drawing.
     if (clickRow >= 0 && clickRow < (int)m_watches.size())

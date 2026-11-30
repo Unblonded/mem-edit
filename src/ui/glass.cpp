@@ -115,28 +115,10 @@ static void DrawBackdrop(ImGuiViewport* vp)
 {
     ImDrawList* dl = ImGui::GetBackgroundDrawList(vp);
     const ImVec2 p0 = vp->Pos, sz = vp->Size;
-    const float t = (float)ImGui::GetTime();
-    const float diag = sqrtf(sz.x * sz.x + sz.y * sz.y);
 
-    // Base wash: near-black, lifting slightly toward grey at the top-left.
+    // Base wash: near-black, lifting slightly toward grey at the top-left. Static: no moving shapes.
     dl->AddRectFilledMultiColor(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(34, 34, 36, 90), IM_COL32(18, 18, 20, 80),
                                 IM_COL32(8, 8, 9, 90), IM_COL32(18, 18, 20, 80));
-
-    // Faint drifting light pools on slow Lissajous paths, all neutral grey so the
-    // field stays monochrome; the panes sit over them.
-    struct Orb { ImVec4 col; float r, sx, sy, px, py, ax, ay, cx, cy; };
-    const ImVec4 tone = kAccent;
-    const Orb orbs[] = {
-        { ImVec4(tone.x, tone.y, tone.z, 0.07f), 0.45f, 0.050f, 0.071f, 0.0f, 1.3f, 0.32f, 0.30f, 0.30f, 0.35f },
-        { ImVec4(tone.x, tone.y, tone.z, 0.045f), 0.36f, 0.043f, 0.057f, 2.1f, 0.4f, 0.30f, 0.34f, 0.72f, 0.40f },
-        { ImVec4(kAccentDeep.x, kAccentDeep.y, kAccentDeep.z, 0.08f), 0.32f, 0.061f, 0.039f, 4.0f, 2.6f, 0.36f, 0.28f, 0.55f, 0.75f },
-    };
-    for (const Orb& o : orbs)
-    {
-        ImVec2 c(p0.x + sz.x * (o.cx + o.ax * sinf(t * o.sx + o.px)), p0.y + sz.y * (o.cy + o.ay * cosf(t * o.sy + o.py)));
-        float breathe = 1.f + 0.08f * sinf(t * 0.21f + o.px);
-        Glow(dl, c, diag * o.r * breathe, o.col);
-    }
 }
 
 void DrawBackdrop()
