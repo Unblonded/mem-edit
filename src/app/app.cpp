@@ -2100,26 +2100,72 @@ void App::StopTrace(TraceWindow& t)
         (t.kind == TraceKind::Instruction ? " address(es) kept)" : " instruction(s) kept)"));
 }
 
-static void DrawTraceRegs(const TraceRegs& r)
+// Register snapshot of a trace hit. Values are read-only text fields, so they can be selected with
+// the mouse and copied (Ctrl+C); right-click one to copy it, or copy them all at once. "32-bit"
+// shows the low halves (EAX, EDX, R8D...), which is what most game values are held in.
+static void DrawTraceRegs(const TraceRegs& r, ImFont* mono)
 {
+    static bool low32 = false;
+    const bool show32 = low32 || !r.is64;
     const int n = r.is64 ? 16 : 8;
-    if (!ImGui::BeginTable("##regs", 4, ImGuiTableFlags_SizingStretchSame)) return;
-    for (int i = 0; i < n; i++)
+    static const char* r32[] = { "EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI",
+                                 "R8D", "R9D", "R10D", "R11D", "R12D", "R13D", "R14D", "R15D" };
+    auto name = [&](int i) { return show32 ? r32[i] : AccessTracer::RegName(i, true); };
+    auto value = [&](uint64_t v) { return show32 ? ToHex(v & 0xFFFFFFFF, 8) : ToHex(v, 16); };
+
+    if (r.is64)
     {
-        ImGui::TableNextColumn();
-        ImGui::TextDisabled("%-3s", AccessTracer::RegName(i, r.is64));
+        ImGui::Checkbox("32-bit (EAX, EDX, R8D...)", &low32);
         ImGui::SameLine();
-        ImGui::Text("%s", ToHex(r.gp[i], r.is64 ? 16 : 8).c_str());
     }
-    ImGui::TableNextColumn();
-    ImGui::TextDisabled("%s", r.is64 ? "RIP" : "EIP");
-    ImGui::SameLine();
-    ImGui::Text("%s", ToHex(r.ip, r.is64 ? 16 : 8).c_str());
-    ImGui::TableNextColumn();
-    ImGui::TextDisabled("FLG");
-    ImGui::SameLine();
-    ImGui::Text("%08llX", (unsigned long long)r.flags);
-    ImGui::EndTable();
+    if (ImGui::SmallButton("Copy registers"))
+    {
+        std::string all;
+        for (int i = 0; i < n; i++) all += std::string(name(i)) + " = " + value(r.gp[i]) + "\n";
+        all += std::string(r.is64 ? "RIP" : "EIP") + " = " + ToHex(r.ip, r.is64 ? 16 : 8) + "\n";
+        all += "FLAGS = " + ToHex(r.flags, 8) + "\n";
+        ImGui::SetClipboardText(all.c_str());
+    }
+
+    if (mono) ImGui::PushFont(mono);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+    const float nameW = ImGui::CalcTextSize("R15D ").x;
+    auto cell = [&](const char* label, const std::string& text, uint64_t raw) {
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", label);
+        ImGui::SameLine(nameW);
+        std::string buf = text;
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::PushID(label);
+        ImGui::InputText("##v", &buf, ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_AutoSelectAll);
+        if (ImGui::BeginItemTooltip())
+        {
+            ImGui::Text("%s = %llu (signed %lld)", label, (unsigned long long)raw, (long long)raw);
+            ImGui::EndTooltip();
+        }
+        if (ImGui::BeginPopupContextItem("##rc"))
+        {
+            if (ImGui::MenuItem("Copy")) ImGui::SetClipboardText(text.c_str());
+            if (ImGui::MenuItem("Copy as decimal")) ImGui::SetClipboardText(std::to_string(raw).c_str());
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    };
+    if (ImGui::BeginTable("##regs", 4, ImGuiTableFlags_SizingStretchSame))
+    {
+        for (int i = 0; i < n; i++)
+        {
+            const uint64_t v = show32 ? (r.gp[i] & 0xFFFFFFFF) : r.gp[i];
+            cell(name(i), value(r.gp[i]), v);
+        }
+        cell(r.is64 ? "RIP" : "EIP", ToHex(r.ip, r.is64 ? 16 : 8), r.ip);
+        cell("FLG", ToHex(r.flags, 8), r.flags);
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    if (mono) ImGui::PopFont();
 }
 
 void App::DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits)
@@ -2133,7 +2179,7 @@ void App::DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits
     if (ImGui::SmallButton("Show")) ShowDisasm(t.address);
 
     const TraceHit* sel = nullptr;
-    const float detailsH = Px(150);
+    const float detailsH = Px(175);
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
                          ImGuiTableFlags_Resizable;
     if (ImGui::BeginTable("##targets", 4, tf, ImVec2(0, -detailsH)))
@@ -2199,9 +2245,7 @@ void App::DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits
         if (ImGui::Button("Browse memory")) BrowseMemory(sel->address);
         ImGui::SameLine();
         if (ImGui::Button("Copy")) ImGui::SetClipboardText(ToHex(sel->address).c_str());
-        if (m_mono) ImGui::PushFont(m_mono);
-        DrawTraceRegs(sel->regs);
-        if (m_mono) ImGui::PopFont();
+        DrawTraceRegs(sel->regs, m_mono);
         ImGui::TextDisabled("Registers just before the instruction ran (the last time it used this address).");
     }
     ImGui::EndChild();
@@ -2280,7 +2324,7 @@ void App::DrawTraceWindows()
         }
 
         const TraceHit* sel = nullptr;
-        float detailsH = Px(150);
+        float detailsH = Px(175);
         ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
                              ImGuiTableFlags_Resizable;
         if (ImGui::BeginTable("##hits", 4, tf, ImVec2(0, -detailsH)))
@@ -2375,9 +2419,7 @@ void App::DrawTraceWindows()
             ImGui::SameLine();
             if (ImGui::Button("Copy")) ImGui::SetClipboardText((m_proc.Symbolize(sel->address) + " - " + sel->text).c_str());
 
-            if (m_mono) ImGui::PushFont(m_mono);
-            DrawTraceRegs(sel->regs);
-            if (m_mono) ImGui::PopFont();
+            DrawTraceRegs(sel->regs, m_mono);
             ImGui::TextDisabled("RIP/EIP is the instruction after the access, as reported by the CPU.");
         }
         ImGui::EndChild();
