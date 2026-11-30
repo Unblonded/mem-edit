@@ -46,6 +46,15 @@ void HexView::GoTo(uint64_t address, bool pushHistory)
     }
     m_cursor = m_selAnchor = address;
     m_nibble = 0;
+    if (m_disasm)
+    {
+        // Instructions must be decoded from an instruction start: a row-aligned top would start
+        // mid-instruction and show garbage (or skip the target entirely).
+        m_top = address;
+        m_syncTop = true;
+        snprintf(m_addrInput, sizeof(m_addrInput), "%llX", (unsigned long long)address);
+        return;
+    }
     // Put the target a few rows below the top so context is visible.
     uint64_t row = address - (address % (uint64_t)m_bytesPerRow);
     uint64_t back = (uint64_t)m_bytesPerRow * 4;
@@ -70,8 +79,7 @@ void HexView::FocusEdit(uint64_t address, uint64_t selectLen)
 void HexView::FocusDisasm(uint64_t address)
 {
     m_disasm = true;  // the instruction view, where the assembler bar lives
-    GoTo(address);
-    m_top = address;  // start decoding exactly on this instruction so it lines up
+    GoTo(address);    // decodes from this instruction, with a few before it for context
 }
 
 void HexView::Draw(const char* title, bool* open, Process& proc)
@@ -170,7 +178,7 @@ void HexView::DrawToolbar(Process& proc)
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    if (ImGui::Checkbox("Disasm", &m_disasm) && m_disasm) m_top = m_cursor;
+    if (ImGui::Checkbox("Disasm", &m_disasm) && m_disasm) m_top = m_cursor, m_syncTop = true;
     ImGui::SetItemTooltip("Show the bytes decoded as instructions");
 
     ImGui::SameLine();
@@ -807,6 +815,22 @@ void HexView::DrawDisasm(Process& proc)
 
     ZydisDecoder dec = MakeDecoder(proc.Is64());
     ZydisFormatter fmt = MakeFormatter();
+
+    if (m_syncTop)
+    {
+        // A few instructions of context above the target, each one decoding exactly onto the next.
+        m_syncTop = false;
+        for (int i = 0; i < 3; i++)
+        {
+            const uint64_t p = PrevInstr(proc, m_top);
+            uint8_t b[16];
+            ZydisDecodedInstruction ins;
+            if (p >= m_top || !proc.Read(p, b, sizeof(b)) ||
+                !ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, b, sizeof(b), &ins)) || p + ins.length != m_top)
+                break;
+            m_top = p;
+        }
+    }
 
     uint64_t a = m_top;
     size_t firstLen = 1;

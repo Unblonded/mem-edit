@@ -50,6 +50,9 @@ private:
     uint64_t m_selAnchor = 0;
     int m_bytesPerRow = 16;
     bool m_disasm = false;
+    // Disassembly: m_top is the target instruction; back it up a few whole instructions for context
+    // on the next draw (it needs the process, which GoTo doesn't have).
+    bool m_syncTop = false;
     char m_asmInput[512] = "";
     std::string m_asmStatus;
     bool m_asmBig = false;          // the larger multi-line assembler editor is open
