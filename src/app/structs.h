@@ -86,6 +86,6 @@ std::string FormatField(const Process& proc, const StructField& f, const uint8_t
 // Packed C struct for the layout, offsets in comments.
 std::string ExportStruct(const StructDef& s, bool is64);
 
-// x90_structs.txt
-void SaveStructs(const std::vector<StructDef>& defs, const char* path);
-std::vector<StructDef> LoadStructs(const char* path);
+// structs.txt
+void SaveStructs(const std::vector<StructDef>& defs, const wchar_t* path);
+std::vector<StructDef> LoadStructs(const wchar_t* path);

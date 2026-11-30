@@ -21,3 +21,6 @@ Release/
 
 # ImGui window layout (per user, rewritten on every run)
 *.ini
+
+# Stray compiler output
+*.obj

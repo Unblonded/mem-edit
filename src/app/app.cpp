@@ -3,6 +3,8 @@
 #include "app/app_ui.h"
 
 #include "code/decompiler.h"
+#include "code/embedded.h"
+#include "core/paths.h"
 #include "ui/glass.h"
 #include "ui/icons.h"
 #include "ui/syntax.h"
@@ -71,6 +73,7 @@ void App::Init(void* hwnd, ImFont* uiFont, ImFont* monoFont)
 {
     (void)uiFont;
     m_hwnd = hwnd;
+    RegisterSettings();
     m_mono = monoFont;
     m_hex.monoFont = monoFont;
     m_hex.onAddToList = [this](uint64_t a, ValueType t) { AddWatch(a, t); };
@@ -121,6 +124,8 @@ std::string App::AddrText(uint64_t a) const
 
 void App::Attach(DWORD pid)
 {
+    m_reattachName.clear();
+    m_reattachSeenPid = 0;
     if (m_scanner.Busy())
     {
         Log("Cannot attach while a scan is running");
@@ -194,6 +199,609 @@ void App::Detach()
     m_aobScope = 0;
     for (auto& e : m_sigList) e.scanned = false;
     for (auto& w : m_watches) w.frozen = false;
+    m_injected.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_injectResultMutex);
+        m_injectResults.clear();
+    }
+}
+
+void App::InjectUserDll()
+{
+    if (!m_proc.IsOpen()) return;
+    std::wstring path;
+    if (!PickFile(m_hwnd, false, L"DLL files (*.dll)\0*.dll\0All files (*.*)\0*.*\0", L"dll", path)) return;
+    InjectPath(path);
+}
+
+static std::string ClockNow()
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d", t.wHour, t.wMinute, t.wSecond);
+    return buf;
+}
+
+void App::InjectPath(const std::wstring& path)
+{
+    if (!m_proc.IsOpen()) return;
+    auto it = std::find_if(m_injected.begin(), m_injected.end(),
+                           [&](const InjectedDll& d) { return _wcsicmp(d.path.c_str(), path.c_str()) == 0; });
+    if (it == m_injected.end())
+    {
+        InjectedDll d;
+        d.path = path;
+        const std::string full = WideToUtf8(path.c_str());
+        const size_t sep = full.find_last_of("\\/");
+        d.name = sep == std::string::npos ? full : full.substr(sep + 1);
+        d.folder = sep == std::string::npos ? std::string() : full.substr(0, sep);
+        m_injected.push_back(d);
+        it = m_injected.end() - 1;
+    }
+    InjectedDll& d = *it;
+    if (d.state == InjectedDll::Injecting) return;
+    d.state = InjectedDll::Injecting;
+    d.error.clear();
+    d.when = ClockNow();
+    m_showInjected = true;
+
+    unsigned long pid = m_proc.Pid();
+    InjectMethod method = m_injectMethod;
+    std::string dllName = d.name;
+    std::string procName = m_proc.Name();
+    std::thread([this, path, pid, method, dllName, procName]() {
+        std::string error;
+        HANDLE proc = (HANDLE)OpenForInjection(pid, error);
+        InjectMethod used = method;
+        const bool ok = proc && InjectDll(proc, path, 30000, method, used, error);
+        if (proc) CloseHandle(proc);
+        std::string when = ClockNow();
+        const char* via = InjectMethodName(used);
+        std::string logMsg = ok ? "Injected " + dllName + " via " + via + " into " + procName
+                                : "Inject " + dllName + " failed: " + error;
+        std::lock_guard<std::mutex> lock(m_injectResultMutex);
+        m_injectResults.push_back({ path, ok, false, error, used, when, logMsg });
+    }).detach();
+}
+
+void App::UnloadInjected(InjectedDll& d)
+{
+    if (d.state == InjectedDll::Unloading || d.state == InjectedDll::Injecting) return;
+    d.state = InjectedDll::Unloading;
+    d.error.clear();
+    d.when = ClockNow();
+
+    unsigned long pid = m_proc.Pid();
+    std::wstring dllPath = d.path;
+    std::string dllName = d.name;
+    InjectMethod method = d.method;
+    std::thread([this, pid, dllPath, dllName, method]() {
+        std::string err;
+        bool ok = false;
+        if (method == InjectMethod::ManualMap)
+        {
+            ok = true; // manual-mapped DLLs aren't in the module list; nothing to FreeLibrary
+        }
+        else
+        {
+            HANDLE proc = (HANDLE)OpenForInjection(pid, err);
+            const size_t sep = dllPath.find_last_of(L"\\/");
+            const wchar_t* file = sep != std::wstring::npos ? dllPath.c_str() + sep + 1 : dllPath.c_str();
+            ok = proc && EjectDll(proc, file, 5000, err);
+            if (proc) CloseHandle(proc);
+        }
+        std::string when = ClockNow();
+        std::string logMsg = ok ? "Unloaded " + dllName
+                                : "Unload " + dllName + " failed: " + err;
+        if (!ok) err = "Unload failed: " + err;
+        std::lock_guard<std::mutex> lock(m_injectResultMutex);
+        m_injectResults.push_back({ dllPath, ok, true, err, InjectMethod::Auto, when, logMsg });
+    }).detach();
+}
+
+void App::DrainInjectResults()
+{
+    std::lock_guard<std::mutex> lock(m_injectResultMutex);
+    for (auto& r : m_injectResults)
+    {
+        auto it = std::find_if(m_injected.begin(), m_injected.end(),
+                               [&](const InjectedDll& d) { return _wcsicmp(d.path.c_str(), r.path.c_str()) == 0; });
+        if (it != m_injected.end())
+        {
+            if (r.unload)
+            {
+                it->state = InjectedDll::Unloaded; // always allow re-injection
+                it->error = r.ok ? std::string() : r.error;
+            }
+            else
+            {
+                it->state = r.ok ? InjectedDll::Loaded : InjectedDll::Failed;
+                it->error = r.ok ? std::string() : r.error;
+                it->method = r.method;
+            }
+            it->when = r.when;
+        }
+        Log(r.logMsg);
+    }
+    m_injectResults.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Settings: a [X90][Settings] section in config.ini, read and written with the window layout.
+
+static std::wstring Utf8ToWide(const std::string& s)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+void App::RegisterSettings()
+{
+    ImGuiSettingsHandler h;
+    h.TypeName = "X90";
+    h.TypeHash = ImHashStr("X90");
+    h.UserData = this;
+    h.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler* h, const char* name) -> void* {
+        return strcmp(name, "Settings") == 0 ? h->UserData : nullptr;
+    };
+    h.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line) {
+        App* app = (App*)entry;
+        int v = 0;
+        if (sscanf(line, "AutoReattach=%d", &v) == 1) app->m_autoReattach = v != 0;
+        else if (sscanf(line, "InjectMethod=%d", &v) == 1 && v >= 0 && v < (int)InjectMethod::Count)
+            app->m_injectMethod = (InjectMethod)v;
+        else if (strncmp(line, "SavedDll=", 9) == 0 && line[9])
+        {
+            std::wstring path = Utf8ToWide(line + 9);
+            if (!app->IsSavedDll(path)) app->m_savedDlls.push_back(path);
+        }
+        else if (sscanf(line, "KeepUndo=%d", &v) == 1) app->m_scanner.SetKeepUndo(v != 0);
+        else if (sscanf(line, "TempFile=%d", &v) == 1) app->m_scanner.SetUseTempFile(v != 0);
+        else if (strncmp(line, "PtrMaxOffset=", 13) == 0)
+            snprintf(app->m_ptrMaxOffset, sizeof(app->m_ptrMaxOffset), "%s", line + 13);
+        else if (const char* eq = strchr(line, '='))
+        {
+            const std::string key(line, eq - line);
+            for (const SavedSetting& s : app->SettingsTable())
+                if (key == s.key)
+                {
+                    v = atoi(eq + 1);
+                    if (s.b) *s.b = v != 0;
+                    else *s.i = ImClamp(v, s.lo, s.hi);
+                    break;
+                }
+        }
+    };
+    h.ApplyAllFn = [](ImGuiContext*, ImGuiSettingsHandler* h) {
+        App* app = (App*)h->UserData;
+        int& bpr = *app->m_hex.BytesPerRowSetting();
+        if (bpr != 8 && bpr != 16 && bpr != 32) bpr = 16;
+        if (app->m_opts.alignment != 1 && app->m_opts.alignment != 2 && app->m_opts.alignment != 4 &&
+            app->m_opts.alignment != 8)
+            app->m_opts.alignment = 4;
+        app->m_settingsHash = app->SettingsHash(); // what was just loaded is what's saved
+    };
+    h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out) {
+        const App* app = (const App*)h->UserData;
+        out->appendf("[%s][Settings]\n", h->TypeName);
+        out->appendf("AutoReattach=%d\n", app->m_autoReattach ? 1 : 0);
+        out->appendf("InjectMethod=%d\n", (int)app->m_injectMethod);
+        for (const auto& p : app->m_savedDlls) out->appendf("SavedDll=%s\n", WideToUtf8(p.c_str()).c_str());
+        out->appendf("KeepUndo=%d\n", app->m_scanner.KeepUndo() ? 1 : 0);
+        out->appendf("TempFile=%d\n", app->m_scanner.UseTempFile() ? 1 : 0);
+        out->appendf("PtrMaxOffset=%s\n", app->m_ptrMaxOffset);
+        for (const SavedSetting& s : const_cast<App*>(app)->SettingsTable())
+            out->appendf("%s=%d\n", s.key, s.b ? (*s.b ? 1 : 0) : *s.i);
+        out->append("\n");
+    };
+    ImGui::AddSettingsHandler(&h);
+}
+
+std::vector<App::SavedSetting> App::SettingsTable()
+{
+    auto B = [](const char* k, bool& v) { return SavedSetting{ k, &v, nullptr, 0, 1 }; };
+    auto I = [](const char* k, int& v, int lo, int hi) { return SavedSetting{ k, nullptr, &v, lo, hi }; };
+    return {
+        // Windows that are open
+        B("ShowScanner", m_showScanner), B("ShowResults", m_showResults), B("ShowMemoryView", m_showHex),
+        B("ShowAddressList", m_showWatch), B("ShowRegions", m_showRegions), B("ShowModules", m_showModules),
+        B("ShowLog", m_showLog),
+        // Memory View
+        B("Disasm", *m_hex.DisasmSetting()), I("BytesPerRow", *m_hex.BytesPerRowSetting(), 8, 32),
+        // Scanner
+        I("ScanType", (int&)m_opts.type, 0, (int)ValueType::Count - 1),
+        I("ScanCompare", (int&)m_opts.compare, 0, (int)ScanCompare::Count - 1),
+        B("ScanHex", m_opts.hexInput), B("ScanCaseSensitive", m_opts.caseSensitive),
+        B("FastScan", m_opts.fastScan), I("Alignment", m_opts.alignment, 1, 8),
+        B("WritableOnly", m_opts.requireWritable), B("IncludeExecutable", m_opts.includeExecutable),
+        B("IncludeImage", m_opts.includeImage), B("IncludePrivate", m_opts.includePrivate),
+        B("IncludeMapped", m_opts.includeMapped),
+        // Process picker, regions
+        B("HideInaccessible", m_hideInaccessible), B("RegionsCommittedOnly", m_regionsCommittedOnly),
+        // Debugger, pointer scan, AOB scan, signatures
+        I("Debugger", m_debuggerMode, 0, 1),
+        I("PtrMaxDepth", m_ptrMaxDepth, 1, 16), B("PtrAllowNegative", m_ptrAllowNeg),
+        B("PtrLastOffsetKnown", m_ptrUseLastOff),
+        B("AobExecutableOnly", m_aobExecOnly), B("AobWritableOnly", m_aobWritableOnly),
+        B("AobMapped", m_aobIncludeMapped),
+        B("SigWildcardRelative", m_sigOpts.wildcardRelative), B("SigWildcardWide", m_sigOpts.wildcardWide),
+        B("SigWholeProcess", m_sigOpts.wholeProcess), I("SigMaxBytes", m_sigOpts.maxBytes, 8, 512),
+        // Editors
+        B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex),
+    };
+}
+
+uint64_t App::SettingsHash()
+{
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    for (const SavedSetting& s : SettingsTable()) mix(s.b ? (uint64_t)*s.b : (uint64_t)(uint32_t)*s.i);
+    mix(m_scanner.KeepUndo());
+    mix(m_scanner.UseTempFile());
+    for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
+    return h;
+}
+
+void App::CheckSettingsChanged()
+{
+    const uint64_t h = SettingsHash();
+    if (h == m_settingsHash) return;
+    m_settingsHash = h;
+    ImGui::MarkIniSettingsDirty();
+}
+
+bool App::IsSavedDll(const std::wstring& path) const
+{
+    return std::any_of(m_savedDlls.begin(), m_savedDlls.end(),
+                       [&](const std::wstring& p) { return _wcsicmp(p.c_str(), path.c_str()) == 0; });
+}
+
+void App::ToggleSavedDll(const std::wstring& path)
+{
+    auto it = std::find_if(m_savedDlls.begin(), m_savedDlls.end(),
+                           [&](const std::wstring& p) { return _wcsicmp(p.c_str(), path.c_str()) == 0; });
+    if (it != m_savedDlls.end()) m_savedDlls.erase(it);
+    else m_savedDlls.push_back(path);
+    ImGui::MarkIniSettingsDirty();
+}
+
+// Auto re-attach: after the attached game exits, watch for an exe of the same name and attach to it
+// once it has had a moment to start (attaching at its first instant finds few modules).
+void App::PollReattach()
+{
+    if (m_reattachName.empty() || m_proc.IsOpen()) return;
+    if (!m_autoReattach) { m_reattachName.clear(); return; }
+    const uint64_t now = GetTickCount64();
+    if (m_reattachSeenPid)
+    {
+        if (now - m_reattachSeenAt < 1500) return;
+        const DWORD pid = m_reattachSeenPid;
+        const std::string name = m_reattachName;
+        m_reattachSeenPid = 0;
+        Attach(pid);
+        if (m_proc.IsOpen()) Log("Re-attached to " + name + " after it restarted");
+        else m_reattachName = name; // couldn't open it yet: keep waiting
+        return;
+    }
+    if (now - m_reattachPoll < 1000) return;
+    m_reattachPoll = now;
+    for (const ProcessInfo& p : Process::Enumerate())
+        if (p.accessible && _stricmp(p.name.c_str(), m_reattachName.c_str()) == 0)
+        {
+            m_reattachSeenPid = p.pid;
+            m_reattachSeenAt = now;
+            break;
+        }
+}
+
+void App::DrawSettingsMenu()
+{
+    if (!ImGui::BeginMenu(ICON_SETTINGS "  Settings")) return;
+    if (ImGui::MenuItem("Re-attach when the game restarts", nullptr, &m_autoReattach))
+    {
+        ImGui::MarkIniSettingsDirty();
+        if (!m_autoReattach) m_reattachName.clear();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("If the attached process closes, attach again when an exe of the same name starts.");
+    ImGui::EndMenu();
+}
+
+// The methods as a radio list (the chosen one is checked), under the inject submenu.
+void App::DrawInjectMethodMenu()
+{
+    ImGui::SeparatorText("Method");
+    for (int i = 0; i < (int)InjectMethod::Count; i++)
+    {
+        const InjectMethod m = (InjectMethod)i;
+        if (ImGui::MenuItem(InjectMethodName(m), nullptr, m_injectMethod == m))
+        {
+            m_injectMethod = m;
+            ImGui::MarkIniSettingsDirty();
+        }
+    }
+}
+
+// Tools menu: "Inject DLL" opens a submenu to choose a DLL and the method, then lists
+// injected and saved DLLs once there are any.
+void App::DrawInjectMenu()
+{
+    const bool open = m_proc.IsOpen();
+    if (!ImGui::BeginMenu(ICON_NEEDLE "  Inject DLL", open))
+    {
+        if (!open && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Attach to a process first");
+        return;
+    }
+
+    if (ImGui::MenuItem(ICON_OPEN "  Choose DLL...")) InjectUserDll();
+    DrawInjectMethodMenu();
+
+    if (!m_injected.empty())
+    {
+        ImGui::SeparatorText("Injected");
+        int remove = -1;
+        for (int i = 0; i < (int)m_injected.size(); i++)
+        {
+            InjectedDll& d = m_injected[i];
+            const bool live = d.state == InjectedDll::Loaded;
+            ImGui::PushID(i);
+            // Loaded names in normal text, unloaded dimmed, failed in the error colour.
+            if (!live)
+                ImGui::PushStyleColor(ImGuiCol_Text, d.state == InjectedDll::Failed
+                                                         ? kColErr
+                                                         : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            const bool sub = ImGui::BeginMenu(d.name.c_str());
+            if (!live) ImGui::PopStyleColor();
+            if (sub)
+            {
+                if (live) ImGui::TextColored(kColOk, "Loaded via %s", InjectMethodName(d.method));
+                else if (d.state == InjectedDll::Failed) ImGui::TextColored(kColErr, "Failed");
+                else ImGui::TextDisabled("Unloaded");
+                if (!d.error.empty()) ImGui::TextColored(kColErr, "%s", d.error.c_str());
+                if (!d.folder.empty()) ImGui::TextDisabled("%s", d.folder.c_str());
+                ImGui::Separator();
+                if (live)
+                {
+                    if (ImGui::MenuItem(ICON_STOP "  Unload")) UnloadInjected(d);
+                }
+                else
+                {
+                    if (ImGui::MenuItem(ICON_REFRESH "  Inject again")) InjectPath(std::wstring(d.path));
+                    if (ImGui::MenuItem(ICON_DELETE "  Remove from list")) remove = i;
+                }
+                if (ImGui::MenuItem(ICON_STAR "  Save for quick access", nullptr, IsSavedDll(d.path)))
+                    ToggleSavedDll(d.path);
+                ImGui::EndMenu();
+            }
+            ImGui::PopID();
+        }
+        if (remove >= 0) m_injected.erase(m_injected.begin() + remove);
+    }
+
+    if (!m_savedDlls.empty())
+    {
+        ImGui::SeparatorText("Saved");
+        std::wstring forget;
+        for (int i = 0; i < (int)m_savedDlls.size(); i++)
+        {
+            const std::wstring& p = m_savedDlls[i];
+            const std::string full = WideToUtf8(p.c_str());
+            const size_t sep = full.find_last_of("\\/");
+            const std::string name = sep == std::string::npos ? full : full.substr(sep + 1);
+            const bool exists = GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+            ImGui::PushID(1000 + i);
+            if (ImGui::MenuItem((ICON_STAR "  " + name).c_str(), nullptr, false, exists)) InjectPath(p);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip(exists ? "Inject %s" : "Missing: %s", full.c_str());
+            ImGui::PopID();
+        }
+        if (ImGui::BeginMenu("Forget saved"))
+        {
+            for (const auto& p : m_savedDlls)
+                if (ImGui::MenuItem(WideToUtf8(p.c_str()).c_str())) forget = p;
+            ImGui::EndMenu();
+        }
+        if (!forget.empty()) ToggleSavedDll(forget);
+    }
+
+    ImGui::Separator();
+    if (ImGui::MenuItem(ICON_LIST "  Show window")) OpenWindow(m_showInjected, kWinInject);
+    ImGui::EndMenu();
+}
+
+void App::DrawInjectMethodCombo(float width)
+{
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::BeginCombo("##injmethod", InjectMethodName(m_injectMethod)))
+    {
+        for (int i = 0; i < (int)InjectMethod::Count; i++)
+        {
+            const InjectMethod m = (InjectMethod)i;
+            if (ImGui::Selectable(InjectMethodName(m), m == m_injectMethod))
+            {
+                m_injectMethod = m;
+                ImGui::MarkIniSettingsDirty();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Injection method: how the DLL is loaded.\nAuto tries each method until one works.");
+}
+
+void App::DrawInjected()
+{
+    DrainInjectResults();
+    Glass::PrepareWindow(kWinInject);
+    ImGui::SetNextWindowSize(ImVec2(Px(460), Px(300)), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(kWinInject, &m_showInjected)) { ImGui::End(); return; }
+    if (!m_proc.IsOpen())
+    {
+        Glass::EmptyState(ICON_NEEDLE, "No process", "Attach to a process to load your own DLLs into it.");
+        ImGui::End();
+        return;
+    }
+    if (m_injected.empty())
+    {
+        const std::string hint = "Pick a DLL to load into " + m_proc.Name() +
+                                 ". It runs inside the game until you unload it or the game exits.";
+        if (Glass::EmptyState(ICON_NEEDLE, "Nothing injected", hint.c_str(), ICON_NEEDLE "  Inject DLL..."))
+            InjectUserDll();
+        // The method choice sits under the empty state, centred.
+        const float w = ImMin(Px(160), ImGui::GetContentRegionAvail().x);
+        ImGui::Spacing();
+        ImGui::SetCursorPosX(ImMax(0.f, (ImGui::GetWindowWidth() - w) * 0.5f));
+        DrawInjectMethodCombo(w);
+        ImGui::End();
+        return;
+    }
+
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float fullW = ImGui::GetContentRegionAvail().x;
+    const bool narrow = fullW < Px(340); // icon-only buttons, no time column
+
+    // Toolbar: what fits on one line; the rest drops out or onto the next line.
+    if (Glass::AccentButton(narrow ? ICON_NEEDLE "##inject" : ICON_NEEDLE "  Inject DLL...")) InjectUserDll();
+    if (narrow && ImGui::IsItemHovered()) ImGui::SetTooltip("Inject DLL...");
+    ImGui::SameLine();
+    DrawInjectMethodCombo(ImClamp(ImGui::GetContentRegionAvail().x * 0.5f, Px(90), Px(150)));
+
+    const int loaded = (int)std::count_if(m_injected.begin(), m_injected.end(),
+                                          [](const InjectedDll& d) { return d.state == InjectedDll::Loaded; });
+    const int busy = (int)std::count_if(m_injected.begin(), m_injected.end(),
+                                        [](const InjectedDll& d) { return d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading; });
+    const bool anyIdle = std::any_of(m_injected.begin(), m_injected.end(),
+                                     [](const InjectedDll& d) { return d.state != InjectedDll::Loaded && d.state != InjectedDll::Injecting && d.state != InjectedDll::Unloading; });
+    char count[64];
+    if (busy) snprintf(count, sizeof(count), "%d loaded, %d pending", loaded, busy);
+    else snprintf(count, sizeof(count), "%d loaded", loaded);
+    const char* clear = narrow ? ICON_DELETE "##clear" : "Clear unloaded";
+    const float clearW = anyIdle ? ImGui::CalcTextSize(clear, nullptr, true).x + st.FramePadding.x * 2 : 0.f;
+    const float countW = ImGui::CalcTextSize(count).x;
+    // Space left on the toolbar line after the method combo.
+    const float room = ImGui::GetContentRegionMax().x - (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x) -
+                       st.ItemSpacing.x;
+    if (room >= countW + (anyIdle ? clearW + st.ItemSpacing.x : 0.f))
+    {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", count);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s in %s", count, m_proc.Name().c_str());
+    }
+    if (anyIdle)
+    {
+        if (room >= clearW) ImGui::SameLine(ImGui::GetContentRegionMax().x - clearW);
+        if (ImGui::Button(clear))
+            m_injected.erase(std::remove_if(m_injected.begin(), m_injected.end(),
+                                            [](const InjectedDll& d) { return d.state != InjectedDll::Loaded && d.state != InjectedDll::Injecting && d.state != InjectedDll::Unloading; }),
+                             m_injected.end());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove the DLLs that aren't loaded from the list");
+    }
+    ImGui::Spacing();
+
+    // The name column takes what's left; the others fit their contents.
+    const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
+                               ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings;
+    const int cols = narrow ? 3 : 4;
+    int remove = -1;
+    if (ImGui::BeginTable("##injectedlist", cols, tf))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("DLL", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Status");
+        if (!narrow) ImGui::TableSetupColumn("Time");
+        ImGui::TableSetupColumn("##actions");
+        ImGui::TableHeadersRow();
+        for (int i = 0; i < (int)m_injected.size(); i++)
+        {
+            InjectedDll& d = m_injected[i];
+            const bool live = d.state == InjectedDll::Loaded;
+            const bool busy = d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading;
+            ImGui::PushID(i);
+            ImGui::TableNextRow();
+
+            ImGui::TableNextColumn();
+            ImGui::PushStyleColor(ImGuiCol_Text, busy                                ? ImGui::GetStyleColorVec4(ImGuiCol_Text)
+                                                 : live                              ? kColOk
+                                                 : d.state == InjectedDll::Failed    ? kColErr
+                                                 : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextUnformatted(ICON_NEEDLE);
+            ImGui::PopStyleColor();
+            ImGui::SameLine(0, st.ItemInnerSpacing.x);
+            if (live || busy) ImGui::TextUnformatted(d.name.c_str());
+            else ImGui::TextDisabled("%s", d.name.c_str());
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s%s%s%s", d.name.c_str(), d.folder.empty() ? "" : "\n", d.folder.c_str(),
+                                  narrow && !d.when.empty() ? ("\n" + d.when).c_str() : "");
+
+            ImGui::TableNextColumn();
+            if (d.state == InjectedDll::Injecting)
+            {
+                ImGui::TextDisabled("Injecting...");
+            }
+            else if (d.state == InjectedDll::Unloading)
+            {
+                ImGui::TextDisabled("Unloading...");
+            }
+            else if (!d.error.empty())
+            {
+                ImGui::TextColored(kColErr, ICON_WARNING " %s", live ? "Loaded" : "Failed");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", d.error.c_str());
+            }
+            else if (live)
+            {
+                ImGui::TextColored(kColOk, "Loaded");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("via %s", InjectMethodName(d.method));
+            }
+            else ImGui::TextDisabled("Unloaded");
+
+            if (!narrow)
+            {
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", d.when.c_str());
+            }
+
+            ImGui::TableNextColumn();
+            if (busy)
+            {
+                ImGui::BeginDisabled();
+                ImGui::SmallButton("...");
+                ImGui::EndDisabled();
+            }
+            else
+            {
+                const bool saved = IsSavedDll(d.path);
+                if (!saved) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                if (ImGui::SmallButton(ICON_STAR)) ToggleSavedDll(d.path);
+                if (!saved) ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(saved ? "Saved for quick access (Tools > Inject DLL). Click to forget."
+                                            : "Save for quick access (Tools > Inject DLL)");
+                ImGui::SameLine(0, st.ItemInnerSpacing.x);
+                if (live)
+                {
+                    if (ImGui::SmallButton(narrow ? ICON_STOP : ICON_STOP " Unload")) UnloadInjected(d);
+                    if (narrow && ImGui::IsItemHovered()) ImGui::SetTooltip("Unload");
+                }
+                else
+                {
+                    if (ImGui::SmallButton(narrow ? ICON_REFRESH : ICON_REFRESH " Inject")) InjectPath(std::wstring(d.path));
+                    if (narrow && ImGui::IsItemHovered()) ImGui::SetTooltip("Inject again");
+                    ImGui::SameLine(0, st.ItemInnerSpacing.x);
+                    if (ImGui::SmallButton(ICON_DELETE)) remove = i;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove from the list");
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    if (remove >= 0) m_injected.erase(m_injected.begin() + remove);
+    ImGui::End();
 }
 
 void App::AddWatch(uint64_t address, ValueType type, int length)
@@ -282,9 +890,19 @@ void App::Frame()
         else
         {
             Log("Target process exited");
+            const std::string name = m_proc.Name();
             Detach();
+            if (m_autoReattach)
+            {
+                m_reattachName = name;
+                m_reattachSeenPid = 0;
+                Log("Waiting for " + name + " to start again (Settings: re-attach)");
+            }
         }
     }
+
+    PollReattach();
+    CheckSettingsChanged();
 
     bool wasBusy = m_scanner.Busy();
     m_scanner.Update();
@@ -370,6 +988,8 @@ void App::Frame()
     if (m_showPtrScan) DrawPointerScan();
     if (m_showAob) DrawAobScan();
     DrawTraceWindows();
+    if (!m_showInjected) DrainInjectResults();
+    if (m_showInjected) DrawInjected();
     Glass::PrepareMain(); // the modals open over the main window
     DrawProcessPicker();
     DrawEditValuePopup();
@@ -432,11 +1052,15 @@ void App::DrawMenuBar()
     {
         if (ImGui::MenuItem("Attach to process...", "Ctrl+O")) m_openPicker = true;
         if (ImGui::MenuItem("Detach", nullptr, false, m_proc.IsOpen() && !m_scanner.Busy())) Detach();
+        if (!m_reattachName.empty() && ImGui::MenuItem(("Stop waiting for " + m_reattachName).c_str()))
+            m_reattachName.clear();
         ImGui::Separator();
         if (ImGui::MenuItem("Open table...")) TableRequestOpen();
         if (ImGui::MenuItem("Save table")) { OpenWindow(m_showTable, kWinTable); TableSave(false); }
         if (ImGui::MenuItem("Save table as...")) { OpenWindow(m_showTable, kWinTable); TableSave(true); }
         if (ImGui::MenuItem("Add address list to table", nullptr, false, !m_watches.empty())) TableAddWatches(false);
+        ImGui::Separator();
+        DrawSettingsMenu();
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) m_quit = true;
         ImGui::EndMenu();
@@ -499,6 +1123,8 @@ void App::DrawMenuBar()
         tool(m_showSpeed, kWinSpeed);
         tool(m_showHotkeys, kWinHotkeys);
         tool(m_showCalc, kWinCalc);
+        ImGui::Separator();
+        DrawInjectMenu();
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Debugger"))
@@ -2975,13 +3601,17 @@ std::string App::CppTemplateFor(uint64_t entry) const
 
 namespace
 {
-// The editor's contents are kept here between sessions (next to the layout .ini).
-const char* kCppSourceFile = "x90_hooks.cpp";
+// The editor's contents are kept here between sessions (next to the layout .ini, in %APPDATA%\x90).
+const std::wstring& CppSourceFile()
+{
+    static const std::wstring path = DataPath(L"hooks.cpp", L"x90_hooks.cpp");
+    return path;
+}
 }
 
 void App::CppSaveSource()
 {
-    std::ofstream f(kCppSourceFile, std::ios::binary | std::ios::trunc);
+    std::ofstream f(CppSourceFile(), std::ios::binary | std::ios::trunc);
     if (f) f.write(m_cppSource.data(), (std::streamsize)m_cppSource.size());
     m_cppSaveAt = 0;
 }
@@ -3076,7 +3706,7 @@ void App::DrawCppHooks()
 {
     if (!m_cppInit)
     {
-        std::ifstream f(kCppSourceFile, std::ios::binary);
+        std::ifstream f(CppSourceFile(), std::ios::binary);
         if (f) m_cppSource.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         if (m_cppSource.empty()) m_cppSource = CppStarter();
         m_cppInit = true;

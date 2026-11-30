@@ -1,8 +1,9 @@
 // Global hotkeys: key combinations that work while the game has focus (x90 polls the keyboard, so
 // the keys still reach the game). Each one freezes or sets an address-list value, toggles a code
-// patch, switches the speedhack, or runs the C++ hook's OnRun. Saved to x90_hotkeys.txt.
+// patch, switches the speedhack, or runs the C++ hook's OnRun. Saved to hotkeys.txt.
 #include "app/app.h"
 #include "app/app_ui.h"
+#include "core/paths.h"
 #include "ui/ui.h"
 #include "misc/cpp/imgui_stdlib.h"
 
@@ -15,7 +16,11 @@
 
 namespace
 {
-const char* kHotkeyFile = "x90_hotkeys.txt";
+const std::wstring& HotkeyFile()
+{
+    static const std::wstring path = DataPath(L"hotkeys.txt", L"x90_hotkeys.txt");
+    return path;
+}
 
 enum HotkeyAction { kFreeze, kSetValue, kPatch, kSpeed, kCppRun, kActionCount };
 const char* const kActionNames[] = { "Toggle freeze", "Set value", "Toggle code patch", "Toggle speed", "Run C++ OnRun" };
@@ -79,7 +84,7 @@ std::string Field(std::istringstream& in)
 
 void App::SaveHotkeys()
 {
-    std::ofstream out(kHotkeyFile, std::ios::trunc);
+    std::ofstream out(HotkeyFile(), std::ios::trunc);
     out << "# x90 hotkeys: vk ctrl shift alt action target value enabled (tab separated)\n";
     for (const auto& h : m_hotkeys)
         out << h.vk << '\t' << h.ctrl << '\t' << h.shift << '\t' << h.alt << '\t' << h.action << '\t' << h.target << '\t'
@@ -91,7 +96,7 @@ void App::PollHotkeys()
     if (!m_hotkeysLoaded)
     {
         m_hotkeysLoaded = true;
-        std::ifstream in(kHotkeyFile);
+        std::ifstream in(HotkeyFile());
         std::string line;
         while (std::getline(in, line))
         {
@@ -237,7 +242,7 @@ void App::DrawHotkeys()
     ImGui::SetNextWindowSize(ImVec2(Px(820), Px(380)), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin(kWinHotkeys, &m_showHotkeys)) { ImGui::End(); return; }
 
-    ImGui::TextDisabled("Hotkeys work while the game has focus; the keys still reach the game. Saved to %s.", kHotkeyFile);
+    ImGui::TextDisabled("Hotkeys work while the game has focus; the keys still reach the game. Saved in %%APPDATA%%\\x90.");
     if (ImGui::Button(ICON_ADD "  Add hotkey"))
     {
         Hotkey h;

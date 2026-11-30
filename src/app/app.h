@@ -1,6 +1,7 @@
 #pragma once
 #include "code/decompiler.h"
 #include "code/detour.h"
+#include "code/embedded.h"
 #include "code/cpphook.h"
 #include "code/speedhack.h"
 #include "code/unitydump.h"
@@ -22,6 +23,8 @@
 #include <atomic>
 #include <future>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -280,7 +283,7 @@ private:
     int m_structFocus = 0;        // select this tab id on the next frame
     bool m_showStructs = false;
     bool m_structsLoaded = false;
-    double m_structSaveAt = 0;    // debounced save of x90_structs.txt
+    double m_structSaveAt = 0;    // debounced save of structs.txt
     struct StructEditReq { int id = 0; std::string path; uint32_t offset = 0; int inst = 0; int mode = 0; } m_structEdit; // mode 1 value, 2 rename
     struct StructTypeReq { int id = 0; std::string path; uint32_t offset = 0; FieldKind kind = FieldKind::Hex8; bool set = false; } m_structPending;
     struct StructToggleReq { int id = 0; std::string key, path; uint32_t offset = 0; } m_structToggle;
@@ -472,6 +475,58 @@ private:
     std::vector<SigEntry> m_sigList;
     char m_sigNewName[64] = "";
     char m_sigNewPattern[1024] = "";
+
+    // DLL injection: load user-picked DLLs into the target process
+    struct InjectedDll
+    {
+        enum State { Loaded, Unloaded, Failed, Injecting, Unloading };
+        std::wstring path;
+        std::string name;       // display: filename only
+        std::string folder;     // display: the folder it came from
+        State state = Failed;
+        std::string error;
+        std::string when;       // time of the last inject / unload
+        InjectMethod method = InjectMethod::Auto; // which method was used (Auto resolves to actual)
+    };
+    std::vector<InjectedDll> m_injected;
+    bool m_showInjected = false;
+    InjectMethod m_injectMethod = InjectMethod::Auto; // user's chosen default method
+    struct InjectResult { std::wstring path; bool ok; bool unload; std::string error; InjectMethod method; std::string when; std::string logMsg; };
+    std::mutex m_injectResultMutex;
+    std::vector<InjectResult> m_injectResults;
+    void DrainInjectResults();
+    void InjectUserDll();                   // open the file picker and inject
+    void InjectPath(const std::wstring& path); // inject (or re-inject) one DLL, kept in the list
+    void UnloadInjected(InjectedDll& d);
+    void DrawInjected();
+    void DrawInjectMethodCombo(float width);
+    void DrawInjectMenu(); // Tools menu entry
+    void DrawInjectMethodMenu();
+    std::vector<std::wstring> m_savedDlls; // quick-access DLL paths, kept in config.ini
+    bool IsSavedDll(const std::wstring& path) const;
+    void ToggleSavedDll(const std::wstring& path);
+
+    // Settings kept in config.ini ([X90][Settings]).
+    void RegisterSettings();
+    // Options saved to the ini: each one a key and a bool or int member (ints kept in [lo, hi]).
+    struct SavedSetting
+    {
+        const char* key;
+        bool* b;
+        int* i;
+        int lo, hi;
+    };
+    std::vector<SavedSetting> SettingsTable();
+    uint64_t SettingsHash();
+    uint64_t m_settingsHash = 0;
+    void CheckSettingsChanged(); // marks the ini dirty when any saved option changed
+    bool m_autoReattach = false;   // re-attach when the attached game exits and starts again
+    std::string m_reattachName;    // exe waiting to come back ("" = not waiting)
+    uint64_t m_reattachPoll = 0;   // last time the process list was checked
+    DWORD m_reattachSeenPid = 0;   // the new process, once found
+    uint64_t m_reattachSeenAt = 0; // when it was found (attach after it has had time to start)
+    void PollReattach();
+    void DrawSettingsMenu();
 
     // Hex calculator
     bool m_showCalc = false;

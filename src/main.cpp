@@ -7,6 +7,7 @@
 
 #include "ui/glass.h"
 #include "ui/icons.h"
+#include "core/paths.h"
 
 #include <d3d11.h>
 #include <dcomp.h>
@@ -150,6 +151,42 @@ static int FrameThickness(HWND hWnd)
 }
 
 // Set once the UI is up; RenderFrame needs them from both the main loop and WndProc.
+// ICON_NEEDLE: a syringe lying on the diagonal, needle at the bottom left, in the icon font's outline
+// style. Coverage of a `size` x `size` square, supersampled 4x4, written into an alpha-8 atlas.
+static bool NeedleCovers(float x, float y)
+{
+    // u runs along the syringe from the needle tip, v across it.
+    const float k = 0.70710678f, dx = x - 0.08f, dy = y - 0.92f;
+    const float u = (dx - dy) * k, v = (dx + dy) * k, av = v < 0 ? -v : v;
+    const float wall = 0.085f;
+    if (u < 0) return false;
+    if (u <= 0.30f) return av <= 0.04f * (u < 0.06f ? u / 0.06f : 1.f);   // needle, sharpened at the tip
+    if (u <= 0.37f) return av <= 0.05f + (u - 0.30f);                      // hub
+    if (u <= 0.86f)                                                         // barrel: outline, part filled
+    {
+        if (av > 0.16f) return false;
+        if (u <= 0.55f || av >= 0.16f - wall || u >= 0.86f - wall) return true;
+        return u >= 0.66f && u <= 0.72f && v <= -0.02f; // a measure mark
+    }
+    if (u <= 0.92f) return av <= 0.24f;  // finger flange
+    if (u <= 1.06f) return av <= 0.04f;  // plunger rod
+    if (u <= 1.12f) return av <= 0.15f;  // plunger head
+    return false;
+}
+
+static void DrawNeedleGlyph(unsigned char* dst, int pitch, int size)
+{
+    for (int py = 0; py < size; py++)
+        for (int px = 0; px < size; px++)
+        {
+            int hits = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++)
+                    hits += NeedleCovers((px + (sx + 0.5f) / 4) / size, (py + (sy + 0.5f) / 4) / size);
+            dst[py * pitch + px] = (unsigned char)(hits * 255 / 16);
+        }
+}
+
 static App* g_app = nullptr;
 static HWND g_hwnd = nullptr;
 static const float* g_clear = nullptr;
@@ -498,10 +535,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     io.ConfigViewportsNoTaskBarIcon = true;
     // Resize windows whose monitor DPI changes (a panel dragged to another screen keeps its physical size).
     io.ConfigFlags |= ImGuiConfigFlags_DpiEnableScaleViewports;
-    // Layout and settings. Older builds wrote memory_browser.ini: carry it over once.
-    if (GetFileAttributesW(L"x90cfg.ini") == INVALID_FILE_ATTRIBUTES)
-        MoveFileW(L"memory_browser.ini", L"x90cfg.ini");
-    io.IniFilename = "x90cfg.ini";
+    // Layout and settings: %APPDATA%\x90\config.ini. Older builds called it x90cfg.ini (in that
+    // folder or the working directory) or memory_browser.ini: carry the newest one over once.
+    static const std::string iniPath = [] {
+        const std::wstring appOld = DataDir() + L"\\x90cfg.ini";
+        const wchar_t* olds[] = { appOld.c_str(), L"x90cfg.ini", L"memory_browser.ini" };
+        for (const wchar_t* old : olds)
+            if (GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES) return DataPathUtf8(L"config.ini", old);
+        return DataPathUtf8(L"config.ini");
+    }();
+    io.IniFilename = iniPath.c_str();
 
     ApplyTheme(dpi);
 
@@ -614,6 +657,29 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // Every text face carries the icons, so a menu or label drawn while the mono font is pushed
     // (address tables, disassembly) still shows them instead of '?' boxes.
     mergeIcons(monoSize);
+
+    // Icons the icon font lacks, drawn into the atlas as custom glyphs of each face that carries icons.
+    {
+        std::vector<int> needles;
+        auto addNeedle = [&](ImFont* f, float size) {
+            if (!f) return;
+            const int s = (int)(size * 0.9f + 0.5f);
+            const float pad = (size - s) * 0.5f;
+            needles.push_back(io.Fonts->AddCustomRectFontGlyph(f, ICON_NEEDLE_CP, s, s, size, ImVec2(pad, pad)));
+        };
+        addNeedle(uiFont, uiSize);
+        addNeedle(gf.bold, uiSize);
+        addNeedle(gf.title, uiSize * 1.3f);
+        addNeedle(gf.iconLarge, uiSize * 2.4f);
+        addNeedle(monoFont, monoSize);
+        io.Fonts->Build();
+        unsigned char* px = nullptr;
+        int texW = 0, texH = 0;
+        io.Fonts->GetTexDataAsAlpha8(&px, &texW, &texH);
+        for (int id : needles)
+            if (const ImFontAtlasCustomRect* r = io.Fonts->GetCustomRectByIndex(id); r->IsPacked())
+                DrawNeedleGlyph(px + r->Y * texW + r->X, texW, r->Width);
+    }
 
     Glass::InitDpi(dpi, atlasDpi);
 

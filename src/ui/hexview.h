@@ -18,6 +18,9 @@ public:
     void FocusEdit(uint64_t address, uint64_t selectLen); // byte-edit mode, cursor + region highlighted
     void FocusDisasm(uint64_t address);                   // instruction view at address (for assembling)
     uint64_t Cursor() const { return m_cursor; }
+    // Saved with the app's settings.
+    bool* DisasmSetting() { return &m_disasm; }
+    int* BytesPerRowSetting() { return &m_bytesPerRow; }
 
     // Callback the host app installs so "Add to address list" works from here.
     std::function<void(uint64_t, ValueType)> onAddToList;
@@ -46,6 +49,7 @@ private:
     uint64_t SelMax() const { return m_selAnchor < m_cursor ? m_cursor : m_selAnchor; }
 
     uint64_t m_top = 0;
+    float m_wheel = 0.f; // fractional wheel movement (touchpads, smooth wheels) not yet applied
     uint64_t m_cursor = 0;
     uint64_t m_selAnchor = 0;
     int m_bytesPerRow = 16;

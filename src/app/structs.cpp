@@ -354,7 +354,7 @@ bool FieldShown(StructFilter filter, const FieldCompare& c)
     }
 }
 
-void SaveStructs(const std::vector<StructDef>& defs, const char* path)
+void SaveStructs(const std::vector<StructDef>& defs, const wchar_t* path)
 {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
@@ -372,7 +372,7 @@ void SaveStructs(const std::vector<StructDef>& defs, const char* path)
     }
 }
 
-std::vector<StructDef> LoadStructs(const char* path)
+std::vector<StructDef> LoadStructs(const wchar_t* path)
 {
     std::vector<StructDef> out;
     std::ifstream f(path);

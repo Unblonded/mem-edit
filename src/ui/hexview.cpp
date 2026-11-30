@@ -178,8 +178,18 @@ void HexView::DrawToolbar(Process& proc)
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    if (ImGui::Checkbox("Disasm", &m_disasm) && m_disasm) m_top = m_cursor, m_syncTop = true;
-    ImGui::SetItemTooltip("Show the bytes decoded as instructions");
+    {
+        // Toggle button: lit while the instruction view is on.
+        const bool on = m_disasm;
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        if (ImGui::Button(ICON_CODE "##disasm"))
+        {
+            m_disasm = !m_disasm;
+            if (m_disasm) m_top = m_cursor, m_syncTop = true;
+        }
+        if (on) ImGui::PopStyleColor();
+        ImGui::SetItemTooltip(on ? "Disassembly (on): click to show bytes" : "Disassembly: show the bytes decoded as instructions");
+    }
 
     ImGui::SameLine();
     RegionInfo r;
@@ -354,6 +364,8 @@ void HexView::DrawBytes(Process& proc)
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
     bool hovered = ImGui::IsItemHovered();
     bool focused = ImGui::IsWindowFocused();
+    // The wheel also works while another item (the address box) is still active.
+    const bool wheelHere = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
 
     auto hitTest = [&](ImVec2 p, uint64_t& addr, bool& ascii) -> bool {
         int row = (int)((p.y - origin.y) / lh);
@@ -375,14 +387,18 @@ void HexView::DrawBytes(Process& proc)
         return true;
     };
 
+    if (wheelHere && io.MouseWheel != 0)
+    {
+        // Small wheel steps (touchpads, smooth-scrolling mice) add up until they make a whole row.
+        m_wheel += -io.MouseWheel * 3;
+        const int64_t lines = (int64_t)m_wheel;
+        m_wheel -= (float)lines;
+        const int64_t delta = lines * bpr * (io.KeyShift ? rows / 3 + 1 : 1);
+        if (delta < 0 && (uint64_t)(-delta) > m_top) m_top = 0;
+        else m_top += delta;
+    }
     if (hovered)
     {
-        if (io.MouseWheel != 0)
-        {
-            int64_t delta = (int64_t)(-io.MouseWheel * 3) * bpr * (io.KeyShift ? rows / 3 + 1 : 1);
-            if (delta < 0 && (uint64_t)(-delta) > m_top) m_top = 0;
-            else m_top += delta;
-        }
         uint64_t a;
         bool ascii;
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && hitTest(io.MousePos, a, ascii))
@@ -918,9 +934,10 @@ void HexView::DrawDisasm(Process& proc)
             for (int i = 0; i < steps; i++)
             {
                 uint8_t b[16];
-                if (proc.Read(m_top, b, sizeof(b)) == 0) break;
+                const size_t got = proc.Read(m_top, b, sizeof(b));
                 ZydisDecodedInstruction ins;
-                int len = ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, b, sizeof(b), &ins)) ? ins.length : 1;
+                // Unreadable memory still scrolls (a byte at a time, like the rows draw it).
+                int len = got > 0 && ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, b, got, &ins)) ? ins.length : 1;
                 m_top += len;
             }
     }

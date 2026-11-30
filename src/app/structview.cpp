@@ -1,5 +1,6 @@
 // Structures window: the UI over structs.h (layout guessing, RTTI names, export).
 #include "app/app.h"
+#include "core/paths.h"
 #include "app/app_ui.h"
 #include "ui/ui.h"
 #include "imgui_internal.h"
@@ -10,7 +11,11 @@
 
 namespace
 {
-const char* kStructFile = "x90_structs.txt";
+const std::wstring& StructFile()
+{
+    static const std::wstring path = DataPath(L"structs.txt", L"x90_structs.txt");
+    return path;
+}
 
 std::string OffKey(const std::string& path, uint32_t off)
 {
@@ -309,7 +314,7 @@ void App::DrawStructures()
 {
     if (!m_structsLoaded)
     {
-        m_structs = LoadStructs(kStructFile);
+        m_structs = LoadStructs(StructFile().c_str());
         for (auto& s : m_structs) m_structNextId = std::max(m_structNextId, s.id + 1);
         m_structsLoaded = true;
     }
@@ -687,7 +692,7 @@ void App::DrawStructures()
 
     if (m_structSaveAt != 0 && ImGui::GetTime() >= m_structSaveAt)
     {
-        SaveStructs(m_structs, kStructFile);
+        SaveStructs(m_structs, StructFile().c_str());
         m_structSaveAt = 0;
     }
     ImGui::End();

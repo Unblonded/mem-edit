@@ -44,3 +44,7 @@
 #define ICON_WIN_MAX      "\xee\xa4\xa2" // U+E922
 #define ICON_WIN_RESTORE  "\xee\xa4\xa3" // U+E923
 #define ICON_WIN_CLOSE    "\xee\xa2\xbb" // U+E8BB
+
+// Not in the icon font (it has no syringe): main.cpp draws it into the font atlas (DrawCustomIcons).
+#define ICON_NEEDLE       "\xee\x80\x81" // U+E001
+#define ICON_NEEDLE_CP    0xE001
