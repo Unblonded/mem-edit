@@ -79,9 +79,7 @@ void App::Init(void* hwnd, ImFont* uiFont, ImFont* monoFont)
     m_hex.onFindAccess = [this](uint64_t a, int size, TraceKind k) { StartTrace(a, size, k); };
     m_hex.onRequestAttach = [this] { m_openPicker = true; };
     m_hex.drawToolsMenu = [this](uint64_t a, int size) { DrawAddressTools(a, ValueType::Int32, size, false); };
-    m_hex.drawCodeMenu = [this](uint64_t a) { DrawCodeTools(a); };
-    m_hex.drawDetourMenu = [this](uint64_t a) { DrawDetourMenu(a); };
-    m_hex.onExplain = [this](const std::string& insn) { OpenOpcodes(insn); };
+    m_hex.drawCodeMenu = [this](uint64_t a, const char* text) { DrawCodeTools(a, text, 0, true); };
     m_hex.onAssembleHook = [this](uint64_t a, const std::vector<uint8_t>& bytes, std::string& status) -> bool {
         // Inside an existing trampoline's cave? Never hook a cave address. Any instruction in the
         // cave ([head stolen][free][trailing jmp/jump back]) is editable except the jump back, which
@@ -1645,8 +1643,11 @@ void App::DrawAddressList()
                     if (ImGui::MenuItem(ICON_PIN "  Freeze", "Space", w.frozen)) setFrozen(w, !w.frozen);
                     ImGui::BeginDisabled(!w.resolved);
                     DrawAddressTools(w.address, w.type, (int)sz);
-                    ImGui::Separator();
-                    DrawCodeTools(w.address);
+                    if (w.resolved && IsCodeAddress(w.address))
+                    {
+                        ImGui::Separator();
+                        DrawCodeTools(w.address);
+                    }
                     ImGui::EndDisabled();
                     ImGui::Separator();
                     if (ImGui::MenuItem(ICON_COPY "  Copy address", nullptr, false, w.resolved))
@@ -2354,9 +2355,9 @@ void App::DrawTraceWindows()
                 if (ImGui::BeginPopupContextItem("##hitctx"))
                 {
                     t.selected = h.address;
-                    DrawCodeTools(h.address);
-                    if (ImGui::MenuItem("Show in memory view")) BrowseMemory(h.address);
-                    if (ImGui::MenuItem("Copy")) ImGui::SetClipboardText((m_proc.Symbolize(h.address) + " - " + h.text).c_str());
+                    DrawCodeTools(h.address, h.text.c_str());
+                    if (ImGui::MenuItem(ICON_COPY "  Copy with instruction"))
+                        ImGui::SetClipboardText((m_proc.Symbolize(h.address) + " - " + h.text).c_str());
                     ImGui::EndPopup();
                 }
                 ImGui::PopID();
@@ -2675,12 +2676,7 @@ void App::DrawDisasm()
             if (ImGui::BeginPopupContextItem("##insctx"))
             {
                 if (m_mono) ImGui::PopFont(); // the menu uses the normal UI face, not the table's mono one
-                if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(r.address);
-                DrawDetourMenu(r.address);
-                if (ImGui::MenuItem(ICON_HELP "  Explain this instruction")) OpenOpcodes(r.text);
-                if (ImGui::MenuItem(ICON_CHIP "  Edit in Memory View"))
-                    ShowDisasm(r.address);
-                if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(ToHex(r.address).c_str());
+                DrawCodeTools(r.address, r.text.c_str());
                 if (m_mono) ImGui::PushFont(m_mono);
                 ImGui::EndPopup();
             }
@@ -2855,9 +2851,6 @@ void App::InstallCaveAt(uint64_t entry)
 
 void App::DrawDetourMenu(uint64_t a)
 {
-    if (!m_proc.IsOpen()) return;
-    RegionInfo region;
-    if (!m_proc.QueryRegion(a, region) || !IsExecutable(region.protect)) return; // only code can be detoured
     if (const Detour* d = m_detours.Find(a))
     {
         // Already hooked: manage it instead of offering a second detour.
@@ -2888,10 +2881,6 @@ void App::DrawDetourMenu(uint64_t a)
             m_focusDetourTarget = true;
         }
         ImGui::SetItemTooltip("Opens the Detours tab with this entry selected; type where it should jump to.");
-        if (m_proc.Is64() && ImGui::MenuItem(ICON_CODE "  Hook with C++..."))
-            OpenCppHooks(a);
-        ImGui::SetItemTooltip("Opens the C++ Hooks window: write C++ that runs on every call to this\n"
-                              "function (or on demand) and recompile it live.");
         if (ImGui::MenuItem(ICON_SETTINGS "  Open in Detours tab...")) OpenDetours(a);
         ImGui::EndMenu();
     }
@@ -4222,8 +4211,9 @@ void App::DrawPointerScan()
                         if (sc > 1) { for (size_t k = 0; k < results.size(); k++) if (m_ptrSelected[k]) addWatchFor(results[k]); }
                         else addWatchFor(ch);
                     }
-                    if (ImGui::MenuItem("Copy path")) ImGui::SetClipboardText(expr.c_str());
-                    if (ImGui::MenuItem("Browse memory here")) BrowseMemory(ch.resolved);
+                    if (ImGui::MenuItem(ICON_COPY "  Copy path")) ImGui::SetClipboardText(expr.c_str());
+                    ImGui::Separator();
+                    DrawAddressTools(ch.resolved, ValueType::Int32, 4);
                     ImGui::EndPopup();
                 }
 
@@ -4310,12 +4300,27 @@ void App::DrawAddressTools(uint64_t address, ValueType type, int size, bool brow
     }
 }
 
-void App::DrawCodeTools(uint64_t address)
+bool App::IsCodeAddress(uint64_t address) const
 {
+    RegionInfo region;
+    return m_proc.IsOpen() && m_proc.QueryRegion(address, region) && IsExecutable(region.protect);
+}
+
+void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, bool inMemoryView)
+{
+    if (!IsCodeAddress(address)) return;
     if (ImGui::MenuItem(ICON_SEARCH "  Find out what addresses this accesses")) StartTrace(address, 1, TraceKind::Instruction);
-    if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(address);
-    if (ImGui::MenuItem(ICON_FLASH "  Hook with C++ here")) OpenCppHooks(address);
+    if (text && *text && ImGui::MenuItem(ICON_HELP "  Explain this instruction")) OpenOpcodes(text);
+    if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(function ? function : address);
     if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(address);
+    if (m_proc.Is64() && !m_detours.Find(address) && ImGui::MenuItem(ICON_CODE "  Hook with C++ here"))
+        OpenCppHooks(address);
+    DrawDetourMenu(address);
+    if (inMemoryView) return;
+    ImGui::Separator();
+    if (ImGui::MenuItem(ICON_CHIP "  Show in Memory View")) ShowDisasm(address);
+    if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(ToHex(address).c_str());
+    if (ImGui::MenuItem(ICON_COPY "  Copy as module+offset")) ImGui::SetClipboardText(m_proc.Symbolize(address).c_str());
 }
 
 void App::OpenSigMaker(uint64_t address)

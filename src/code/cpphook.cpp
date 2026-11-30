@@ -1,5 +1,5 @@
 #include "code/cpphook.h"
-#include "code/cpphook_embedded.h"
+#include "code/embedded.h"
 
 #include <windows.h>
 
@@ -210,25 +210,16 @@ bool CppHook::Attach(const Process& proc, std::string& error)
     Detach();
     m_pid = proc.Pid();
 
-    m_process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
-                                PROCESS_VM_WRITE | PROCESS_VM_READ,
-                            FALSE, m_pid);
-    if (!m_process) { error = "Could not open the target (error " + std::to_string(GetLastError()) + ")."; Detach(); return false; }
+    m_process = OpenForInjection(m_pid, error);
+    if (!m_process) { Detach(); return false; }
 
     wchar_t name[64];
     MappingName(m_pid, m_channel, name, 64);
-    m_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
     bool created = false;
-    if (!m_mapping)
-    {
-        m_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                       (DWORD)(sizeof(Block) >> 32), (DWORD)(sizeof(Block) & 0xFFFFFFFF), name);
-        created = (m_mapping != nullptr) && (GetLastError() != ERROR_ALREADY_EXISTS);
-    }
-    if (!m_mapping) { error = "Could not create the shared block."; Detach(); return false; }
-
-    m_block = (Block*)MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block));
-    if (!m_block) { error = "Could not map the shared block."; Detach(); return false; }
+    void* mapping = nullptr;
+    m_block = (Block*)MapSharedBlock(name, sizeof(Block), mapping, created, error);
+    m_mapping = mapping;
+    if (!m_block) { Detach(); return false; }
     if (created || m_block->magic != kMagic || m_block->version != kVersion)
     {
         memset(m_block, 0, sizeof(Block));
@@ -316,8 +307,8 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     if (!EnsureEnv(log)) return false;
 
     // Fresh headers + source for this build, so the build folder always matches the running tool.
-    WriteFile(m_buildDir + "\\cpphook_ipc.h", cpphookembed::kCppHookIpcH);
-    WriteFile(m_buildDir + "\\memhook.h", cpphookembed::kMemHookH);
+    WriteFile(m_buildDir + "\\cpphook_ipc.h", ResourceText(104 /*res/app.rc*/));
+    WriteFile(m_buildDir + "\\memhook.h", ResourceText(105 /*res/app.rc*/));
 
     int n = ++m_build;
     std::string stem = m_buildDir + "\\user_" + std::to_string(n);
@@ -342,36 +333,6 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
         if (log.empty()) log = "The compiler produced no DLL.";
         return false;
     }
-    return true;
-}
-
-bool CppHook::Inject(const std::string& dll, std::string& error)
-{
-    std::wstring wdll(dll.begin(), dll.end());
-    SIZE_T bytes = (wdll.size() + 1) * sizeof(wchar_t);
-    void* remote = VirtualAllocEx(m_process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remote) { error = "VirtualAllocEx failed in the target."; return false; }
-    if (!WriteProcessMemory(m_process, remote, wdll.c_str(), bytes, nullptr))
-    {
-        error = "WriteProcessMemory failed in the target.";
-        VirtualFreeEx(m_process, remote, 0, MEM_RELEASE);
-        return false;
-    }
-    auto loadLib = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    HANDLE th = CreateRemoteThread(m_process, nullptr, 0, loadLib, remote, 0, nullptr);
-    if (!th)
-    {
-        error = "CreateRemoteThread failed (error " + std::to_string(GetLastError()) + ").";
-        VirtualFreeEx(m_process, remote, 0, MEM_RELEASE);
-        return false;
-    }
-    bool finished = WaitForSingleObject(th, 10000) == WAIT_OBJECT_0;
-    DWORD code = 0;
-    GetExitCodeThread(th, &code);
-    CloseHandle(th);
-    if (finished) VirtualFreeEx(m_process, remote, 0, MEM_RELEASE); // else the loader may still read it
-    if (!finished) { error = "The target did not finish loading the DLL (is it frozen or paused in a debugger?)."; return false; }
-    if (!code) { error = "LoadLibrary failed inside the target (blocked by the game, or a missing dependency)."; return false; }
     return true;
 }
 
@@ -420,7 +381,7 @@ void CppHook::ApplyWorker(std::vector<uint64_t> trampolines, std::string source)
     m_block->ready = 0;
     m_block->stop = 0;
     std::string err;
-    if (!Inject(dll, err)) { log += err; finish(); return; }
+    if (!InjectDll(m_process, std::wstring(dll.begin(), dll.end()), 10000, err)) { log += err; finish(); return; }
 
     for (int i = 0; i < 400 && m_block->loadGen == oldGen; i++) Sleep(10);
     if (m_block->loadGen == oldGen)

@@ -155,7 +155,10 @@ void App::DrawStrings()
                     m_strSel = idx;
                     if (ImGui::MenuItem(ICON_COPY "  Copy string")) ImGui::SetClipboardText(e.text.c_str());
                     if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(e.address).c_str());
-                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(e.address);
+                    if (ImGui::MenuItem(ICON_ADD "  Add to address list"))
+                        AddWatch(e.address, e.wide ? ValueType::WString : ValueType::String, (int)e.text.size() + 1);
+                    ImGui::Separator();
+                    DrawAddressTools(e.address, e.wide ? ValueType::WString : ValueType::String, (int)std::min<size_t>(e.text.size(), 8));
                     ImGui::EndPopup();
                 }
                 ImGui::TableNextColumn();
@@ -196,9 +199,8 @@ void App::DrawStrings()
                     if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) StartDecompile(ref.address);
                     if (ImGui::BeginPopupContextItem("##rctx"))
                     {
-                        DrawCodeTools(ref.function ? ref.function : ref.address); // the containing function
-                        if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(ref.address);
-                        if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(ref.address).c_str());
+                        // The instruction that uses the string; Decompile opens the function around it.
+                        DrawCodeTools(ref.address, nullptr, ref.function);
                         ImGui::EndPopup();
                     }
                     ImGui::TableNextColumn();

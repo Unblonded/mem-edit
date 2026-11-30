@@ -1,4 +1,5 @@
 #include "code/detour.h"
+#include "code/disasm.h"
 #include "core/strutil.h"
 
 #include "code/decompiler.h"
@@ -17,9 +18,7 @@ namespace
 bool RelocateStolen(bool x64, uint64_t origAddr, uint64_t caveAddr,
                     std::vector<uint8_t>& bytes, std::string& error)
 {
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(x64);
 
     size_t off = 0;
     while (off < bytes.size())
@@ -126,10 +125,34 @@ void* AllocateNear(void* process, uint64_t anchor, size_t size) { return AllocNe
 
 size_t JumpSize(bool x64) { return x64 ? 14 : 5; }
 
+namespace
+{
+bool Rel32Reaches(uint64_t from, uint64_t to)
+{
+    const int64_t d = (int64_t)to - (int64_t)(from + 5);
+    return d >= INT32_MIN && d <= INT32_MAX;
+}
+
+// The cave for a detour at `entry` (at most `maxSize` bytes) and the size of the jump that reaches
+// it: 5 bytes when it landed within +/-2GB, as AllocNear aims for, else the 14-byte absolute jump.
+// A shorter jump steals fewer instructions, so it is less likely to cover a loop or branch target.
+LPVOID AllocCave(HANDLE h, uint64_t entry, size_t maxSize, bool x64, size_t& jumpSize)
+{
+    LPVOID cave = AllocNear(h, entry, maxSize);
+    if (!cave) cave = VirtualAllocEx(h, nullptr, maxSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    const uint64_t c = (uint64_t)cave;
+    jumpSize = !x64 || (Rel32Reaches(entry, c) && Rel32Reaches(c + maxSize, entry)) ? 5 : JumpSize(true);
+    return cave;
+}
+
+// Most bytes StealLength can return for a jump of JumpSize(true): the jump plus one more instruction.
+constexpr size_t kMaxStolen = 14 + 15;
+} // namespace
+
 std::vector<uint8_t> MakeJump(uint64_t from, uint64_t to, bool x64)
 {
     std::vector<uint8_t> j;
-    if (x64)
+    if (x64 && !Rel32Reaches(from, to))
     {
         // jmp qword ptr [rip+0]; dq <to>   (absolute, clobbers nothing, any range)
         j = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
@@ -147,9 +170,7 @@ std::vector<uint8_t> MakeJump(uint64_t from, uint64_t to, bool x64)
 
 bool DetourManager::StealLength(const Process& proc, uint64_t addr, size_t min, size_t& len, std::string& error)
 {
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, proc.Is64() ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     proc.Is64() ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(proc.Is64());
 
     uint8_t buf[64];
     size_t got = proc.Read(addr, buf, sizeof(buf));
@@ -184,6 +205,33 @@ bool DetourManager::StealLength(const Process& proc, uint64_t addr, size_t min, 
         }
     }
     len = off;
+
+    // A loop that starts inside the patched bytes would jump into the middle of the jump and crash
+    // the target. Look at the code that follows (where a loop's backward branch would be).
+    uint8_t after[512];
+    const size_t n = proc.Read(addr + len, after, sizeof(after));
+    for (size_t o = 0; o < n;)
+    {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, after + o, n - o, &ins, ops))) break;
+        const uint64_t at = addr + len + o;
+        for (int i = 0; i < ins.operand_count_visible; i++)
+        {
+            if (ops[i].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[i].imm.is_relative) continue;
+            ZyanU64 target = 0;
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &ops[i], at, &target))) continue;
+            if (target > addr && target < addr + len)
+            {
+                error = "The code at " + Hex(at) + " jumps to " + Hex(target) + ", inside the " + std::to_string(len) +
+                        " bytes a detour at " + Hex(addr) + " would overwrite (a loop starts there). Hook an "
+                        "instruction a little earlier or later.";
+                return false;
+            }
+        }
+        if (ins.mnemonic == ZYDIS_MNEMONIC_INT3) break; // padding: the function ended
+        o += ins.length;
+    }
     return true;
 }
 
@@ -252,15 +300,20 @@ bool DetourManager::InstallTrampoline(const Process& proc, uint64_t entry, size_
     if (Find(entry)) { error = "This address is already detoured. Remove it first."; return false; }
 
     const bool x64 = proc.Is64();
-    const size_t jsz = JumpSize(x64);
+    // Prefer a cave within +/-2GB of the entry: stolen RIP-relative accesses still reach, and the
+    // entry needs only a 5-byte jump.
+    size_t jsz = 0;
+    LPVOID cave = AllocCave(proc.Handle(), entry, kMaxStolen + userBytes + JumpSize(x64), x64, jsz);
+    if (!cave) { error = "VirtualAllocEx failed (code cave could not be allocated)."; return false; }
+    auto fail = [&]() { VirtualFreeEx(proc.Handle(), cave, 0, MEM_RELEASE); return false; };
     size_t stolen = 0;
-    if (!StealLength(proc, entry, jsz, stolen, error)) return false;
+    if (!StealLength(proc, entry, jsz, stolen, error)) return fail();
 
     std::vector<uint8_t> original(stolen);
     if (!proc.ReadExact(entry, original.data(), original.size()))
     {
         error = "Could not read the original bytes at " + Hex(entry);
-        return false;
+        return fail();
     }
 
     std::vector<uint8_t> relocated = original;
@@ -273,9 +326,7 @@ bool DetourManager::InstallTrampoline(const Process& proc, uint64_t entry, size_
     size_t headLen = stolen;        // bytes that fall through; free region goes right after them
     size_t tailLen = 0;             // trailing unconditional transfer kept after the free region
     {
-        ZydisDecoder ddec;
-        ZydisDecoderInit(&ddec, x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                         x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+        ZydisDecoder ddec = MakeDecoder(x64);
         size_t off = 0, lastOff = 0, lastLen = 0;
         ZydisMnemonic lastM = ZYDIS_MNEMONIC_INVALID;
         while (off < original.size())
@@ -298,15 +349,6 @@ bool DetourManager::InstallTrampoline(const Process& proc, uint64_t entry, size_
 
     size_t jmpBack = fallsThrough ? jsz : 0;
     size_t caveSize = stolen + userBytes + jmpBack;
-    // Prefer a cave within +/-2GB of the entry so stolen RIP-relative accesses still reach.
-    LPVOID cave = AllocNear(proc.Handle(), entry, caveSize);
-    if (!cave)
-        cave = VirtualAllocEx(proc.Handle(), nullptr, caveSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!cave)
-    {
-        error = "VirtualAllocEx failed (code cave could not be allocated).";
-        return false;
-    }
     uint64_t caveAddr = (uint64_t)cave;
 
     // Relocate the stolen bytes against their real position: head stays at the cave start, the
@@ -381,12 +423,9 @@ bool DetourManager::ReplaceInstruction(const Process& proc, uint64_t addr, const
     if (Find(addr)) Remove(proc, addr);
 
     const bool x64 = proc.Is64();
-    const size_t jsz = JumpSize(x64);
 
     // Length of the instruction we're replacing.
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(x64);
     uint8_t cb[32];
     size_t cg = proc.Read(addr, cb, sizeof(cb));
     ZydisDecodedInstruction ci;
@@ -394,21 +433,21 @@ bool DetourManager::ReplaceInstruction(const Process& proc, uint64_t addr, const
     { error = "Could not decode the instruction to replace."; return false; }
     const size_t replLen = ci.length;
 
+    size_t jsz = 0;
+    LPVOID cave = AllocCave(proc.Handle(), addr, newInsn.size() + kMaxStolen + JumpSize(x64), x64, jsz);
+    if (!cave) { error = "Could not allocate a cave for the larger instruction."; return false; }
+    const uint64_t caveAddr = (uint64_t)cave;
+
     // Steal whole instructions to make room for the jump, keep the originals to restore.
     size_t stolen = 0;
-    if (!StealLength(proc, addr, jsz, stolen, error)) return false;
+    if (!StealLength(proc, addr, std::max(jsz, replLen), stolen, error)) { VirtualFreeEx(proc.Handle(), cave, 0, MEM_RELEASE); return false; }
     std::vector<uint8_t> original(stolen);
     if (!proc.ReadExact(addr, original.data(), original.size()))
-    { error = "Could not read the original bytes at " + Hex(addr); return false; }
+    { error = "Could not read the original bytes at " + Hex(addr); VirtualFreeEx(proc.Handle(), cave, 0, MEM_RELEASE); return false; }
 
     // The instructions the jump clobbers after the one we're replacing must still run.
     std::vector<uint8_t> remaining(original.begin() + replLen, original.end());
-
     const size_t caveSize = newInsn.size() + remaining.size() + jsz;
-    LPVOID cave = AllocNear(proc.Handle(), addr, caveSize);
-    if (!cave) cave = VirtualAllocEx(proc.Handle(), nullptr, caveSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!cave) { error = "Could not allocate a cave for the larger instruction."; return false; }
-    const uint64_t caveAddr = (uint64_t)cave;
 
     // cave = [new instruction][remaining stolen instructions][jump back], all RIP-fixed.
     std::vector<uint8_t> n = newInsn;
@@ -453,9 +492,7 @@ bool DetourManager::SetCaveImmediate(const Process& proc, uint64_t entry, uint64
     if (!d || !d->cave) { error = "This entry has no cave."; return false; }
 
     const bool x64 = proc.Is64();
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(x64);
 
     // Locate the first stolen instruction that carries a plain (non-branch) immediate.
     size_t ao = 0, al = 0;
@@ -526,9 +563,7 @@ bool DetourManager::EditCaveCode(const Process& proc, uint64_t addr, const std::
     const size_t editOff = (size_t)(addr - regionStart);
 
     // Length of the instruction currently at the edit point (a lone NOP when writing into padding).
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(x64);
     ZydisDecodedInstruction oldIns;
     size_t oldLen = 1;
     if (ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, region.data() + editOff,
@@ -578,22 +613,26 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
     if (!proc.Is64()) { error = "C++ hooks need a 64-bit target."; return false; }
     if (Find(entry)) { error = "This address is already detoured. Remove it first."; return false; }
 
-    const size_t jsz = JumpSize(true);
+    // 16-byte dispatch: FF 25 02 00 00 00 (jmp [rip+2]), two int3s, then the 8-byte aligned slot.
+    constexpr size_t kDispatch = 16;
+    size_t jsz = 0;
+    LPVOID cave = AllocCave(proc.Handle(), entry, kDispatch + kMaxStolen + JumpSize(true), true, jsz);
+    if (!cave) { error = "VirtualAllocEx failed (code cave could not be allocated)."; return false; }
     size_t stolen = 0;
-    if (!StealLength(proc, entry, jsz, stolen, error)) return false;
+    if (!StealLength(proc, entry, jsz, stolen, error)) { VirtualFreeEx(proc.Handle(), cave, 0, MEM_RELEASE); return false; }
 
     std::vector<uint8_t> original(stolen);
     if (!proc.ReadExact(entry, original.data(), original.size()))
     {
         error = "Could not read the original bytes at " + Hex(entry);
+        VirtualFreeEx(proc.Handle(), cave, 0, MEM_RELEASE);
         return false;
     }
 
     // Does the stolen block end in a jmp/ret? Then it never falls through and needs no jump back.
     bool fallsThrough = true;
     {
-        ZydisDecoder ddec;
-        ZydisDecoderInit(&ddec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+        ZydisDecoder ddec = MakeDecoder(true);
         size_t off = 0;
         ZydisMnemonic lastM = ZYDIS_MNEMONIC_INVALID;
         while (off < original.size())
@@ -608,13 +647,7 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
         fallsThrough = !(lastM == ZYDIS_MNEMONIC_JMP || lastM == ZYDIS_MNEMONIC_RET);
     }
 
-    // 16-byte dispatch: FF 25 02 00 00 00 (jmp [rip+2]), two int3s, then the 8-byte aligned slot.
-    constexpr size_t kDispatch = 16;
     const size_t caveSize = kDispatch + stolen + (fallsThrough ? jsz : 0);
-    LPVOID cave = AllocNear(proc.Handle(), entry, caveSize);
-    if (!cave)
-        cave = VirtualAllocEx(proc.Handle(), nullptr, caveSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!cave) { error = "VirtualAllocEx failed (code cave could not be allocated)."; return false; }
     const uint64_t caveAddr = (uint64_t)cave;
     const uint64_t tramp = caveAddr + kDispatch;
 

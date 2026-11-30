@@ -577,6 +577,15 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                 ImGui::EndMenu();
             }
             if (ImGui::MenuItem(ICON_COPY "  Duplicate")) m_tableOp = { 3, e.id };
+            uint64_t at = 0;
+            if (e.kind == CtKind::Value && m_proc.IsOpen() && EvaluateAddress(m_proc, e.address, at))
+            {
+                ImGui::Separator();
+                if (ImGui::MenuItem(ICON_ADD "  Add to address list")) AddWatch(at, e.type, e.length);
+                DrawAddressTools(at, e.type, (int)EntrySize(e));
+                if (IsCodeAddress(at)) DrawCodeTools(at);
+                ImGui::Separator();
+            }
             if (ImGui::MenuItem("Move up")) m_tableOp = { 1, e.id };
             if (ImGui::MenuItem("Move down")) m_tableOp = { 2, e.id };
             ImGui::Separator();

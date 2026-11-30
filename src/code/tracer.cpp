@@ -1,4 +1,5 @@
 #include "code/tracer.h"
+#include "code/disasm.h"
 #include "core/values.h"
 
 #include <Zydis/Zydis.h>
@@ -23,41 +24,130 @@ const char* TraceRegName(int i, bool is64)
     return i < 8 ? r32[i] : "?";
 }
 
-int AccessTracer::Add(DWORD pid, bool is64, uint64_t address, int size, TraceKind kind, std::string& error)
-{
-    // A different process (or a stopped session) needs a fresh debugger thread.
-    if (m_thread.joinable() && (!m_running || pid != m_pid)) Shutdown();
+// ---------------------------------------------------------------------------
+// Shared slot bookkeeping.
 
-    int slot = -1;
+int SlotTracer::ClaimSlot(uint64_t address, int size, TraceKind kind, std::string& error)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (int i = 0; i < kSlots; i++)
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        for (int i = 0; i < kSlots; i++)
-        {
-            if (!m_slots[i].used)
-            {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0)
-        {
-            error = "All 4 hardware breakpoints are in use. Close a trace window first.";
-            return -1;
-        }
+        if (m_slots[i].used) continue;
         // Hardware watchpoints must be 1, 2, 4 or 8 bytes and naturally aligned (execute: length 1).
         int len = 8;
         while (len > 1 && (len > size || address % len != 0)) len /= 2;
         if (kind == TraceKind::Instruction) len = 1;
-        Slot& s = m_slots[slot];
-        s = Slot{};
-        s.used = true;
-        s.address = address;
-        s.size = len;
-        s.kind = kind;
+        m_slots[i] = Slot{};
+        m_slots[i].used = true;
+        m_slots[i].address = address;
+        m_slots[i].size = len;
+        m_slots[i].kind = kind;
         m_error.clear();
+        return i;
     }
-    m_dirty = true;
+    error = "All 4 hardware breakpoints are in use. Close a trace window first.";
+    return -1;
+}
 
+bool SlotTracer::ReleaseSlot(int slot)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_slots[slot] = Slot{};
+    for (const auto& s : m_slots)
+        if (s.used) return true;
+    return false;
+}
+
+void SlotTracer::ClearSlots()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& s : m_slots) s = Slot{};
+}
+
+void SlotTracer::Clear(int slot)
+{
+    if (slot < 0 || slot >= kSlots) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_slots[slot].hits.clear();
+}
+
+std::vector<TraceHit> SlotTracer::Hits(int slot) const
+{
+    std::vector<TraceHit> out;
+    if (slot < 0 || slot >= kSlots) return out;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& [key, h] : m_slots[slot].hits) out.push_back(h);
+    std::sort(out.begin(), out.end(), [](const TraceHit& a, const TraceHit& b) { return a.address < b.address; });
+    return out;
+}
+
+std::string SlotTracer::Error() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_error;
+}
+
+bool SlotTracer::IsInstructionSlot(int slot) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_slots[slot].used && m_slots[slot].kind == TraceKind::Instruction;
+}
+
+void SlotTracer::RecordHit(int slot, HANDLE process, const TraceRegs& regs, bool ipIsStart)
+{
+    uint64_t watched;
+    int size;
+    bool instruction;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        Slot& s = m_slots[slot];
+        if (!s.used) return;
+        instruction = s.kind == TraceKind::Instruction;
+        if (!instruction)
+        {
+            auto it = s.hits.find(regs.ip);
+            if (it != s.hits.end())
+            {
+                it->second.count++;
+                it->second.regs = regs;
+                return;
+            }
+        }
+        watched = s.address;
+        size = s.size;
+    }
+    // Disassemble outside the lock (it reads the target's memory).
+    std::vector<TraceHit> found;
+    if (instruction) found = DecodeInstructionTargets(process, m_is64, regs);
+    else
+    {
+        found.push_back(DecodeTraceHit(process, m_is64, regs.ip, regs, watched, size, ipIsStart));
+        found.back().count = 1;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    Slot& s = m_slots[slot];
+    if (!s.used) return;
+    for (TraceHit& h : found)
+    {
+        const uint64_t key = instruction ? h.address : regs.ip;
+        auto it = s.hits.find(key);
+        if (it == s.hits.end()) { s.hits.emplace(key, std::move(h)); continue; }
+        it->second.count++;
+        it->second.regs = h.regs;
+        it->second.dataWrite |= h.dataWrite;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows-debugger backend.
+
+int AccessTracer::Add(DWORD pid, bool is64, uint64_t address, int size, TraceKind kind, std::string& error)
+{
+    // A different process (or a stopped session) needs a fresh debugger thread.
+    if (m_thread.joinable() && (!m_running || pid != m_pid)) Shutdown();
+    const int slot = ClaimSlot(address, size, kind, error);
+    if (slot < 0) return -1;
+    m_dirty = true;
     if (!m_thread.joinable())
     {
         m_pid = pid;
@@ -72,37 +162,9 @@ int AccessTracer::Add(DWORD pid, bool is64, uint64_t address, int size, TraceKin
 void AccessTracer::Remove(int slot)
 {
     if (slot < 0 || slot >= kSlots) return;
-    bool any = false;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_slots[slot] = Slot{};
-        for (const auto& s : m_slots) any |= s.used;
-    }
+    const bool any = ReleaseSlot(slot);
     m_dirty = true;
     if (!any) Shutdown(); // detach once nothing is being watched
-}
-
-void AccessTracer::Clear(int slot)
-{
-    if (slot < 0 || slot >= kSlots) return;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_slots[slot].hits.clear();
-}
-
-std::vector<TraceHit> AccessTracer::Hits(int slot) const
-{
-    std::vector<TraceHit> out;
-    if (slot < 0 || slot >= kSlots) return out;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto& [ip, h] : m_slots[slot].hits) out.push_back(h);
-    std::sort(out.begin(), out.end(), [](const TraceHit& a, const TraceHit& b) { return a.address < b.address; });
-    return out;
-}
-
-std::string AccessTracer::Error() const
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_error;
 }
 
 void AccessTracer::Shutdown()
@@ -110,8 +172,7 @@ void AccessTracer::Shutdown()
     m_stop = true;
     if (m_thread.joinable()) m_thread.join();
     m_running = false;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& s : m_slots) s = Slot{};
+    ClearSlots();
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +219,21 @@ void AccessTracer::ApplyAll(bool suspend)
     }
 }
 
+namespace
+{
+void FillRegContext(ZydisRegisterContext& rc, const TraceRegs& regs)
+{
+    for (int i = 0; i < 16; i++)
+    {
+        rc.values[ZYDIS_REGISTER_RAX + i] = regs.gp[i];
+        if (i < 8) rc.values[ZYDIS_REGISTER_EAX + i] = regs.gp[i] & 0xFFFFFFFF;
+        else rc.values[ZYDIS_REGISTER_R8D + (i - 8)] = regs.gp[i] & 0xFFFFFFFF;
+    }
+    rc.values[ZYDIS_REGISTER_RIP] = regs.ip;
+    rc.values[ZYDIS_REGISTER_EIP] = regs.ip & 0xFFFFFFFF;
+}
+} // namespace
+
 TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const TraceRegs& regs,
                         uint64_t watched, int watchedSize, bool ipIsStart)
 {
@@ -171,24 +247,16 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
         SIZE_T g = 0;
         ReadProcessMemory(process, (LPCVOID)ipAfter, ib, sizeof(ib), &g);
         hit.address = ipAfter;
-        ZydisDecoder d2;
-        if (is64) ZydisDecoderInit(&d2, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-        else ZydisDecoderInit(&d2, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+        ZydisDecoder d2 = MakeDecoder(is64);
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         if (g > 0 && ZYAN_SUCCESS(ZydisDecoderDecodeFull(&d2, ib, g, &ins, ops)))
         {
             hit.length = ins.length;
             hit.bytes.assign(ib, ib + ins.length);
-            ZydisFormatter fmt;
-            ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-            ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
-            char text[256];
-            if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible, text,
-                                                             sizeof(text), hit.address, nullptr)))
-                hit.text = text;
-            else
-                hit.text = BytesToHex(hit.bytes.data(), hit.bytes.size());
+            ZydisFormatter fmt = MakeFormatter();
+            hit.text = FormatInsn(fmt, ins, ops, hit.address);
+            if (hit.text.empty()) hit.text = BytesToHex(hit.bytes.data(), hit.bytes.size());
         }
         else
             hit.text = "(could not decode)";
@@ -217,17 +285,10 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
         span = got;
     }
 
-    ZydisDecoder dec;
-    if (is64) ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-    else ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(is64);
 
     ZydisRegisterContext rc{};
-    for (int i = 0; i < 16; i++)
-    {
-        rc.values[ZYDIS_REGISTER_RAX + i] = regs.gp[i];
-        if (i < 8) rc.values[ZYDIS_REGISTER_EAX + i] = regs.gp[i] & 0xFFFFFFFF;
-        else rc.values[ZYDIS_REGISTER_R8D + (i - 8)] = regs.gp[i] & 0xFFFFFFFF;
-    }
+    FillRegContext(rc, regs);
 
     int bestScore = -1, bestLen = 0;
     ZydisDecodedInstruction best{};
@@ -269,32 +330,11 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
     hit.length = bestLen;
     hit.bytes.assign(buf + span - bestLen, buf + span);
 
-    ZydisFormatter fmt;
-    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
-    char text[256];
-    if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &best, bestOps, best.operand_count_visible, text,
-                                                     sizeof(text), hit.address, nullptr)))
-        hit.text = text;
-    else
-        hit.text = BytesToHex(hit.bytes.data(), hit.bytes.size());
+    ZydisFormatter fmt = MakeFormatter();
+    hit.text = FormatInsn(fmt, best, bestOps, hit.address);
+    if (hit.text.empty()) hit.text = BytesToHex(hit.bytes.data(), hit.bytes.size());
     return hit;
 }
-
-namespace
-{
-void FillRegContext(ZydisRegisterContext& rc, const TraceRegs& regs)
-{
-    for (int i = 0; i < 16; i++)
-    {
-        rc.values[ZYDIS_REGISTER_RAX + i] = regs.gp[i];
-        if (i < 8) rc.values[ZYDIS_REGISTER_EAX + i] = regs.gp[i] & 0xFFFFFFFF;
-        else rc.values[ZYDIS_REGISTER_R8D + (i - 8)] = regs.gp[i] & 0xFFFFFFFF;
-    }
-    rc.values[ZYDIS_REGISTER_RIP] = regs.ip;
-    rc.values[ZYDIS_REGISTER_EIP] = regs.ip & 0xFFFFFFFF;
-}
-} // namespace
 
 std::vector<TraceHit> DecodeInstructionTargets(HANDLE process, bool is64, const TraceRegs& regs)
 {
@@ -303,29 +343,38 @@ std::vector<TraceHit> DecodeInstructionTargets(HANDLE process, bool is64, const 
     SIZE_T got = 0;
     for (size_t k = sizeof(ib); k > 0 && !got; k--) // shorter reads at the end of a readable page
         if (!ReadProcessMemory(process, (LPCVOID)regs.ip, ib, k, &got)) got = 0;
-    ZydisDecoder dec;
-    if (is64) ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-    else ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(is64);
     ZydisDecodedInstruction ins;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
     if (!got || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, ib, got, &ins, ops))) return out;
 
-    ZydisFormatter fmt;
-    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
-    char text[256];
-    std::string insText = ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible, text,
-                                                                         sizeof(text), regs.ip, nullptr))
-                              ? std::string(text)
-                              : BytesToHex(ib, ins.length);
+    ZydisFormatter fmt = MakeFormatter();
+    std::string insText = FormatInsn(fmt, ins, ops, regs.ip);
+    if (insText.empty()) insText = BytesToHex(ib, ins.length);
     ZydisRegisterContext rc{};
     FillRegContext(rc, regs);
-    // All operands, hidden ones too (movs / stos use rsi / rdi without naming them); lea only
-    // computes an address (AGEN), it doesn't touch memory.
+    // The operands the instruction names, plus the hidden ones of string instructions (movs / stos
+    // use rsi / rdi without naming them). Other hidden operands are the stack slots of push / pop /
+    // call, which would fill the list with noise. lea only computes an address (AGEN). fs: / gs:
+    // operands are relative to a thread block whose base isn't in the registers, so they can't be
+    // placed.
+    const bool stringOp = (ins.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE)) ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_MOVSB || ins.mnemonic == ZYDIS_MNEMONIC_MOVSW ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_MOVSD || ins.mnemonic == ZYDIS_MNEMONIC_MOVSQ ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_STOSB || ins.mnemonic == ZYDIS_MNEMONIC_STOSW ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_STOSD || ins.mnemonic == ZYDIS_MNEMONIC_STOSQ ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_LODSB || ins.mnemonic == ZYDIS_MNEMONIC_LODSW ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_LODSD || ins.mnemonic == ZYDIS_MNEMONIC_LODSQ ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_CMPSB || ins.mnemonic == ZYDIS_MNEMONIC_CMPSW ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_CMPSD || ins.mnemonic == ZYDIS_MNEMONIC_CMPSQ ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_SCASB || ins.mnemonic == ZYDIS_MNEMONIC_SCASW ||
+                          ins.mnemonic == ZYDIS_MNEMONIC_SCASD || ins.mnemonic == ZYDIS_MNEMONIC_SCASQ;
     for (int o = 0; o < ins.operand_count; o++)
     {
         const ZydisDecodedOperand& op = ops[o];
         if (op.type != ZYDIS_OPERAND_TYPE_MEMORY || op.mem.type != ZYDIS_MEMOP_TYPE_MEM) continue;
+        if (op.visibility != ZYDIS_OPERAND_VISIBILITY_EXPLICIT && !stringOp) continue;
+        if (op.mem.segment == ZYDIS_REGISTER_FS || op.mem.segment == ZYDIS_REGISTER_GS) continue;
         ZyanU64 ea = 0;
         if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&ins, &op, regs.ip, &rc, &ea))) continue;
         if (!is64) ea &= 0xFFFFFFFF;
@@ -341,50 +390,6 @@ std::vector<TraceHit> DecodeInstructionTargets(HANDLE process, bool is64, const 
         out.push_back(std::move(h));
     }
     return out;
-}
-
-void MergeInstructionTargets(std::map<uint64_t, TraceHit>& hits, std::vector<TraceHit>&& found)
-{
-    for (TraceHit& h : found)
-    {
-        auto it = hits.find(h.address);
-        if (it == hits.end()) { hits.emplace(h.address, std::move(h)); continue; }
-        it->second.count++;
-        it->second.regs = h.regs;
-        it->second.dataWrite |= h.dataWrite;
-    }
-}
-
-void AccessTracer::RecordInstruction(int slot, const TraceRegs& regs)
-{
-    std::vector<TraceHit> found = DecodeInstructionTargets(m_process, m_is64, regs); // outside the lock
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_slots[slot].used) MergeInstructionTargets(m_slots[slot].hits, std::move(found));
-}
-
-void AccessTracer::Record(int slot, const TraceRegs& regs)
-{
-    uint64_t watched;
-    int size;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        Slot& s = m_slots[slot];
-        if (!s.used) return;
-        auto it = s.hits.find(regs.ip);
-        if (it != s.hits.end())
-        {
-            it->second.count++;
-            it->second.regs = regs;
-            return;
-        }
-        watched = s.address;
-        size = s.size;
-    }
-    // First time this instruction fires: disassemble outside the lock.
-    TraceHit hit = DecodeTraceHit(m_process, m_is64, regs.ip, regs, watched, size);
-    hit.count = 1;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_slots[slot].used) m_slots[slot].hits.emplace(regs.ip, std::move(hit));
 }
 
 bool AccessTracer::HandleSingleStep(HANDLE thread)
@@ -422,13 +427,8 @@ bool AccessTracer::HandleSingleStep(HANDLE thread)
     for (int i = 0; i < kSlots; i++)
     {
         if (!(bits & (1ull << i))) continue;
-        bool isInstruction;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            isInstruction = m_slots[i].used && m_slots[i].kind == TraceKind::Instruction;
-        }
-        if (isInstruction) { RecordInstruction(i, r); execute = true; }
-        else Record(i, r);
+        execute |= IsInstructionSlot(i);
+        RecordHit(i, m_process, r, IsInstructionSlot(i));
     }
 
     // An execute breakpoint fires *before* the instruction and would fire again forever: the resume

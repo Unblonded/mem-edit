@@ -85,7 +85,41 @@ bool InjectDll(void* process, const std::wstring& dll, unsigned waitMs, std::str
     GetExitCodeThread(th, &code);
     CloseHandle(th);
     if (finished) VirtualFreeEx(proc, remote, 0, MEM_RELEASE); // else the loader may still read it
-    if (!finished) { error = "The target did not finish loading the agent (frozen, or paused in a debugger?)."; return false; }
-    if (!code) { error = "LoadLibrary failed inside the target (blocked by the game, or anti-cheat?)."; return false; }
+    if (!finished) { error = "The target did not finish loading the DLL (frozen, or paused in a debugger?)."; return false; }
+    if (!code) { error = "LoadLibrary failed inside the target (blocked by the game or anti-cheat, or a missing dependency)."; return false; }
     return true;
+}
+
+void* OpenForInjection(unsigned long pid, std::string& error)
+{
+    HANDLE h = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
+                               PROCESS_VM_READ | SYNCHRONIZE,
+                           FALSE, pid);
+    if (!h) error = "Could not open the target (error " + std::to_string(GetLastError()) + ").";
+    return h;
+}
+
+void* MapSharedBlock(const wchar_t* name, size_t size, void*& mapping, bool& created, std::string& error)
+{
+    created = false;
+    HANDLE map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+    if (!map)
+    {
+        map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD)((uint64_t)size >> 32),
+                                 (DWORD)(size & 0xFFFFFFFF), name);
+        created = map && GetLastError() != ERROR_ALREADY_EXISTS;
+    }
+    if (!map) { error = "Could not create the shared block."; return nullptr; }
+    void* view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    if (!view) { CloseHandle(map); error = "Could not map the shared block."; return nullptr; }
+    mapping = map;
+    return view;
+}
+
+std::string ResourceText(int resourceId)
+{
+    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(resourceId), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
+    HGLOBAL h = res ? LoadResource(nullptr, res) : nullptr;
+    const char* data = h ? (const char*)LockResource(h) : nullptr;
+    return data ? std::string(data, SizeofResource(nullptr, res)) : std::string();
 }

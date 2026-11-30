@@ -322,8 +322,6 @@ void App::DrawUnity()
                     if (m.address && ImGui::BeginPopupContextItem("##mctx"))
                     {
                         DrawCodeTools(m.address);
-                        if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(m.address);
-                        if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(AddrText(m.address).c_str());
                         ImGui::EndPopup();
                     }
                     ImGui::TableNextColumn();

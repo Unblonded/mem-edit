@@ -255,7 +255,11 @@ private:
     // Data: browse, dissect, graph, pointer scan, find what writes / accesses (size > 0).
     void DrawAddressTools(uint64_t address, ValueType type, int size, bool browse = true);
     // Code: decompile, hook with C++, make AOB signature.
-    void DrawCodeTools(uint64_t address);
+    // Every right-click menu on an instruction: trace, explain, decompile, signature, hooks and
+    // detours, show, copy. Draws nothing unless `address` is code. `function`: what Decompile opens
+    // (default: the address itself); inMemoryView leaves out what that view's own menu already has.
+    void DrawCodeTools(uint64_t address, const char* text = nullptr, uint64_t function = 0, bool inMemoryView = false);
+    bool IsCodeAddress(uint64_t address) const;
     void BrowseMemory(uint64_t address); // Memory View bytes at `address`, shown and focused
     void ShowDisasm(uint64_t address);   // Memory View disassembly at `address`, shown and focused
     void OpenWindow(bool& show, const char* window); // open + focus a tool window

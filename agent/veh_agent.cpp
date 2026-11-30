@@ -73,10 +73,24 @@ static void ArmThreadDR(HANDLE th)
     SetThreadContext(th, &ctx);
 }
 
-static void ArmAllThreads()
+// Threads already armed with the current config, so the periodic rescan only touches new ones
+// (suspending every thread of a game several times a second makes it stutter).
+static DWORD g_armed[4096];
+static int g_armedCount = 0;
+
+static bool WasArmed(DWORD tid)
+{
+    for (int i = 0; i < g_armedCount; i++)
+        if (g_armed[i] == tid) return true;
+    return false;
+}
+
+// newOnly: just threads that appeared since the last full arm (the config is unchanged).
+static void ArmAllThreads(bool newOnly = false)
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
+    if (!newOnly) g_armedCount = 0;
     DWORD pid = GetCurrentProcessId();
     THREADENTRY32 te{ sizeof(te) };
     if (Thread32First(snap, &te))
@@ -84,6 +98,8 @@ static void ArmAllThreads()
         do
         {
             if (te.th32OwnerProcessID != pid || te.th32ThreadID == g_agentTid) continue;
+            if (newOnly && WasArmed(te.th32ThreadID)) continue;
+            if (g_armedCount < (int)(sizeof(g_armed) / sizeof(g_armed[0]))) g_armed[g_armedCount++] = te.th32ThreadID;
             HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE,
                                    te.th32ThreadID);
             if (!th) continue;
@@ -300,7 +316,9 @@ static DWORD WINAPI AgentMain(LPVOID)
         }
         else if (g_mode == 0 && ++sinceRescan >= 12) // ~250ms: catch new threads (hardware mode only)
         {
-            ArmAllThreads();
+            // New threads every time; everything every ~5 s, in case a thread id was reused.
+            static int rescans = 0;
+            ArmAllThreads(++rescans % 20 != 0);
             sinceRescan = 0;
         }
         Sleep(20);

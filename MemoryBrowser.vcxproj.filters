@@ -67,7 +67,7 @@
     <ClInclude Include="src\code\detour.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\cpphook.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\cpphook_ipc.h"><Filter>src\code</Filter></ClInclude>
-    <ClInclude Include="src\code\cpphook_embedded.h"><Filter>src\code</Filter></ClInclude>
+    <ClInclude Include="src\code\disasm.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\memhook.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\opcodes.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\asmline.h"><Filter>src\code</Filter></ClInclude>

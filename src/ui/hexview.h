@@ -25,9 +25,7 @@ public:
     std::function<void(uint64_t, int, TraceKind)> onFindAccess;
     std::function<void()> onRequestAttach; // the empty state's "Attach to process" button
     std::function<void(uint64_t, int)> drawToolsMenu; // data right-click items (dissect, graph, trace, ...)
-    std::function<void(uint64_t)> drawCodeMenu;       // code right-click items (decompile, hook, signature)
-    std::function<void(uint64_t)> drawDetourMenu;  // draws the Detour items into the right-click menu
-    std::function<void(const std::string&)> onExplain; // "Explain this instruction" (its text)
+    std::function<void(uint64_t, const char*)> drawCodeMenu;       // code right-click items (trace, decompile, hooks, detours...)
     // Install a larger assembled instruction via a trampoline cave (returns false + a reason on
     // failure, a short status on success). Set by the host; when unset, growth overwrites in place.
     std::function<bool(uint64_t, const std::vector<uint8_t>&, std::string&)> onAssembleHook;

@@ -61,7 +61,6 @@ public:
 private:
     void ApplyWorker(std::vector<uint64_t> trampolines, std::string source);
     bool Compile(const std::string& source, std::string& dllPath, std::string& log);
-    bool Inject(const std::string& dll, std::string& error);
     bool FindCompiler(std::string& vcvars, bool wait = false) const; // wait: worker threads only
     bool EnsureEnv(std::string& error) const; // cache the toolchain env + cl.exe path (once)
 

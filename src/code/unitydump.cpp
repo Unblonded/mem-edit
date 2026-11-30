@@ -188,10 +188,8 @@ bool UnityDumper::Connect(DWORD pid, std::string& error)
 {
     if (m_block && m_pid == pid) return true;
     Disconnect();
-    HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
-                                  PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE,
-                              FALSE, pid);
-    if (!proc) { error = "Could not open the game (error " + std::to_string(GetLastError()) + ")."; return false; }
+    HANDLE proc = OpenForInjection(pid, error);
+    if (!proc) return false;
     BOOL wow = FALSE;
     IsWow64Process(proc, &wow);
     if (wow)
@@ -204,15 +202,9 @@ bool UnityDumper::Connect(DWORD pid, std::string& error)
     wchar_t name[64];
     MappingName(pid, name, 64);
     bool created = false;
-    HANDLE map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
-    if (!map)
-    {
-        map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Block), name);
-        created = map && GetLastError() != ERROR_ALREADY_EXISTS;
-    }
-    if (!map) { CloseHandle(proc); error = "Could not create the shared block."; return false; }
-    auto* b = (Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block));
-    if (!b) { CloseHandle(map); CloseHandle(proc); error = "Could not map the shared block."; return false; }
+    void* map = nullptr;
+    auto* b = (Block*)MapSharedBlock(name, sizeof(Block), map, created, error);
+    if (!b) { CloseHandle(proc); return false; }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_process = proc;

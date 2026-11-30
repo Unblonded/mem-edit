@@ -1,4 +1,5 @@
 #include "code/decompiler.h"
+#include "code/disasm.h"
 #include "core/strutil.h"
 
 #include <Zydis/Zydis.h>
@@ -191,9 +192,8 @@ public:
     Lifter(const Process& proc, bool x64) : m_proc(proc), m_x64(x64)
     {
         m_mode = x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
-        ZydisDecoderInit(&m_dec, m_mode, x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
-        ZydisFormatterInit(&m_fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-        ZydisFormatterSetProperty(&m_fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
+        m_dec = MakeDecoder(x64);
+        m_fmt = MakeFormatter();
     }
 
     bool Run(uint64_t address, std::string& out, std::string& error);
@@ -281,10 +281,7 @@ bool Lifter::Decode(uint64_t address, Insn& out)
     if (got == 0) return false;
     if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&m_dec, buf, got, &out.ins, out.ops))) return false;
     out.address = address;
-    char text[256];
-    if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&m_fmt, &out.ins, out.ops, out.ins.operand_count_visible, text,
-                                                     sizeof(text), address, nullptr)))
-        out.text = text;
+    out.text = FormatInsn(m_fmt, out.ins, out.ops, address);
     return true;
 }
 
@@ -1028,14 +1025,6 @@ bool DecompileFunction(const Process& proc, uint64_t address, std::string& out, 
 
 namespace
 {
-ZydisDecoder MakeDecoder(bool x64)
-{
-    ZydisDecoder dec{};
-    ZydisDecoderInit(&dec, x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
-    return dec;
-}
-
 // Operand that a patch may change: an immediate that is not a relative branch target.
 int PatchableOperand(const ZydisDecodedInstruction& ins, const ZydisDecodedOperand* ops)
 {
@@ -1059,8 +1048,7 @@ bool DisassembleFunction(const Process& proc, uint64_t address, std::vector<Inst
 
     ZydisDecoder dec = MakeDecoder(proc.Is64());
     ZydisFormatter fmt{};
-    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
+    fmt = MakeFormatter();
 
     out.clear();
     while (out.size() < kMaxRows && (!bounded || a < end))
@@ -1074,10 +1062,7 @@ bool DisassembleFunction(const Process& proc, uint64_t address, std::vector<Inst
         InstructionRow row;
         row.address = a;
         row.bytes.assign(buf, buf + ins.length);
-        char text[256];
-        if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible, text,
-                                                         sizeof(text), a, nullptr)))
-            row.text = text;
+        row.text = FormatInsn(fmt, ins, ops, a);
         int imm = PatchableOperand(ins, ops);
         if (imm >= 0)
         {
@@ -1107,8 +1092,7 @@ void DisassembleBytes(const std::vector<uint8_t>& bytes, uint64_t base, bool x64
     out.clear();
     ZydisDecoder dec = MakeDecoder(x64);
     ZydisFormatter fmt{};
-    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
+    fmt = MakeFormatter();
 
     size_t off = 0;
     while (off < bytes.size())
@@ -1120,10 +1104,7 @@ void DisassembleBytes(const std::vector<uint8_t>& bytes, uint64_t base, bool x64
         InstructionRow row;
         row.address = base + off;
         row.bytes.assign(bytes.begin() + off, bytes.begin() + off + ins.length);
-        char text[256];
-        if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible, text,
-                                                         sizeof(text), base + off, nullptr)))
-            row.text = text;
+        row.text = FormatInsn(fmt, ins, ops, base + off);
         out.push_back(row);
         off += ins.length;
     }

@@ -1,4 +1,5 @@
 #include "ui/hexview.h"
+#include "code/disasm.h"
 
 #include "code/decompiler.h"
 #include "ui/glass.h"
@@ -479,9 +480,7 @@ void HexView::DrawBytes(Process& proc)
 uint64_t HexView::PrevInstr(Process& proc, uint64_t addr)
 {
     // Find the instruction start closest below `addr` whose length lands exactly on it.
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, proc.Is64() ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     proc.Is64() ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisDecoder dec = MakeDecoder(proc.Is64());
     for (int back = 1; back <= 15; back++)
     {
         if (addr < (uint64_t)back) break;
@@ -501,12 +500,8 @@ void HexView::DrawDisasm(Process& proc)
     ImGuiIO& io = ImGui::GetIO();
 
     // --- Assembler bar: assemble one or more instructions at the cursor ---------------------
-    ZydisDecoder asmDec;
-    ZydisDecoderInit(&asmDec, proc.Is64() ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     proc.Is64() ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
-    ZydisFormatter asmFmt;
-    ZydisFormatterInit(&asmFmt, ZYDIS_FORMATTER_STYLE_INTEL);
-    ZydisFormatterSetProperty(&asmFmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
+    ZydisDecoder asmDec = MakeDecoder(proc.Is64());
+    ZydisFormatter asmFmt = MakeFormatter();
     struct Decoded
     {
         bool ok = false;
@@ -810,12 +805,8 @@ void HexView::DrawDisasm(Process& proc)
     // Note: the view scrolls freely with the wheel; the arrow-key handlers below keep the
     // cursor on screen when you navigate, so m_top is deliberately not pinned to the cursor.
 
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, proc.Is64() ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     proc.Is64() ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
-    ZydisFormatter fmt;
-    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
+    ZydisDecoder dec = MakeDecoder(proc.Is64());
+    ZydisFormatter fmt = MakeFormatter();
 
     uint64_t a = m_top;
     size_t firstLen = 1;
@@ -867,9 +858,7 @@ void HexView::DrawDisasm(Process& proc)
             if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(ToHex(a).c_str());
             if (ImGui::MenuItem("Copy as module+offset")) ImGui::SetClipboardText(proc.Symbolize(a).c_str());
             ImGui::Separator();
-            if (onExplain && ok && ImGui::MenuItem("Explain this instruction")) onExplain(text);
-            if (drawCodeMenu) drawCodeMenu(a);
-            if (drawDetourMenu) drawDetourMenu(a);
+            if (drawCodeMenu) drawCodeMenu(a, ok ? text : nullptr);
             if (onFindAccess)
             {
                 int sz = std::min((int)len, 8);
@@ -979,8 +968,7 @@ void HexView::DrawContextMenu(Process& proc)
         ImGui::EndMenu();
     }
     if (drawToolsMenu) drawToolsMenu(a, (int)std::min<size_t>(n, 8));
-    if (drawCodeMenu) drawCodeMenu(a);
-    if (drawDetourMenu) drawDetourMenu(a);
+    if (drawCodeMenu) drawCodeMenu(a, nullptr);
     if (ImGui::BeginMenu("Fill selection"))
     {
         auto fill = [&](uint8_t v) {

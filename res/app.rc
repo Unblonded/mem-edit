@@ -4,7 +4,7 @@
 
 // The VEH debugger's agent DLL, so a release is a single exe (see VehTracer::InjectAgent). The
 // build puts veh_agent.dll in the output folder first and passes that folder to rc as an include path.
-// ID 101, type RCDATA (10): keep in sync with kAgentResource in vehtracer.cpp.
+// ID 101, type RCDATA (10), as used in vehtracer.cpp.
 101 RCDATA "veh_agent.dll"
 
 // The Unity class dumper's agent (UnityDumper in src/code/unitydump.cpp), same arrangement.
@@ -12,3 +12,7 @@
 
 // The monospace font (hex, code, addresses): Monaspace Argon, SIL Open Font License (OFL-Monaspace.txt).
 103 RCDATA "MonaspaceArgonFrozen-Regular.ttf"
+
+// The headers a C++ hook's code includes (CppHook writes them next to it before compiling).
+104 RCDATA "../src/code/cpphook_ipc.h"
+105 RCDATA "../src/code/memhook.h"

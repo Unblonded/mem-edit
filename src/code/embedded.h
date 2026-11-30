@@ -10,3 +10,14 @@ bool EmbeddedDllPath(int resourceId, const wchar_t* besideExe, const wchar_t* st
 
 // Loads `dll` into the target with CreateRemoteThread(LoadLibraryW). Waits up to `waitMs`.
 bool InjectDll(void* process, const std::wstring& dll, unsigned waitMs, std::string& error);
+
+// Opens the target with what injecting and talking to an agent needs (thread creation, memory,
+// SYNCHRONIZE). nullptr with `error` set on failure.
+void* OpenForInjection(unsigned long pid, std::string& error);
+
+// Opens the named shared block an agent and x90 talk through, creating it when it doesn't exist yet
+// (`created`: a new block, zero-filled). Returns the mapped view, or nullptr with `error` set.
+void* MapSharedBlock(const wchar_t* name, size_t size, void*& mapping, bool& created, std::string& error);
+
+// Text embedded in x90.exe as an RCDATA resource (res/app.rc), "" if missing.
+std::string ResourceText(int resourceId);

@@ -1,4 +1,5 @@
 #include "scan/aobscan.h"
+#include "code/disasm.h"
 #include "core/parallel.h"
 
 #include <Zydis/Zydis.h>
@@ -145,13 +146,6 @@ void Search(const Process& proc, const AobPattern& p, const AobScanOptions& o, s
     if (out.size() > limit) out.resize(limit);
 }
 
-ZydisDecoder MakeDecoder(bool x64)
-{
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, x64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                     x64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
-    return dec;
-}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -401,12 +395,8 @@ AobInsn AobDecode(const Process& proc, uint64_t address)
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
     if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, buf, got, &ins, ops))) return r;
 
-    ZydisFormatter fmt;
-    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
-    char text[256];
-    if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible, text, sizeof(text), address,
-                                                     nullptr)))
-        r.text = text;
+    ZydisFormatter fmt = MakeFormatter(false);
+    r.text = FormatInsn(fmt, ins, ops, address);
     r.ok = true;
     r.length = ins.length;
     for (int i = 0; i < ins.operand_count_visible && !r.hasTarget; i++)
