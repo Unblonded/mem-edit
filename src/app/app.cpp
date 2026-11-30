@@ -499,25 +499,6 @@ void App::DrawMenuBar()
         tool(m_showSpeed, kWinSpeed);
         tool(m_showHotkeys, kWinHotkeys);
         tool(m_showCalc, kWinCalc);
-        ImGui::SeparatorText("Debug");
-        ImGui::BeginDisabled(!m_proc.IsOpen());
-        ImGui::TextDisabled("What addresses does an instruction access?");
-        ImGui::SetNextItemWidth(Px(200));
-        const bool go = ImGui::InputTextWithHint("##traceins", "game.exe+1A2B30", m_traceInsExpr, sizeof(m_traceInsExpr),
-                                                 ImGuiInputTextFlags_EnterReturnsTrue);
-        ImGui::SameLine();
-        if ((ImGui::Button("Trace") || go) && m_traceInsExpr[0])
-        {
-            uint64_t a = 0;
-            std::string err;
-            if (EvaluateAddress(m_proc, m_traceInsExpr, a, &err))
-            {
-                StartTrace(a, 1, TraceKind::Instruction);
-                ImGui::CloseCurrentPopup();
-            }
-            else Log("Trace: " + err);
-        }
-        ImGui::EndDisabled();
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Debugger"))

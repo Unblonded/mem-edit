@@ -98,7 +98,6 @@ private:
     void DrawTraceWindows();
     void StartTrace(uint64_t address, int size, TraceKind kind);
     void DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits); // one Instruction tab's body
-    char m_traceInsExpr[128] = {}; // Tools menu: instruction to trace
     bool m_ptrUseLastOff = false;  // pointer scan: last offset known
     char m_ptrLastOff[24] = "0";
     void DrawDecompile();
