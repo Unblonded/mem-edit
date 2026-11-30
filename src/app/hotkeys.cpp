@@ -22,7 +22,7 @@ const char* const kActionNames[] = { "Toggle freeze", "Set value", "Toggle code 
 
 bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
-std::string KeyName(int vk)
+std::string DisplayKeyName(int vk)
 {
     switch (vk)
     {
@@ -57,7 +57,7 @@ std::string ComboText(const Hotkey& h)
     if (h.ctrl) s += "Ctrl+";
     if (h.shift) s += "Shift+";
     if (h.alt) s += "Alt+";
-    return s + KeyName(h.vk);
+    return s + DisplayKeyName(h.vk);
 }
 
 bool IsModifier(int vk)
@@ -112,16 +112,29 @@ void App::PollHotkeys()
     }
 
     const bool ctrl = Down(VK_CONTROL), shift = Down(VK_SHIFT), alt = Down(VK_MENU);
-    if (m_hkCapture >= 0 && m_hkCapture < (int)m_hotkeys.size())
+    CtEntry* tableCapture = m_tableCapture ? FindEntry(m_table.entries, m_tableCapture) : nullptr;
+    if ((m_hkCapture >= 0 && m_hkCapture < (int)m_hotkeys.size()) || tableCapture)
     {
         // Wait until everything is released, then take the next key pressed with its modifiers.
         bool any = false;
         for (int vk = VK_MBUTTON; vk <= 0xFE && !any; vk++) any = Bindable(vk) && Down(vk);
-        if (Down(VK_ESCAPE)) { m_hkCapture = -1; return; }
+        if (Down(VK_ESCAPE)) { m_hkCapture = -1; m_tableCapture = 0; return; }
         if (!m_hkCaptureArmed) { m_hkCaptureArmed = !any; return; }
         for (int vk = VK_MBUTTON; vk <= 0xFE; vk++)
             if (Bindable(vk) && Down(vk))
             {
+                if (tableCapture)
+                {
+                    CtHotkey& k = tableCapture->hotkey;
+                    k.vk = vk;
+                    k.ctrl = ctrl;
+                    k.shift = shift;
+                    k.alt = alt;
+                    k.down = true;
+                    m_tableCapture = 0;
+                    m_table.dirty = true;
+                    return;
+                }
                 Hotkey& h = m_hotkeys[m_hkCapture];
                 h.vk = vk;
                 h.ctrl = ctrl;
@@ -135,6 +148,7 @@ void App::PollHotkeys()
         return;
     }
     m_hkCapture = -1;
+    m_tableCapture = 0;
 
     // Typing in one of x90's own text boxes isn't a hotkey.
     const bool typingHere = GetForegroundWindow() == (HWND)m_hwnd && ImGui::GetIO().WantTextInput;
@@ -144,6 +158,21 @@ void App::PollHotkeys()
         if (now && !h.down && h.enabled && !typingHere) RunHotkey(h);
         h.down = h.vk && Down(h.vk);
     }
+    // Cheat-table entries carry their own hotkeys: each one toggles its entry.
+    std::vector<int> toggle;
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        CtHotkey& k = e.hotkey;
+        if (!k.vk || e.kind == CtKind::Group) return;
+        const bool now = Down(k.vk) && k.ctrl == ctrl && k.shift == shift && k.alt == alt;
+        if (now && !k.down && !typingHere) toggle.push_back(e.id);
+        k.down = Down(k.vk);
+    });
+    for (int id : toggle)
+        if (CtEntry* e = FindEntry(m_table.entries, id))
+        {
+            Log("Hotkey " + HotkeyText(e->hotkey) + ": " + e->name + (e->active ? " off" : " on"));
+            TableSetActive(*e, !e->active);
+        }
 }
 
 void App::RunHotkey(const Hotkey& h)

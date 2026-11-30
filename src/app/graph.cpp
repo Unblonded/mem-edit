@@ -1,5 +1,7 @@
 // Value Graph window: samples addresses over time and plots them (one shared Y axis, crosshair).
 #include "app/app.h"
+
+#include <windows.h>
 #include "app/app_ui.h"
 #include "ui/ui.h"
 #include "imgui_internal.h"
@@ -54,10 +56,21 @@ void App::OpenGraph(uint64_t address, ValueType type)
     m_graphs.push_back(g);
 }
 
+// Seconds on a steady clock. Not ImGui::GetTime(): that only advances while frames are drawn, and
+// the graph keeps sampling while x90 is minimized or behind a fullscreen game.
+static double GraphNow()
+{
+    static LARGE_INTEGER freq{}, start{};
+    if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start); }
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (double)(t.QuadPart - start.QuadPart) / (double)freq.QuadPart;
+}
+
 void App::SampleGraphs()
 {
     if (m_graphs.empty() || m_graphPaused || !m_proc.IsOpen()) return;
-    const double now = ImGui::GetTime();
+    const double now = GraphNow();
     if (now - m_graphLastSample < 1.0 / m_graphRate) return;
     m_graphLastSample = now;
     for (auto& g : m_graphs)
@@ -124,7 +137,7 @@ void App::DrawGraph()
     }
 
     // --- Legend: identity never by colour alone (swatch + name + live numbers) ---
-    const double now = ImGui::GetTime();
+    const double now = GraphNow();
     const float tEnd = m_graphPaused && !m_graphs[0].t.empty() ? m_graphs[0].t.back() : (float)now;
     const float tStart = tEnd - m_graphWindow;
     double lo = DBL_MAX, hi = -DBL_MAX;

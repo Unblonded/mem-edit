@@ -128,6 +128,8 @@ LPVOID AllocNear(HANDLE h, uint64_t anchor, size_t size)
 }
 } // namespace
 
+void* AllocateNear(void* process, uint64_t anchor, size_t size) { return AllocNear((HANDLE)process, anchor, size); }
+
 size_t JumpSize(bool x64) { return x64 ? 14 : 5; }
 
 std::vector<uint8_t> MakeJump(uint64_t from, uint64_t to, bool x64)

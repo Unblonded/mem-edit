@@ -93,6 +93,8 @@
     <ClCompile Include="src\scan\strrefs.cpp" />
     <ClCompile Include="src\app\stringsview.cpp" />
     <ClCompile Include="src\app\hotkeys.cpp" />
+    <ClCompile Include="src\app\cheattable.cpp" />
+    <ClCompile Include="src\app\tableview.cpp" />
     <!--@CPP@-->
     <ClCompile Include="src\ui\hexview.cpp" />
     <ClCompile Include="src\core\target.cpp" />
@@ -165,6 +167,7 @@
     <ClInclude Include="src\code\speedhack.h" />
     <ClInclude Include="src\app\structs.h" />
     <ClInclude Include="src\app\app_ui.h" />
+    <ClInclude Include="src\app\cheattable.h" />
     <ClInclude Include="src\code\decompiler.h" />
     <ClInclude Include="src\code\patches.h" />
     <ClInclude Include="src\code\detour.h" />

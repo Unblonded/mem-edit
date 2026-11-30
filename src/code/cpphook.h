@@ -17,7 +17,10 @@
 class CppHook
 {
 public:
+    // Channel 0 is the C++ Hooks window; each cheat-table script uses its own (see MappingName).
+    explicit CppHook(uint32_t channel = 0) : m_channel(channel) {}
     ~CppHook() { Detach(); }
+    uint32_t Channel() const { return m_channel; }
 
     bool Available(std::string& whyNot) const; // is a C++ compiler (cl.exe via vswhere) reachable?
 
@@ -58,6 +61,7 @@ private:
     bool FindCompiler(std::string& vcvars) const;
     bool EnsureEnv(std::string& error) const; // cache the toolchain env + cl.exe path (once)
 
+    uint32_t m_channel = 0;
     DWORD m_pid = 0;
     HANDLE m_process = nullptr;
     HANDLE m_mapping = nullptr;

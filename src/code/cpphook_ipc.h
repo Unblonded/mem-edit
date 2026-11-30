@@ -41,10 +41,12 @@ struct Block
     char log[kLogMax];             // DLL -> host: Print() output
 };
 
-// "Local\\x90_cpphook3_<pid>" - both sides derive the same name from the target pid. The layout
-// version is in the name, so a target still holding an older block never gets mixed up with it.
-inline void MappingName(uint32_t pid, wchar_t* out, size_t count)
+// "Local\\x90_cpphook3_<pid>" for the C++ Hooks window (channel 0), "..._<pid>_<channel>" for each
+// cheat-table script, so every script has its own block and DLL. Both sides derive the same name.
+// The layout version is in the name, so a target still holding an older block never gets mixed up.
+inline void MappingName(uint32_t pid, uint32_t channel, wchar_t* out, size_t count)
 {
-    swprintf(out, count, L"Local\\x90_cpphook3_%u", pid);
+    if (channel) swprintf(out, count, L"Local\\x90_cpphook3_%u_%u", pid, channel);
+    else swprintf(out, count, L"Local\\x90_cpphook3_%u", pid);
 }
 } // namespace cpphookipc

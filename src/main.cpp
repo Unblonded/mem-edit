@@ -149,6 +149,63 @@ static int FrameThickness(HWND hWnd)
     return GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
 }
 
+// Set once the UI is up; RenderFrame needs them from both the main loop and WndProc.
+static App* g_app = nullptr;
+static HWND g_hwnd = nullptr;
+static const float* g_clear = nullptr;
+static bool g_inFrame = false;    // a frame is being built (WndProc must not start another)
+static bool g_inSizeMove = false; // the user is dragging the window's edge or caption
+constexpr UINT_PTR kSizeMoveTimer = 1;
+
+// One frame: apply a pending resize, build the UI, present. Called by the main loop, and from WndProc
+// while Windows runs its own modal loop for a drag (sizing or moving the window), which would
+// otherwise freeze the last frame until the mouse is released.
+static void RenderFrame()
+{
+    if (!g_app || g_inFrame) return;
+    g_inFrame = true;
+    ImGuiIO& io = ImGui::GetIO();
+    if (g_resizeWidth != 0 && g_resizeHeight != 0)
+    {
+        CleanupRenderTarget();
+        g_swapChain->ResizeBuffers(0, g_resizeWidth, g_resizeHeight, DXGI_FORMAT_UNKNOWN, 0);
+        g_resizeWidth = g_resizeHeight = 0;
+        CreateRenderTarget();
+    }
+
+    ImGui_ImplDX11_NewFrame();
+    // The first NewFrame builds the font atlas and uploads it to the GPU. After that the CPU copies
+    // (alpha + RGBA) and the loaded .ttf files are never needed again; the glyph tables the fonts
+    // draw with stay.
+    static bool atlasFreed = false;
+    if (!atlasFreed)
+    {
+        io.Fonts->ClearTexData();
+        io.Fonts->ClearInputData();
+        atlasFreed = true;
+    }
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+
+    g_app->Frame();
+    if (g_app->WantsQuit()) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+
+    ImGui::Render();
+    g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_context->ClearRenderTargetView(g_rtv, g_clear);
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+    {
+        ImGui::UpdatePlatformWindows();
+        ImGui::RenderPlatformWindowsDefault();
+    }
+
+    HRESULT hr = g_swapChain->Present(1, 0); // vsync
+    g_swapChainOccluded = hr == DXGI_STATUS_OCCLUDED;
+    g_inFrame = false;
+}
+
 static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     // Custom caption: the client area extends to the top edge and the UI's menu bar acts as the
@@ -216,7 +273,33 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         g_resizeWidth = (UINT)LOWORD(lParam);
         g_resizeHeight = (UINT)HIWORD(lParam);
+        // Mid-drag (or a monitor change resizing us mid-move): draw at the new size right away.
+        if (g_inSizeMove && hWnd == g_hwnd) RenderFrame();
         return 0;
+    case WM_ENTERSIZEMOVE:
+        // Windows' drag loop blocks the main loop. A timer keeps frames (and hotkeys, freezes and
+        // graph sampling) going even while the mouse is held still.
+        if (hWnd == g_hwnd)
+        {
+            g_inSizeMove = true;
+            SetTimer(hWnd, kSizeMoveTimer, USER_TIMER_MINIMUM, nullptr);
+        }
+        break;
+    case WM_EXITSIZEMOVE:
+        if (hWnd == g_hwnd)
+        {
+            g_inSizeMove = false;
+            KillTimer(hWnd, kSizeMoveTimer);
+        }
+        break;
+    case WM_TIMER:
+        if (wParam == kSizeMoveTimer && g_inSizeMove && g_app)
+        {
+            g_app->Background();
+            RenderFrame();
+            return 0;
+        }
+        break;
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0; // disable ALT application menu
         break;
@@ -497,10 +580,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     mono.OversampleH = 3;
     mono.OversampleV = 2;
     mono.RasterizerMultiply = 1.05f;
+    // Monaspace Argon (SIL OFL, res/OFL-Monaspace.txt) ships inside the exe. The read-only resource
+    // stays mapped for the process's life, so the atlas borrows it instead of copying it.
+    if (HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(103), MAKEINTRESOURCEW(10) /*RT_RCDATA*/))
+        if (HGLOBAL h = LoadResource(nullptr, r))
+        {
+            ImFontConfig cfg = mono;
+            cfg.FontDataOwnedByAtlas = false;
+            monoFont = io.Fonts->AddFontFromMemoryTTF(LockResource(h), (int)SizeofResource(nullptr, r), monoSize, &cfg);
+        }
+    // Fallbacks: the Windows monospace fonts.
     const char* monoPaths[] = { "C:\\Windows\\Fonts\\CascadiaCode.ttf", "C:\\Windows\\Fonts\\CascadiaMono.ttf",
                                 "C:\\Windows\\Fonts\\consola.ttf" };
     for (const char* path : monoPaths)
     {
+        if (monoFont) break;
         std::wstring w(path, path + strlen(path));
         if (GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES)
         {
@@ -539,12 +633,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 
     App app;
     app.Init(hwnd, uiFont, monoFont);
+    g_app = &app;
+    g_hwnd = hwnd;
 
     // Glass: a premultiplied, partly transparent tint over the acrylic. Otherwise opaque.
     const float glassAlpha = 0.80f;
-    const float clearGlass[4] = { 0.030f * glassAlpha, 0.030f * glassAlpha, 0.033f * glassAlpha, glassAlpha };
-    const float clearSolid[4] = { 0.030f, 0.030f, 0.033f, 1.f };
-    const float* clear = g_glass ? clearGlass : clearSolid;
+    static const float clearGlass[4] = { 0.030f * glassAlpha, 0.030f * glassAlpha, 0.033f * glassAlpha, glassAlpha };
+    static const float clearSolid[4] = { 0.030f, 0.030f, 0.033f, 1.f };
+    g_clear = g_glass ? clearGlass : clearSolid;
     bool done = false;
     while (!done)
     {
@@ -564,46 +660,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             continue;
         }
         g_swapChainOccluded = false;
-
-        if (g_resizeWidth != 0 && g_resizeHeight != 0)
-        {
-            CleanupRenderTarget();
-            g_swapChain->ResizeBuffers(0, g_resizeWidth, g_resizeHeight, DXGI_FORMAT_UNKNOWN, 0);
-            g_resizeWidth = g_resizeHeight = 0;
-            CreateRenderTarget();
-        }
-
-        ImGui_ImplDX11_NewFrame();
-        // The first NewFrame builds the font atlas and uploads it to the GPU. After that the CPU copies
-        // (alpha + RGBA) and the loaded .ttf files (~6 MB: each face loads its own copy) are never
-        // needed again; the glyph tables the fonts draw with stay.
-        static bool atlasFreed = false;
-        if (!atlasFreed)
-        {
-            io.Fonts->ClearTexData();
-            io.Fonts->ClearInputData();
-            atlasFreed = true;
-        }
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-
-        app.Frame();
-        if (app.WantsQuit()) PostMessageW(hwnd, WM_CLOSE, 0, 0);
-
-        ImGui::Render();
-        g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
-        g_context->ClearRenderTargetView(g_rtv, clear);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-
-        if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
-        {
-            ImGui::UpdatePlatformWindows();
-            ImGui::RenderPlatformWindowsDefault();
-        }
-
-        HRESULT hr = g_swapChain->Present(1, 0); // vsync
-        g_swapChainOccluded = hr == DXGI_STATUS_OCCLUDED;
+        RenderFrame();
     }
+    g_app = nullptr;
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();

@@ -26,6 +26,9 @@ struct Detour
     bool enabled = true;
 };
 
+// Executable memory in the target within +-2 GB of `anchor` (so a 5-byte jmp reaches it), or null.
+void* AllocateNear(void* process, uint64_t anchor, size_t size);
+
 // Installs and tracks detours. All memory lives in the target; the manager keeps the original
 // bytes and frees any allocated caves on removal.
 class DetourManager

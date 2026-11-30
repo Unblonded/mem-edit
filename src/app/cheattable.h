@@ -1,0 +1,139 @@
+#pragma once
+// Cheat tables: a shareable file of named entries for one game - values to watch or freeze, and
+// scripts written in assembly or C++ (instead of Lua) that are switched on and off with a checkbox
+// or a hotkey. Saved as readable text (.x90t), so tables can be read, diffed and passed around.
+//
+// File format (UTF-8, one item per line; indentation is cosmetic):
+//
+//   x90 table 1
+//   name = Infinite stuff
+//   author = someone
+//   game = game.exe
+//   about = What it does.\nSecond line.
+//
+//   group Player
+//     value Health
+//       address = [[game.exe+3D5DF38]+10]+138
+//       type = Int32
+//       hotkey = Ctrl+F1
+//     asm Infinite ammo
+//       hotkey = F2
+//       script
+//       | aobscanmodule(INJECT, game.exe, 89 46 08 8B 45 ??)
+//       | INJECT:
+//       |   nop 3
+//     cpp God mode
+//       hooks = game.exe+1A2B30
+//       code
+//       | void OnCall(int site, Regs* r) { r->skipOriginal = 1; }
+//   end
+//
+// `group` / `end` nest; `value`, `asm` and `cpp` start an entry; `key = value` lines set the current
+// entry's (or the table's) fields; `script` / `code` are followed by `|`-prefixed source lines.
+#include "core/target.h"
+#include "core/values.h"
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+class CppHook;
+
+enum class CtKind : uint8_t { Group, Value, Asm, Cpp };
+
+struct CtHotkey
+{
+    int vk = 0;
+    bool ctrl = false, shift = false, alt = false;
+    bool down = false; // runtime: held at the last poll
+};
+std::string HotkeyText(const CtHotkey& h);              // "Ctrl+Shift+F1", "" when unset
+bool ParseHotkey(const std::string& text, CtHotkey& h);   // inverse; false if unrecognised
+std::string KeyName(int vk);
+
+// What an enabled asm script changed, so switching it off can undo it exactly.
+struct AsmState
+{
+    struct Write { uint64_t address; std::vector<uint8_t> original; };
+    std::vector<Write> writes;                 // in the order made
+    std::map<std::string, uint64_t> symbols;   // aobscan / alloc / label / define results
+    std::map<std::string, std::pair<uint64_t, uint32_t>> allocs; // name -> (address, size); kept and reused
+};
+
+struct CtEntry
+{
+    int id = 0;               // unique within the loaded table (also the C++ channel)
+    CtKind kind = CtKind::Value;
+    std::string name;
+    CtHotkey hotkey;
+    std::vector<CtEntry> children; // groups
+
+    // Value
+    std::string address;      // address expression
+    ValueType type = ValueType::Int32;
+    int length = 32;          // strings / byte arrays
+    bool hex = false;
+    std::vector<uint8_t> frozenBytes; // runtime
+
+    // Asm / C++
+    std::string script;       // asm source, or C++ source
+    std::string hooks;        // C++: comma-separated hook site expressions (OnCall's `site` = index)
+
+    // Runtime (not saved)
+    bool active = false;      // value: frozen; script: enabled
+    bool open = true;         // group expanded
+    int busy = 0;             // C++: 1 enabling (building), 2 disabling
+    std::string status;       // last error / note shown next to the entry
+    AsmState asmState;
+    std::shared_ptr<CppHook> cpp;
+    std::vector<uint64_t> hookEntries; // C++: installed detour entries, in site order
+    std::string log;          // C++ Print() output / build log
+    std::string builtSource;  // C++: source of the build now loaded (re-enable skips the compile)
+};
+
+struct CheatTable
+{
+    std::string name = "New table", author, game, about;
+    std::vector<CtEntry> entries;
+    std::string path;         // file it was loaded from / saved to
+    bool fromFile = false;    // opened from disk: scripts are someone else's code until reviewed
+    bool dirty = false;
+    int nextId = 1;
+};
+
+std::string SerializeTable(const CheatTable& t);
+bool ParseTable(const std::string& text, CheatTable& out, std::string& error);
+
+// Walks every entry (depth first) with its depth.
+template <class Fn> void ForEachEntry(std::vector<CtEntry>& v, Fn&& fn, int depth = 0)
+{
+    for (auto& e : v)
+    {
+        fn(e, depth);
+        ForEachEntry(e.children, fn, depth + 1);
+    }
+}
+CtEntry* FindEntry(std::vector<CtEntry>& v, int id);
+
+// ---- Asm scripts ---------------------------------------------------------------------------------
+//
+//   [ENABLE] ... [DISABLE] ...           optional; without [DISABLE], switching off restores every
+//                                        byte the script wrote (the usual case - no undo code needed)
+//   aobscan(name, 48 8B ?? 05)           first match anywhere -> symbol `name`
+//   aobscanmodule(name, game.exe, 48 8B) first match inside a module
+//   alloc(name, size[, near])            memory in the target (near an address, for 5-byte jumps);
+//                                        kept and reused across enable/disable
+//   define(name, expression)             a named address
+//   label(name)                          optional forward declaration (labels are also implicit)
+//   <expression or symbol>:              assemble from here on at that address
+//   name:                                a new label at the current address
+//   any instruction, `nop n`, `db 90 90` assembled at the current address (one per line, ; splits)
+//   // comment
+//
+// Symbols can be used anywhere an address goes: `jmp newmem`, `mov rax, INJECT+8`, `INJECT+3:`.
+bool AsmEnable(const Process& proc, const std::string& script, AsmState& st, std::string& error);
+bool AsmDisable(const Process& proc, const std::string& script, AsmState& st, std::string& error);
+// Assembles without writing anything (Check button): fills `listing` with "address: bytes  source".
+bool AsmCheck(const Process& proc, const std::string& script, std::string& listing, std::string& error);

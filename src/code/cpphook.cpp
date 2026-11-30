@@ -163,7 +163,7 @@ bool CppHook::Attach(const Process& proc, std::string& error)
     if (!m_process) { error = "Could not open the target (error " + std::to_string(GetLastError()) + ")."; Detach(); return false; }
 
     wchar_t name[64];
-    MappingName(m_pid, name, 64);
+    MappingName(m_pid, m_channel, name, 64);
     m_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
     bool created = false;
     if (!m_mapping)
@@ -185,7 +185,8 @@ bool CppHook::Attach(const Process& proc, std::string& error)
 
     char tmp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
-    m_buildDir = std::string(tmp) + "memedit_cpphook\\" + std::to_string(m_pid);
+    m_buildDir = std::string(tmp) + "memedit_cpphook\\" + std::to_string(m_pid) +
+                 (m_channel ? "_" + std::to_string(m_channel) : std::string());
     CreateDirectoryA((std::string(tmp) + "memedit_cpphook").c_str(), nullptr);
     CreateDirectoryA(m_buildDir.c_str(), nullptr);
     return true;
@@ -273,7 +274,8 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
 
     // cl.exe directly with the cached toolchain environment: no cmd, no window, no vcvars re-run.
     // /MT links the CRT statically, so the DLL loads in any target without the VC++ runtime DLLs.
-    std::string args = "/nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I. \"" + cpp + "\" "
+    std::string args = "/nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I. /DMEMHOOK_CHANNEL=" + std::to_string(m_channel) +
+                       " \"" + cpp + "\" "
                        "/Fe:\"" + dll + "\" /Fo:\"user_" + std::to_string(n) + ".obj\" "
                        "/link /INCREMENTAL:NO";
     std::string raw;

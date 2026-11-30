@@ -13,6 +13,7 @@
 
 #include <windows.h>
 #include <commdlg.h>
+#include <psapi.h>
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -77,6 +78,12 @@ bool CompareAllowed(ScanCompare c, ValueType t, bool first)
     return c != ScanCompare::Unknown;
 }
 } // namespace
+
+bool PickFile(void* owner, bool save, const wchar_t* filter, const wchar_t* defExt, std::wstring& path)
+{
+    return FileDialog((HWND)owner, save, filter, defExt, path);
+}
+std::wstring WidenUtf8(const std::string& s) { return Utf8ToWide(s); }
 
 // ---------------------------------------------------------------------------
 
@@ -160,6 +167,7 @@ void App::Attach(DWORD pid)
 void App::Detach()
 {
     if (m_scanner.Busy()) return;
+    TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
     if (m_proc.IsOpen()) Log("Detached from " + m_proc.Name());
     // Keep the debugger tabs (as stopped, with their results) so detaching doesn't lose them.
     for (auto& t : m_traces)
@@ -224,6 +232,7 @@ void App::AddWatch(uint64_t address, ValueType type, int length)
 void App::UpdateWatches()
 {
     if (!m_proc.IsOpen()) return;
+    TableFreeze();
     for (auto& w : m_watches)
     {
         w.resolved = EvaluateAddress(m_proc, w.expression, w.address, &w.error);
@@ -274,6 +283,7 @@ bool App::WriteWatch(WatchEntry& w, const std::string& text)
 void App::Background()
 {
     PollHotkeys();
+    SampleGraphs(); // drawn or not, so the graph has no gaps while x90 is minimized
     // Frame() keeps frozen values written; while nothing is drawn (minimized, or covered by a
     // fullscreen game) do it here, so a freeze holds while you play.
     const uint64_t now = GetTickCount64();
@@ -370,13 +380,14 @@ void App::Frame()
     if (m_showOpcodes) DrawOpcodes();
     CppPoll();
     if (m_showCppHook) DrawCppHooks();
-    SampleGraphs();
     if (m_showStructs) DrawStructures();
     if (m_showGraph) DrawGraph();
     if (m_showSpeed) DrawSpeedhack();
     if (m_showUnity) DrawUnity();
     if (m_showStrings) DrawStrings();
     if (m_showHotkeys) DrawHotkeys();
+    TablePoll();
+    if (m_showTable) DrawTable();
     if (m_showPtrScan) DrawPointerScan();
     if (m_showAob) DrawAobScan();
     DrawTraceWindows();
@@ -502,6 +513,7 @@ void App::DrawMenuBar()
         if (ImGui::MenuItem(kWinUnity)) { m_showUnity = true; ImGui::SetWindowFocus(kWinUnity); }
         if (ImGui::MenuItem(kWinStrings)) OpenStrings("");
         if (ImGui::MenuItem(kWinHotkeys)) { m_showHotkeys = true; ImGui::SetWindowFocus(kWinHotkeys); }
+        if (ImGui::MenuItem(kWinTable)) { m_showTable = true; ImGui::SetWindowFocus(kWinTable); }
         //@TOOLS@
         ImGui::EndMenu();
     }
@@ -654,17 +666,48 @@ void App::DrawStatusBar()
                                     m_scanner.State().Count());
             }
 
-            // Right side: privilege and frame rate.
-            char fps[32];
-            snprintf(fps, sizeof(fps), "%.0f FPS", ImGui::GetIO().Framerate);
+            // Right side: privilege and x90's own memory use (what Task Manager shows), refreshed twice a second.
+            // PROCESS_MEMORY_COUNTERS_EX2's layout; Windows 10 21H2+ fills PrivateWorkingSetSize, older
+            // versions reject the size and we fall back to the plain working set.
+            struct MemCounters
+            {
+                DWORD cb;
+                DWORD PageFaultCount;
+                SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+                    QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage,
+                    PrivateWorkingSetSize;
+                ULONG64 SharedCommitUsage;
+            };
+            static double memAt = -1;
+            static MemCounters pmc{};
+            static size_t privateWs = 0;
+            if (ImGui::GetTime() - memAt > 0.5)
+            {
+                memAt = ImGui::GetTime();
+                pmc = {};
+                if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)))
+                    privateWs = pmc.PrivateWorkingSetSize;
+                else
+                {
+                    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(PROCESS_MEMORY_COUNTERS_EX));
+                    privateWs = 0;
+                }
+            }
+            char mem[48];
+            snprintf(mem, sizeof(mem), ICON_CHIP " %s", HumanSize(privateWs ? privateWs : pmc.WorkingSetSize).c_str());
             const char* priv = m_elevated ? ICON_SHIELD_FILL " Administrator" : ICON_SHIELD " Not elevated";
             const ImGuiStyle& st = ImGui::GetStyle();
-            float rightW = ImGui::CalcTextSize(priv).x + ImGui::CalcTextSize(fps).x + st.ItemSpacing.x * 4 + Px(8);
+            float rightW = ImGui::CalcTextSize(priv).x + ImGui::CalcTextSize(mem).x + st.ItemSpacing.x * 4 + Px(8);
             ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - rightW));
             if (m_elevated) ImGui::TextColored(kColOk, "%s", priv);
             else ImGui::TextDisabled("%s", priv);
             ImGui::Separator();
-            ImGui::TextDisabled("%s", fps);
+            ImGui::TextDisabled("%s", mem);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("x90's memory use\nPrivate working set: %s (Task Manager's Memory column)\n"
+                                  "Working set: %s\nCommitted: %s",
+                                  HumanSize(privateWs).c_str(), HumanSize(pmc.WorkingSetSize).c_str(),
+                                  HumanSize(pmc.PrivateUsage).c_str());
             ImGui::EndMenuBar();
         }
     }

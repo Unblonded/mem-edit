@@ -102,6 +102,15 @@ extern "C" void memhook_DefaultOnCall(int, memhook::Regs*) {}
 extern "C" void memhook_DefaultOnRun(const char*) {}
 #pragma comment(linker, "/alternatename:OnCall=memhook_DefaultOnCall")
 #pragma comment(linker, "/alternatename:OnRun=memhook_DefaultOnRun")
+// Cheat-table C++ scripts: OnEnable() / OnDisable() run when the script is switched on / off.
+extern "C" void OnEnable();
+extern "C" void OnDisable();
+extern "C" void memhook_DefaultOnToggle() {}
+#pragma comment(linker, "/alternatename:OnEnable=memhook_DefaultOnToggle")
+#pragma comment(linker, "/alternatename:OnDisable=memhook_DefaultOnToggle")
+#ifndef MEMHOOK_CHANNEL
+#define MEMHOOK_CHANNEL 0 // x90 passes /DMEMHOOK_CHANNEL=<n> for cheat-table scripts
+#endif
 
 namespace memhook
 {
@@ -204,7 +213,7 @@ inline DWORD WINAPI Worker(LPVOID)
 {
     using namespace cpphookipc;
     wchar_t name[64];
-    MappingName(GetCurrentProcessId(), name, 64);
+    MappingName(GetCurrentProcessId(), MEMHOOK_CHANNEL, name, 64);
     // The host creates the mapping before injecting us; open it (retry briefly in case we beat it).
     HANDLE map = nullptr;
     for (int i = 0; i < 200 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map) Sleep(10); }
@@ -234,7 +243,13 @@ inline DWORD WINAPI Worker(LPVOID)
         {
             seen = g;
             Original = blk->trampolines[0];
-            __try { OnRun(blk->args); }
+            // Cheat-table scripts are switched with two reserved commands; anything else is OnRun.
+            __try
+            {
+                if (!strcmp(blk->args, "@x90:enable")) OnEnable();
+                else if (!strcmp(blk->args, "@x90:disable")) OnDisable();
+                else OnRun(blk->args);
+            }
             __except (EXCEPTION_EXECUTE_HANDLER) { Print("[OnRun crashed: exception 0x%08X]\n", GetExceptionCode()); }
             blk->runAck = g;
         }

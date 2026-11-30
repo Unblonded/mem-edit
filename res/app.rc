@@ -9,3 +9,6 @@
 
 // The Unity class dumper's agent (UnityDumper in src/code/unitydump.cpp), same arrangement.
 102 RCDATA "unity_agent.dll"
+
+// The monospace font (hex, code, addresses): Monaspace Argon, SIL Open Font License (OFL-Monaspace.txt).
+103 RCDATA "MonaspaceArgonFrozen-Regular.ttf"

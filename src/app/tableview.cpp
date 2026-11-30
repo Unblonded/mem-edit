@@ -1,0 +1,776 @@
+// Cheat Table window: a tree of values and asm / C++ scripts for one game, switched on and off with
+// checkboxes or hotkeys, saved as a shareable .x90t file (format in cheattable.h).
+#include "app/app.h"
+#include "app/app_ui.h"
+#include "code/cpphook.h"
+#include "ui/ui.h"
+#include "misc/cpp/imgui_stdlib.h"
+
+#include <windows.h>
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+
+namespace
+{
+const wchar_t* kTableFilter = L"x90 cheat table (*.x90t)\0*.x90t\0All files\0*.*\0";
+
+const char* KindName(CtKind k)
+{
+    switch (k)
+    {
+    case CtKind::Group: return "Group";
+    case CtKind::Value: return "Value";
+    case CtKind::Asm: return "Asm script";
+    default: return "C++ script";
+    }
+}
+
+const char* kAsmTemplate =
+    "// Runs when switched on. Switching off restores every byte written here and keeps the\n"
+    "// allocated memory for next time, so no [DISABLE] section is needed.\n"
+    "//\n"
+    "// aobscanmodule(INJECT, game.exe, 89 46 08 8B 45 ??)   // find the code (survives updates)\n"
+    "// alloc(newmem, 0x1000, INJECT)                       // memory near it\n"
+    "//\n"
+    "// newmem:\n"
+    "//   mov dword ptr [rsi+8], 999                         // your code\n"
+    "//   jmp return\n"
+    "//\n"
+    "// INJECT:\n"
+    "//   jmp newmem\n"
+    "//   nop 1                                             // pad to the end of the instruction\n"
+    "// return:\n";
+
+const char* kCppTemplate =
+    "#include \"memhook.h\"\n"
+    "using namespace memhook;\n"
+    "\n"
+    "// Runs inside the game when this script is switched on / off.\n"
+    "void OnEnable() {\n"
+    "    Print(\"enabled\\n\");\n"
+    "    // Write<int>(0x7FF6A0001234, 999);\n"
+    "}\n"
+    "\n"
+    "void OnDisable() {\n"
+    "    Print(\"disabled\\n\");\n"
+    "}\n"
+    "\n"
+    "// With addresses in Hooks, this runs every time one is reached (site = its position in the list).\n"
+    "// void OnCall(int site, Regs* r) {\n"
+    "//     r->rax = 1; r->skipOriginal = 1;   // make the function return 1\n"
+    "// }\n";
+
+// The vector holding entry `id` and its index there.
+bool Locate(std::vector<CtEntry>& v, int id, std::vector<CtEntry>*& parent, size_t& index)
+{
+    for (size_t i = 0; i < v.size(); i++)
+    {
+        if (v[i].id == id) { parent = &v; index = i; return true; }
+        if (Locate(v[i].children, id, parent, index)) return true;
+    }
+    return false;
+}
+
+size_t EntrySize(const CtEntry& e)
+{
+    size_t s = ValueTypeSize(e.type);
+    if (s) return s;
+    int len = std::clamp(e.length, 1, 4096);
+    return e.type == ValueType::WString ? (size_t)len * 2 : (size_t)len;
+}
+
+void Renumber(std::vector<CtEntry>& v, int& next)
+{
+    for (auto& e : v)
+    {
+        e.id = next++;
+        Renumber(e.children, next);
+    }
+}
+} // namespace
+
+// ---------------------------------------------------------------------------------------- runtime
+
+void App::TableFreeze()
+{
+    if (!m_proc.IsOpen()) return;
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.kind != CtKind::Value || !e.active || e.frozenBytes.empty()) return;
+        uint64_t a = 0;
+        if (EvaluateAddress(m_proc, e.address, a)) m_proc.Write(a, e.frozenBytes.data(), e.frozenBytes.size());
+    });
+}
+
+void App::TableSetActive(CtEntry& e, bool on)
+{
+    if (e.kind == CtKind::Group || e.busy) return;
+    if (!m_proc.IsOpen()) { e.status = "Attach to the game first."; return; }
+    std::string err;
+    switch (e.kind)
+    {
+    case CtKind::Value:
+    {
+        if (!on) { e.active = false; return; }
+        uint64_t a = 0;
+        std::vector<uint8_t> buf(EntrySize(e));
+        if (!EvaluateAddress(m_proc, e.address, a, &err) || !m_proc.ReadExact(a, buf.data(), buf.size()))
+        {
+            e.status = err.empty() ? "Can't read the address." : err;
+            return;
+        }
+        e.frozenBytes = buf;
+        e.active = true;
+        e.status.clear();
+        return;
+    }
+    case CtKind::Asm:
+        if (on ? AsmEnable(m_proc, e.script, e.asmState, err) : AsmDisable(m_proc, e.script, e.asmState, err))
+        {
+            e.active = on;
+            e.status.clear();
+            Log(std::string("Table: ") + e.name + (on ? " on" : " off"));
+        }
+        else
+        {
+            e.status = err;
+            Log("Table: " + e.name + ": " + err);
+        }
+        return;
+    case CtKind::Cpp:
+    {
+        if (!on)
+        {
+            if (!e.active) return;
+            if (e.cpp && e.cpp->Loaded() && e.cpp->StartRun("@x90:disable", err)) e.busy = 2; // TablePoll finishes
+            else
+            {
+                for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
+                e.hookEntries.clear();
+                e.active = false;
+            }
+            return;
+        }
+        if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
+        if (!e.cpp->Available(err)) { e.status = err; return; }
+        if (!e.cpp->Attach(m_proc, err)) { e.status = err; return; }
+
+        // Hook sites. A rebuild is needed whenever there are hooks (their thunks point into caves
+        // that were freed when the script was last switched off) or the code changed.
+        std::vector<uint64_t> tramps;
+        std::stringstream ss(e.hooks);
+        std::string item;
+        while (std::getline(ss, item, ','))
+        {
+            item.erase(0, item.find_first_not_of(" \t"));
+            item.erase(item.find_last_not_of(" \t") + 1);
+            if (item.empty()) continue;
+            uint64_t a = 0, tramp = 0;
+            if (!EvaluateAddress(m_proc, item, a, &err) ||
+                !m_detours.InstallHook(m_proc, a, 0, tramp, err, "Cheat table"))
+            {
+                for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
+                e.hookEntries.clear();
+                e.status = "hook " + item + ": " + err;
+                return;
+            }
+            e.hookEntries.push_back(a);
+            const Detour* d = m_detours.Find(a);
+            tramps.push_back(d && d->cave ? d->cave + 16 : 0);
+        }
+        if (tramps.empty() && e.cpp->Loaded() && e.builtSource == e.script)
+        {
+            if (!e.cpp->StartRun("@x90:enable", err)) { e.status = err; return; }
+            e.active = true;
+            e.busy = 3;
+            return;
+        }
+        if (!e.cpp->StartApply(m_proc, tramps, e.script, err))
+        {
+            for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
+            e.hookEntries.clear();
+            e.status = err;
+            return;
+        }
+        e.busy = 1;
+        e.status = "Building...";
+        e.log += "[building]\n";
+        return;
+    }
+    default: return;
+    }
+}
+
+void App::TablePoll()
+{
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.kind != CtKind::Cpp || !e.cpp) return;
+        std::string err;
+        if (e.busy == 1)
+        {
+            bool ok = false;
+            std::string log;
+            std::vector<uint64_t> thunks;
+            if (e.cpp->FinishApply(ok, log, thunks))
+            {
+                if (!log.empty()) e.log += log;
+                if (ok)
+                {
+                    for (size_t i = 0; i < e.hookEntries.size(); i++)
+                    {
+                        const Detour* d = m_detours.Find(e.hookEntries[i]);
+                        if (!d) continue;
+                        const uint64_t t = i < thunks.size() ? thunks[i] : 0;
+                        m_detours.SetHookTarget(m_proc, e.hookEntries[i], t ? t : d->cave + 16);
+                    }
+                    e.builtSource = e.script;
+                    if (e.cpp->StartRun("@x90:enable", err)) { e.busy = 3; e.active = true; e.status.clear(); }
+                    else { e.busy = 0; e.status = err; }
+                    Log("Table: " + e.name + " on");
+                }
+                else
+                {
+                    for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
+                    e.hookEntries.clear();
+                    e.busy = 0;
+                    e.status = "Build failed - see the output below.";
+                    e.log += "[build failed]\n";
+                    Log("Table: " + e.name + ": build failed");
+                }
+            }
+        }
+        else if (e.busy == 3 && !e.cpp->Running())
+            e.busy = 0;
+        else if (e.busy == 2 && !e.cpp->Running())
+        {
+            for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
+            e.hookEntries.clear();
+            e.busy = 0;
+            e.active = false;
+            Log("Table: " + e.name + " off");
+        }
+        if (e.cpp->Attached()) e.cpp->DrainOutput(e.log);
+        if (e.log.size() > (256u << 10)) e.log.erase(0, e.log.size() - (192u << 10));
+    });
+}
+
+void App::TableDeactivateAll(bool processAlive)
+{
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        std::string err;
+        if (processAlive && e.active && e.kind == CtKind::Asm) AsmDisable(m_proc, e.script, e.asmState, err);
+        if (processAlive && e.kind == CtKind::Cpp)
+            for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
+        e.hookEntries.clear();
+        e.cpp.reset();
+        e.builtSource.clear();
+        e.asmState = AsmState{}; // allocations belonged to that process
+        e.active = false;
+        e.busy = 0;
+    });
+}
+
+// ---------------------------------------------------------------------------------------- files
+
+void App::TableOpenFile()
+{
+    std::wstring path;
+    if (!PickFile(m_hwnd, false, kTableFilter, L"x90t", path)) return;
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    CheatTable t;
+    std::string err;
+    if (!f || !ParseTable(ss.str(), t, err))
+    {
+        Log("Could not open the cheat table: " + (err.empty() ? std::string("unreadable file") : err));
+        return;
+    }
+    TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
+    t.path = WideToUtf8(path.c_str());
+    t.fromFile = true;
+    m_table = std::move(t);
+    m_tableSel = 0;
+    m_tableListing.clear();
+    Log("Opened cheat table " + m_table.name);
+}
+
+bool App::TableSave(bool saveAs)
+{
+    std::wstring path = WidenUtf8(m_table.path);
+    if (saveAs || path.empty())
+    {
+        if (path.empty()) path = WidenUtf8(m_table.name);
+        for (auto& c : path)
+            if (wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+        if (!PickFile(m_hwnd, true, kTableFilter, L"x90t", path)) return false;
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << SerializeTable(m_table);
+    if (!f) { Log("Could not write the cheat table."); return false; }
+    m_table.path = WideToUtf8(path.c_str());
+    m_table.dirty = false;
+    Log("Saved cheat table " + m_table.path);
+    return true;
+}
+
+void App::TableAdd(CtKind kind, int nearId)
+{
+    CtEntry e;
+    e.id = m_table.nextId++;
+    e.kind = kind;
+    switch (kind)
+    {
+    case CtKind::Group: e.name = "New group"; break;
+    case CtKind::Value:
+        e.name = "New value";
+        e.address = m_proc.IsOpen() ? m_proc.Symbolize(m_hex.Cursor()) : "";
+        break;
+    case CtKind::Asm: e.name = "New asm script"; e.script = kAsmTemplate; break;
+    case CtKind::Cpp: e.name = "New C++ script"; e.script = kCppTemplate; break;
+    }
+    std::vector<CtEntry>* parent = nullptr;
+    size_t index = 0;
+    if (nearId && Locate(m_table.entries, nearId, parent, index))
+    {
+        if ((*parent)[index].kind == CtKind::Group)
+        {
+            (*parent)[index].open = true;
+            (*parent)[index].children.push_back(std::move(e));
+        }
+        else parent->insert(parent->begin() + index + 1, std::move(e));
+    }
+    else m_table.entries.push_back(std::move(e));
+    m_tableSel = m_table.nextId - 1;
+    m_table.dirty = true;
+}
+
+// ---------------------------------------------------------------------------------------- UI
+
+void App::TableRows(std::vector<CtEntry>& v, int depth)
+{
+    for (auto& e : v)
+    {
+        ImGui::PushID(e.id);
+        ImGui::TableNextRow();
+
+        // On / off
+        ImGui::TableNextColumn();
+        if (e.kind != CtKind::Group)
+        {
+            bool on = e.active;
+            ImGui::BeginDisabled(e.busy != 0);
+            if (ImGui::Checkbox("##on", &on)) TableSetActive(e, on);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip(e.kind == CtKind::Value ? "Freeze at the current value" : "Switch the script on / off");
+        }
+
+        // Name (tree)
+        ImGui::TableNextColumn();
+        ImGuiTreeNodeFlags tf = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow;
+        if (e.kind != CtKind::Group) tf |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+        if (m_tableSel == e.id) tf |= ImGuiTreeNodeFlags_Selected;
+        if (e.kind == CtKind::Group) ImGui::SetNextItemOpen(e.open);
+        const char* icon = e.kind == CtKind::Group ? ICON_LAYERS : e.kind == CtKind::Value ? ICON_STAR : e.kind == CtKind::Asm ? ICON_CHIP : ICON_CODE;
+        bool open = ImGui::TreeNodeEx("##node", tf, "%s  %s", icon, e.name.c_str());
+        if (e.kind == CtKind::Group) e.open = open;
+        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) m_tableSel = e.id;
+        if (ImGui::BeginPopupContextItem("##ctx"))
+        {
+            m_tableSel = e.id;
+            if (ImGui::BeginMenu(ICON_ADD "  Add"))
+            {
+                for (CtKind k : { CtKind::Value, CtKind::Asm, CtKind::Cpp, CtKind::Group })
+                    if (ImGui::MenuItem(KindName(k))) m_tableOp = { 4, e.id, k };
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem(ICON_COPY "  Duplicate")) m_tableOp = { 3, e.id };
+            if (ImGui::MenuItem("Move up")) m_tableOp = { 1, e.id };
+            if (ImGui::MenuItem("Move down")) m_tableOp = { 2, e.id };
+            ImGui::Separator();
+            if (ImGui::MenuItem(ICON_DELETE "  Delete")) m_tableOp = { 5, e.id };
+            ImGui::EndPopup();
+        }
+
+        // Value / status
+        ImGui::TableNextColumn();
+        if (!e.status.empty())
+        {
+            ImGui::TextColored(e.busy ? kColAccent : kColErr, "%s", e.status.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.status.c_str());
+        }
+        else if (e.kind == CtKind::Value)
+        {
+            uint64_t a = 0;
+            std::vector<uint8_t> buf(EntrySize(e));
+            if (m_proc.IsOpen() && EvaluateAddress(m_proc, e.address, a) && m_proc.ReadExact(a, buf.data(), buf.size()))
+            {
+                std::string text = FormatValue(e.type, buf.data(), buf.size(), e.hex);
+                if (m_mono) ImGui::PushFont(m_mono);
+                ImGui::Selectable((text + "##val").c_str(), false, ImGuiSelectableFlags_AllowDoubleClick);
+                if (m_mono) ImGui::PopFont();
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
+                {
+                    m_tableEditId = e.id;
+                    snprintf(m_tableEditBuf, sizeof(m_tableEditBuf), "%s", text.c_str());
+                    m_tableOpenEdit = true;
+                }
+                ImGui::SetItemTooltip("%s  (%s)\nDouble-click to change", AddrText(a).c_str(), ValueTypeName(e.type));
+            }
+            else
+                ImGui::TextDisabled(m_proc.IsOpen() ? "??" : "-");
+        }
+        else if (e.kind != CtKind::Group)
+            ImGui::TextDisabled("%s", e.busy == 2 ? "switching off..." : e.active ? "on" : KindName(e.kind));
+
+        // Hotkey
+        ImGui::TableNextColumn();
+        if (m_tableCapture == e.id) ImGui::TextColored(kColAccent, "press keys...");
+        else if (e.hotkey.vk) ImGui::TextDisabled("%s", HotkeyText(e.hotkey).c_str());
+
+        if (e.kind == CtKind::Group && open)
+        {
+            TableRows(e.children, depth + 1);
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+}
+
+void App::TableEditor(CtEntry& e)
+{
+    const float labelW = Px(90);
+    auto label = [&](const char* t) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", t);
+        ImGui::SameLine(labelW);
+    };
+    label("Name");
+    ImGui::SetNextItemWidth(Px(300));
+    if (ImGui::InputText("##name", &e.name)) m_table.dirty = true;
+    ImGui::SameLine();
+    ImGui::TextDisabled("Hotkey");
+    ImGui::SameLine();
+    std::string hk = m_tableCapture == e.id ? "Press keys... (Esc)" : e.hotkey.vk ? HotkeyText(e.hotkey) : "(none)";
+    if (ImGui::Button((hk + "##hk").c_str(), ImVec2(Px(150), 0)))
+    {
+        m_tableCapture = m_tableCapture == e.id ? 0 : e.id;
+        m_hkCaptureArmed = false;
+    }
+    if (e.hotkey.vk)
+    {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_DELETE "##clearhk")) { e.hotkey = CtHotkey{}; m_table.dirty = true; }
+        ImGui::SetItemTooltip("Remove the hotkey");
+    }
+
+    if (e.kind == CtKind::Value)
+    {
+        label("Address");
+        ImGui::SetNextItemWidth(Px(420));
+        if (ImGui::InputTextWithHint("##addr", "game.exe+1234  or  [[game.exe+1234]+10]+8", &e.address)) m_table.dirty = true;
+        label("Type");
+        ImGui::SetNextItemWidth(Px(150));
+        if (ImGui::BeginCombo("##type", ValueTypeName(e.type)))
+        {
+            for (int i = 0; i < (int)ValueType::Count; i++)
+                if (ImGui::Selectable(ValueTypeName((ValueType)i), (int)e.type == i))
+                {
+                    e.type = (ValueType)i;
+                    e.active = false;
+                    m_table.dirty = true;
+                }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Hex", &e.hex)) m_table.dirty = true;
+        if (e.type == ValueType::String || e.type == ValueType::WString || e.type == ValueType::ByteArray)
+        {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(Px(110));
+            if (ImGui::InputInt("Length", &e.length)) { e.length = std::clamp(e.length, 1, 4096); m_table.dirty = true; }
+        }
+        return;
+    }
+    if (e.kind == CtKind::Group) return;
+
+    if (e.kind == CtKind::Cpp)
+    {
+        label("Hooks");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::BeginDisabled(e.active || e.busy);
+        if (ImGui::InputTextWithHint("##hooks", "optional: game.exe+1A2B30, game.exe+1A2C00  (OnCall's site 0, 1, ...)", &e.hooks))
+            m_table.dirty = true;
+        ImGui::EndDisabled();
+    }
+
+    // Toolbar for the source.
+    if (e.kind == CtKind::Asm)
+    {
+        if (ImGui::Button(ICON_PLAY "  Check"))
+        {
+            std::string err;
+            m_tableListingFor = e.id;
+            if (!m_proc.IsOpen()) m_tableListing = "Attach to the game to check the script.";
+            else if (!AsmCheck(m_proc, e.script, m_tableListing, err)) m_tableListing = "error: " + err;
+        }
+        ImGui::SetItemTooltip("Assemble without writing anything and show the bytes");
+        ImGui::SameLine();
+        ImGui::TextDisabled("aobscanmodule  alloc  define  label  name:  [ENABLE]/[DISABLE] optional");
+    }
+    else
+    {
+        ImGui::TextDisabled(e.active ? "Switch it off to edit. Switching on rebuilds when the code changed."
+                                     : "Needs Visual Studio's C++ compiler. Print() output shows below.");
+    }
+
+    const bool showOut = (e.kind == CtKind::Asm && m_tableListingFor == e.id && !m_tableListing.empty()) ||
+                         (e.kind == CtKind::Cpp && !e.log.empty());
+    const float outH = showOut ? std::max(Px(90), ImGui::GetContentRegionAvail().y * 0.28f) : 0.0f;
+    if (m_mono) ImGui::PushFont(m_mono);
+    ImGui::BeginDisabled(e.kind == CtKind::Cpp && (e.active || e.busy));
+    if (ImGui::InputTextMultiline("##src", &e.script, ImVec2(-FLT_MIN, -(outH + (showOut ? ImGui::GetStyle().ItemSpacing.y : 0))),
+                                  ImGuiInputTextFlags_AllowTabInput))
+        m_table.dirty = true;
+    ImGui::EndDisabled();
+    if (showOut)
+    {
+        std::string& out = e.kind == CtKind::Asm ? m_tableListing : e.log;
+        ImGui::BeginChild("##out", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        ImGui::TextUnformatted(out.c_str());
+        if (e.kind == CtKind::Cpp && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4) ImGui::SetScrollHereY(1.0f);
+        ImGui::EndChild();
+    }
+    if (m_mono) ImGui::PopFont();
+}
+
+void App::DrawTable()
+{
+    Glass::PrepareWindow(kWinTable);
+    ImGui::SetNextWindowSize(ImVec2(Px(900), Px(640)), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(kWinTable, &m_showTable)) { ImGui::End(); return; }
+
+    // Toolbar
+    if (ImGui::Button(ICON_ADD "  New")) m_tableConfirm = m_table.dirty ? 1 : -1;
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_OPEN "  Open...")) m_tableConfirm = m_table.dirty ? 2 : -2;
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_SAVE "  Save")) TableSave(false);
+    ImGui::SameLine();
+    if (ImGui::Button("Save as...")) TableSave(true);
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_ADD "  Add"))
+        ImGui::OpenPopup("##addmenu");
+    if (ImGui::BeginPopup("##addmenu"))
+    {
+        for (CtKind k : { CtKind::Value, CtKind::Asm, CtKind::Cpp, CtKind::Group })
+            if (ImGui::MenuItem(KindName(k))) TableAdd(k, m_tableSel);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Everything in the address list", nullptr, false, !m_watches.empty()))
+        {
+            for (const auto& w : m_watches)
+            {
+                CtEntry e;
+                e.id = m_table.nextId++;
+                e.kind = CtKind::Value;
+                e.name = w.description;
+                e.address = w.expression;
+                e.type = w.type;
+                e.length = w.length;
+                e.hex = w.hex;
+                m_table.entries.push_back(std::move(e));
+            }
+            m_table.dirty = true;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_INFO "  Table info")) ImGui::OpenPopup("##info");
+    if (ImGui::BeginPopup("##info"))
+    {
+        ImGui::TextDisabled("Shown to anyone who opens the table.");
+        bool ch = false;
+        ImGui::SetNextItemWidth(Px(360));
+        ch |= ImGui::InputText("Name", &m_table.name);
+        ImGui::SetNextItemWidth(Px(360));
+        ch |= ImGui::InputText("Author", &m_table.author);
+        ImGui::SetNextItemWidth(Px(360));
+        ch |= ImGui::InputTextWithHint("Game", "game.exe", &m_table.game);
+        if (m_proc.IsOpen() && m_table.game.empty() && ImGui::SmallButton(("Use " + m_proc.Name()).c_str()))
+        {
+            m_table.game = m_proc.Name();
+            ch = true;
+        }
+        ch |= ImGui::InputTextMultiline("About", &m_table.about, ImVec2(Px(360), Px(90)));
+        if (ch) m_table.dirty = true;
+        ImGui::EndPopup();
+    }
+
+    // Header: name, file, warnings.
+    ImGui::PushFont(Glass::GetFonts().bold ? Glass::GetFonts().bold : ImGui::GetFont());
+    ImGui::TextUnformatted(m_table.name.c_str());
+    ImGui::PopFont();
+    ImGui::SameLine();
+    std::string sub;
+    if (!m_table.author.empty()) sub += "by " + m_table.author + "   ";
+    if (!m_table.game.empty()) sub += "for " + m_table.game + "   ";
+    sub += m_table.path.empty() ? "not saved" : m_table.path;
+    if (m_table.dirty) sub += "  (unsaved changes)";
+    ImGui::TextDisabled("%s", sub.c_str());
+    if (!m_table.about.empty()) ImGui::TextWrapped("%s", m_table.about.c_str());
+    if (m_proc.IsOpen() && !m_table.game.empty() && _stricmp(m_table.game.c_str(), m_proc.Name().c_str()) != 0)
+        ImGui::TextColored(kColErr, ICON_WARNING "  Made for %s, but x90 is attached to %s.", m_table.game.c_str(), m_proc.Name().c_str());
+    if (m_table.fromFile)
+    {
+        int scripts = 0;
+        ForEachEntry(m_table.entries, [&](CtEntry& e, int) { scripts += e.kind == CtKind::Asm || e.kind == CtKind::Cpp; });
+        if (scripts)
+        {
+            ImGui::TextColored(kColErr, ICON_SHIELD "  This table has %d script%s that run code inside the game. "
+                                                     "Read them before switching them on if you don't know who made it.",
+                               scripts, scripts == 1 ? "" : "s");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Got it")) m_table.fromFile = false;
+        }
+    }
+
+    // Entry tree (top) and the selected entry's editor (bottom).
+    CtEntry* sel = m_tableSel ? FindEntry(m_table.entries, m_tableSel) : nullptr;
+    if (!sel) m_tableSel = 0;
+    const bool bigEditor = sel && (sel->kind == CtKind::Asm || sel->kind == CtKind::Cpp);
+    const float avail = ImGui::GetContentRegionAvail().y;
+    const float treeH = sel ? (bigEditor ? avail * 0.38f : avail - Px(150)) : 0.0f;
+    if (m_table.entries.empty())
+    {
+        Glass::EmptyState(ICON_PIN, "Empty table",
+                          "Add values to watch and freeze, and asm or C++ scripts to switch on and off. Give any of them "
+                          "a hotkey, then save the table to share it.",
+                          nullptr);
+    }
+    else if (ImGui::BeginTable("##ct", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
+                                             ImGuiTableFlags_Resizable,
+                               ImVec2(0, treeH)))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, Px(34));
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Px(220));
+        ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, Px(110));
+        ImGui::TableHeadersRow();
+        TableRows(m_table.entries, 0);
+        ImGui::EndTable();
+    }
+    if (sel)
+    {
+        ImGui::Separator();
+        ImGui::BeginChild("##editor", ImVec2(0, 0));
+        TableEditor(*sel);
+        ImGui::EndChild();
+    }
+
+    // Deferred tree edits (safe now that nothing is iterating the entries).
+    if (m_tableOp.op)
+    {
+        std::vector<CtEntry>* parent = nullptr;
+        size_t i = 0;
+        if (Locate(m_table.entries, m_tableOp.id, parent, i))
+        {
+            switch (m_tableOp.op)
+            {
+            case 1: if (i > 0) std::swap((*parent)[i], (*parent)[i - 1]); break;
+            case 2: if (i + 1 < parent->size()) std::swap((*parent)[i], (*parent)[i + 1]); break;
+            case 3:
+            {
+                CtEntry copy = (*parent)[i];
+                std::vector<CtEntry> one{ copy };
+                ForEachEntry(one, [](CtEntry& c, int) { c.active = false; c.busy = 0; c.cpp.reset(); c.asmState = AsmState{}; c.hookEntries.clear(); c.builtSource.clear(); });
+                Renumber(one, m_table.nextId);
+                one[0].name += " (copy)";
+                parent->insert(parent->begin() + i + 1, std::move(one[0]));
+                break;
+            }
+            case 4: TableAdd(m_tableOp.kind, m_tableOp.id); break;
+            case 5:
+            {
+                // Switch it (and anything inside) off first, so nothing is left patched.
+                std::vector<CtEntry> gone{ (*parent)[i] };
+                parent->erase(parent->begin() + i);
+                ForEachEntry(gone, [&](CtEntry& c, int) {
+                    std::string err;
+                    if (c.active && c.kind == CtKind::Asm) AsmDisable(m_proc, c.script, c.asmState, err);
+                    if (c.kind == CtKind::Cpp)
+                    {
+                        if (c.active && c.cpp && c.cpp->Loaded()) c.cpp->StartRun("@x90:disable", err);
+                        for (uint64_t h : c.hookEntries) m_detours.Remove(m_proc, h);
+                    }
+                });
+                if (m_tableSel == m_tableOp.id) m_tableSel = 0;
+                break;
+            }
+            }
+            if (m_tableOp.op != 4) m_table.dirty = true;
+        }
+        m_tableOp = {};
+    }
+
+    // New / Open with unsaved changes.
+    if (m_tableConfirm > 0) ImGui::OpenPopup("Discard changes?");
+    if (ImGui::BeginPopupModal("Discard changes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        ImGui::Text("\"%s\" has unsaved changes.", m_table.name.c_str());
+        if (ImGui::Button("Save first")) { if (TableSave(false)) m_tableConfirm = -m_tableConfirm; else m_tableConfirm = 0; ImGui::CloseCurrentPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button("Discard")) { m_tableConfirm = -m_tableConfirm; ImGui::CloseCurrentPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) { m_tableConfirm = 0; ImGui::CloseCurrentPopup(); }
+        ImGui::EndPopup();
+    }
+    if (m_tableConfirm == -1)
+    {
+        TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
+        m_table = CheatTable{};
+        if (m_proc.IsOpen()) m_table.game = m_proc.Name();
+        m_tableSel = 0;
+        m_tableConfirm = 0;
+    }
+    else if (m_tableConfirm == -2)
+    {
+        m_tableConfirm = 0;
+        TableOpenFile();
+    }
+
+    // Value edit popup.
+    if (m_tableOpenEdit) { ImGui::OpenPopup("##tedit"); m_tableOpenEdit = false; }
+    if (ImGui::BeginPopup("##tedit"))
+    {
+        CtEntry* e = FindEntry(m_table.entries, m_tableEditId);
+        if (!e) ImGui::CloseCurrentPopup();
+        else
+        {
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(Px(220));
+            bool enter = ImGui::InputText("##v", m_tableEditBuf, sizeof(m_tableEditBuf), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (ImGui::Button("Set") || enter)
+            {
+                ParsedValue v = ParseValue(e->type, m_tableEditBuf, e->hex);
+                uint64_t a = 0;
+                if (v.ok && (e->type == ValueType::String || e->type == ValueType::WString))
+                {
+                    v.bytes.push_back(0);
+                    if (e->type == ValueType::WString) v.bytes.push_back(0);
+                }
+                if (!v.ok) Log(std::string("Not a valid ") + ValueTypeName(e->type));
+                else if (!EvaluateAddress(m_proc, e->address, a) || !m_proc.Write(a, v.bytes.data(), v.bytes.size()))
+                    Log("Could not write " + e->name);
+                else if (e->active) e->frozenBytes = v.bytes;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::End();
+}

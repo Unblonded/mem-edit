@@ -16,6 +16,7 @@
 #include "code/vehtracer.h"
 #include "core/values.h"
 #include "app/structs.h"
+#include "app/cheattable.h"
 
 #include <atomic>
 #include <future>
@@ -270,7 +271,7 @@ private:
     // Value graph (graph.cpp)
     void DrawGraph();
     void OpenGraph(uint64_t address, ValueType type);
-    void SampleGraphs();          // every frame: sample each plotted value
+    void SampleGraphs();          // every loop pass (Background): sample each plotted value
     struct GraphSeries
     {
         uint64_t address = 0;
@@ -341,6 +342,29 @@ private:
     double m_hkSaveAt = 0;             // debounced save while a value is being typed
     uint64_t m_lastFrameTick = 0;
     uint64_t m_lastBackgroundWatch = 0;
+
+    // Cheat tables (tableview.cpp)
+    void DrawTable();
+    void TableRows(std::vector<CtEntry>& v, int depth);
+    void TableEditor(CtEntry& e);
+    void TableSetActive(CtEntry& e, bool on);
+    void TablePoll();                       // every frame: C++ script builds and their output
+    void TableFreeze();                     // with UpdateWatches: frozen value entries
+    void TableDeactivateAll(bool processAlive);
+    void TableOpenFile();
+    bool TableSave(bool saveAs);
+    void TableAdd(CtKind kind, int nearId);
+    CheatTable m_table;
+    bool m_showTable = false;
+    int m_tableSel = 0;                     // selected entry id
+    int m_tableCapture = 0;                 // entry waiting for its hotkey (PollHotkeys)
+    std::string m_tableListing;             // asm Check output for the selected entry
+    int m_tableListingFor = 0;
+    struct TableOp { int op = 0; int id = 0; CtKind kind = CtKind::Value; } m_tableOp; // deferred tree edit
+    int m_tableConfirm = 0;                 // 1 new, 2 open: waiting on "discard changes?"
+    int m_tableEditId = 0;                  // value entry being edited in the popup
+    char m_tableEditBuf[256] = "";
+    bool m_tableOpenEdit = false;
 
     // Pointer scan
     PointerScanner m_ptrScan;
