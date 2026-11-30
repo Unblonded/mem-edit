@@ -301,7 +301,15 @@ private:
         std::vector<float> t, v;  // sample time (s) and value
         bool visible = true;
         int color = 0;            // categorical slot, kept for the series' whole life
+        // Write history: a writes trace on the value; every write shows as a tick on the time axis.
+        int traceSlot = -1;
+        struct Writer { uint64_t address = 0; std::string text; uint64_t count = 0; };
+        std::vector<Writer> writers;           // in the order first seen ("W1", "W2", ...)
+        struct Mark { float t; int writer; uint32_t times; };
+        std::vector<Mark> marks;               // writes per sample, oldest first
     };
+    void GraphTrackWriters(GraphSeries& g, bool on);
+    void GraphPollWriters(GraphSeries& g, float now);
     std::vector<GraphSeries> m_graphs;
     char m_graphAddr[128] = "";
     ValueType m_graphType = ValueType::Int32;

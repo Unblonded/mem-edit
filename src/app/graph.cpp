@@ -4,6 +4,7 @@
 #include <windows.h>
 #include "app/app_ui.h"
 #include "ui/ui.h"
+#include "ui/syntax.h"
 #include "imgui_internal.h"
 
 #include <algorithm>
@@ -66,6 +67,43 @@ static double GraphNow()
     return (double)(t.QuadPart - start.QuadPart) / (double)freq.QuadPart;
 }
 
+void App::GraphTrackWriters(GraphSeries& g, bool on)
+{
+    if (!on)
+    {
+        if (g.traceSlot >= 0) Dbg()->Remove(g.traceSlot);
+        g.traceSlot = -1;
+        return;
+    }
+    if (g.traceSlot >= 0 || !m_proc.IsOpen()) return;
+    std::string err;
+    g.traceSlot = Dbg()->Add(m_proc.Pid(), m_proc.Is64(), g.address, (int)std::min<size_t>(8, ValueTypeSize(g.type)),
+                             TraceKind::Writes, err);
+    if (g.traceSlot < 0) Log("Value graph: can't watch the writes to " + g.label + ": " + err);
+    g.writers.clear();
+    g.marks.clear();
+}
+
+// New hits since the last poll become marks at `now` (one per writer per sample).
+void App::GraphPollWriters(GraphSeries& g, float now)
+{
+    if (g.traceSlot < 0) return;
+    for (const TraceHit& h : Dbg()->Hits(g.traceSlot))
+    {
+        auto it = std::find_if(g.writers.begin(), g.writers.end(), [&](const GraphSeries::Writer& w) { return w.address == h.address; });
+        if (it == g.writers.end())
+        {
+            g.writers.push_back({ h.address, h.text, 0 });
+            it = g.writers.end() - 1;
+        }
+        if (h.count > it->count)
+        {
+            g.marks.push_back({ now, (int)(it - g.writers.begin()), (uint32_t)std::min<uint64_t>(h.count - it->count, UINT32_MAX) });
+            it->count = h.count;
+        }
+    }
+}
+
 void App::SampleGraphs()
 {
     if (m_graphs.empty() || m_graphPaused || !m_proc.IsOpen()) return;
@@ -79,6 +117,7 @@ void App::SampleGraphs()
         if (!sz || !m_proc.ReadExact(g.address, buf, sz)) continue;
         g.t.push_back((float)now);
         g.v.push_back((float)NumericAsDouble(g.type, buf));
+        GraphPollWriters(g, (float)now);
         // Drop samples older than the longest window.
         size_t drop = 0;
         while (drop < g.t.size() && g.t[drop] < now - kKeepSeconds) drop++;
@@ -87,6 +126,9 @@ void App::SampleGraphs()
             g.t.erase(g.t.begin(), g.t.begin() + drop);
             g.v.erase(g.v.begin(), g.v.begin() + drop);
         }
+        size_t dropMarks = 0;
+        while (dropMarks < g.marks.size() && g.marks[dropMarks].t < now - kKeepSeconds) dropMarks++;
+        if (dropMarks > 256) g.marks.erase(g.marks.begin(), g.marks.begin() + dropMarks);
     }
 }
 
@@ -106,7 +148,7 @@ void App::DrawGraph()
     ImGui::SliderFloat("##rate", &m_graphRate, 5.0f, 240.0f, "%.0f samples/s", ImGuiSliderFlags_Logarithmic);
     ImGui::SameLine();
     if (ImGui::Button(ICON_DELETE "  Clear samples"))
-        for (auto& g : m_graphs) { g.t.clear(); g.v.clear(); }
+        for (auto& g : m_graphs) { g.t.clear(); g.v.clear(); g.marks.clear(); }
     ImGui::SameLine();
     ImGui::SetNextItemWidth(Px(170));
     ImGui::InputTextWithHint("##gaddr", "address to add", m_graphAddr, sizeof(m_graphAddr));
@@ -153,7 +195,7 @@ void App::DrawGraph()
     hi += pad;
 
     int removeAt = -1;
-    if (ImGui::BeginTable("##legend", 6, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+    if (ImGui::BeginTable("##legend", 7, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
     {
         for (size_t i = 0; i < m_graphs.size(); i++)
         {
@@ -182,12 +224,86 @@ void App::DrawGraph()
             if (mn <= mx) ImGui::TextDisabled("min %s  max %s", FmtNum(mn).c_str(), FmtNum(mx).c_str());
             if (m_mono) ImGui::PopFont();
             ImGui::TableNextColumn();
+            const bool tracking = g.traceSlot >= 0;
+            if (tracking) ImGui::PushStyleColor(ImGuiCol_Text, kColAccent);
+            if (ImGui::SmallButton(tracking ? ICON_PULSE "  Writes##w" : ICON_PULSE "  Writes?##w")) GraphTrackWriters(g, !tracking);
+            if (tracking) ImGui::PopStyleColor();
+            ImGui::SetItemTooltip(tracking ? "Stop watching the writes" :
+                                  "Watch what writes this value: each write shows as a tick under the graph,\n"
+                                  "and the instructions that wrote it are listed below. Uses a debugger slot.");
+            ImGui::TableNextColumn();
             if (ImGui::SmallButton(ICON_DELETE "##rm")) removeAt = (int)i;
             ImGui::PopID();
         }
         ImGui::EndTable();
     }
-    if (removeAt >= 0) m_graphs.erase(m_graphs.begin() + removeAt);
+    if (removeAt >= 0)
+    {
+        GraphTrackWriters(m_graphs[removeAt], false);
+        m_graphs.erase(m_graphs.begin() + removeAt);
+    }
+
+    // --- Writers of the watched series ---
+    size_t writerRows = 0;
+    for (auto& g : m_graphs) writerRows += g.traceSlot >= 0 ? std::max<size_t>(1, g.writers.size()) : 0;
+    if (writerRows)
+    {
+        const float rowH = ImGui::GetTextLineHeightWithSpacing();
+        const float h = std::min(rowH * (float)(writerRows + 1) + Px(6), Px(150));
+        if (ImGui::BeginTable("##writers", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                              ImVec2(0, h)))
+        {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Writer", ImGuiTableColumnFlags_WidthFixed, Px(70));
+            ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, Px(190));
+            ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Writes", ImGuiTableColumnFlags_WidthFixed, Px(70));
+            ImGui::TableHeadersRow();
+            for (size_t i = 0; i < m_graphs.size(); i++)
+            {
+                GraphSeries& g = m_graphs[i];
+                if (g.traceSlot < 0) continue;
+                if (g.writers.empty())
+                {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s: no writes yet", g.label.c_str());
+                    continue;
+                }
+                for (size_t w = 0; w < g.writers.size(); w++)
+                {
+                    const GraphSeries::Writer& wr = g.writers[w];
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::PushID((int)(i * 64 + w));
+                    ImVec2 p = ImGui::GetCursorScreenPos();
+                    const float lh = ImGui::GetTextLineHeight();
+                    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y + lh * 0.2f), ImVec2(p.x + 3, p.y + lh * 0.9f), kSeries[g.color]);
+                    ImGui::Dummy(ImVec2(Px(6), lh));
+                    ImGui::SameLine();
+                    ImGui::Selectable(("W" + std::to_string(w + 1)).c_str(), false,
+                                      ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick);
+                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) ShowDisasm(wr.address);
+                    if (ImGui::BeginPopupContextItem("##wctx"))
+                    {
+                        DrawCodeTools(wr.address, wr.text.c_str());
+                        ImGui::EndPopup();
+                    }
+                    ImGui::TableNextColumn();
+                    if (m_mono) ImGui::PushFont(m_mono);
+                    ImGui::TextUnformatted(m_proc.Symbolize(wr.address).c_str());
+                    ImGui::TableNextColumn();
+                    Syntax::Instruction(wr.text.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%llu", (unsigned long long)wr.count);
+                    if (m_mono) ImGui::PopFont();
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndTable();
+        }
+    }
 
     // --- Plot ---
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -241,6 +357,19 @@ void App::DrawGraph()
         dl->AddCircleFilled(e, 4.5f, ImGui::GetColorU32(ImGuiCol_WindowBg));
         dl->AddCircleFilled(e, 3.0f, kSeries[g.color]);
     }
+    // Writes: a tick per write along the bottom, in the series' colour, one lane per series.
+    {
+        int lane = 0;
+        const float tick = Px(7);
+        for (auto& g : m_graphs)
+        {
+            if (!g.visible || g.traceSlot < 0) continue;
+            const float y1 = b.y - lane * (tick + Px(2)), y0 = y1 - tick;
+            for (const auto& mk : g.marks)
+                if (mk.t >= tStart) dl->AddLine(ImVec2(X(mk.t), y0), ImVec2(X(mk.t), y1), kSeries[g.color], 2.0f);
+            lane++;
+        }
+    }
     dl->PopClipRect();
 
     // Crosshair + tooltip with every visible series at that moment.
@@ -265,6 +394,12 @@ void App::DrawGraph()
                 ImGui::SameLine();
                 ImGui::Text("%s  %s", g.label.c_str(), FmtNum(g.v[k]).c_str());
                 dl->AddCircleFilled(ImVec2(X(g.t[k]), Y(g.v[k])), 4.0f, kSeries[g.color]);
+                // Writes within a few pixels of the cursor.
+                const float nearDt = 4.0f * (tEnd - tStart) / std::max(1.0f, b.x - a.x);
+                for (const auto& mk : g.marks)
+                    if (std::fabs(mk.t - t) <= nearDt && mk.writer < (int)g.writers.size())
+                        ImGui::TextDisabled("    written by W%d  %s%s", mk.writer + 1, g.writers[mk.writer].text.c_str(),
+                                            mk.times > 1 ? ("  x" + std::to_string(mk.times)).c_str() : "");
             }
             ImGui::EndTooltip();
         }

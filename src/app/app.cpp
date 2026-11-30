@@ -524,7 +524,8 @@ void App::DrawMenuBar()
     {
         // The two backends don't share hardware-breakpoint slots, so only switch when nothing is
         // being traced. Close the trace windows first otherwise.
-        bool canSwitch = std::none_of(m_traces.begin(), m_traces.end(), [](const TraceWindow& t) { return t.Running(); });
+        bool canSwitch = std::none_of(m_traces.begin(), m_traces.end(), [](const TraceWindow& t) { return t.Running(); }) &&
+                         std::none_of(m_graphs.begin(), m_graphs.end(), [](const GraphSeries& g) { return g.traceSlot >= 0; });
         ImGui::BeginDisabled(!canSwitch);
         if (ImGui::MenuItem("Windows debugger", nullptr, m_debuggerMode == 0)) m_debuggerMode = 0;
         if (ImGui::MenuItem("VEH debugger (injected)", nullptr, m_debuggerMode == 1)) m_debuggerMode = 1;
