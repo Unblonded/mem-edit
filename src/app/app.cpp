@@ -173,7 +173,6 @@ void App::Detach()
     m_unityViewDump = nullptr;
     m_rttiCache.clear();
     m_cppRunPending = false;
-    m_patches.clear();
     // Undo detours and free their caves while we still have the handle.
     if (m_proc.IsOpen() && m_proc.IsAlive())
     {
@@ -2104,6 +2103,44 @@ void App::StopTrace(TraceWindow& t)
 // Register snapshot of a trace hit. Values are read-only text fields, so they can be selected with
 // the mouse and copied (Ctrl+C); right-click one to copy it, or copy them all at once. "32-bit"
 // shows the low halves (EAX, EDX, R8D...), which is what most game values are held in.
+void App::DrawInstructionActions(uint64_t address, const std::vector<uint8_t>& bytes, const std::string& text)
+{
+    ImGui::BeginDisabled(bytes.empty() || !m_proc.IsOpen());
+    if (const CodePatch* p = m_patchmgr.Find(address))
+    {
+        if (ImGui::Button("Restore original"))
+        {
+            m_patchmgr.Remove(m_proc, address);
+            Log("Restored " + m_proc.Symbolize(address));
+        }
+        ImGui::SetItemTooltip("Currently patched (%s). Puts the original bytes back.", p->label.c_str());
+    }
+    else if (ImGui::Button("Replace with NOPs"))
+    {
+        InstructionRow row;
+        row.address = address;
+        row.bytes = bytes;
+        row.text = text;
+        std::string err;
+        if (m_patchmgr.Nop(m_proc, row, err))
+            Log("NOPed " + std::to_string(bytes.size()) + " bytes at " + m_proc.Symbolize(address) + " (" + text + ")");
+        else Log("Patch failed at " + m_proc.Symbolize(address) + ": " + err);
+    }
+    else ImGui::SetItemTooltip("Overwrites this instruction with NOPs so it no longer runs: whatever it writes\n"
+                               "stays as it is now. Listed in the Decompile window's Patches tab.");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_PIN "  NOP script"))
+        TableAddNopScript(address);
+    ImGui::SetItemTooltip("Adds a cheat-table entry that NOPs this instruction when ticked, found by an AOB\n"
+                          "signature so it keeps working after game updates.");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_CHIP "  Detour script")) TableAddDetourScript(address);
+    ImGui::SetItemTooltip("Adds a cheat-table asm script that runs your own code at this instruction.");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Copy")) ImGui::SetClipboardText((m_proc.Symbolize(address) + " - " + text).c_str());
+}
+
 static void DrawTraceRegs(const TraceRegs& r, ImFont* mono)
 {
     static bool low32 = false;
@@ -2178,6 +2215,15 @@ void App::DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits
     if (m_mono) ImGui::PopFont();
     ImGui::SameLine();
     if (ImGui::SmallButton("Show")) ShowDisasm(t.address);
+    ImGui::SameLine();
+    std::vector<uint8_t> insBytes(hits.empty() ? 0 : hits.front().bytes.size());
+    if (!hits.empty()) insBytes = hits.front().bytes;
+    else if (AobInsn ins = AobDecode(m_proc, t.address); ins.ok)
+    {
+        insBytes.resize((size_t)ins.length);
+        m_proc.Read(t.address, insBytes.data(), insBytes.size());
+    }
+    DrawInstructionActions(t.address, insBytes, t.insText);
 
     const TraceHit* sel = nullptr;
     const float detailsH = Px(175);
@@ -2364,7 +2410,8 @@ void App::DrawTraceWindows()
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(m_proc.Symbolize(h.address).c_str());
                 ImGui::TableNextColumn();
-                if (m_patches.count(h.address)) ImGui::TextColored(kColChanged, "%s  [NOPed]", h.text.c_str());
+                if (const CodePatch* cp = m_patchmgr.Find(h.address); cp && cp->enabled)
+                    ImGui::TextColored(kColChanged, "%s  [%s]", h.text.c_str(), cp->label.c_str());
                 else Syntax::Instruction(h.text.c_str());
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("%s", BytesToHex(h.bytes.data(), h.bytes.size()).c_str());
@@ -2382,43 +2429,11 @@ void App::DrawTraceWindows()
         }
         else
         {
-            bool patched = m_patches.count(sel->address) != 0;
-            if (ImGui::Button("Show in memory view"))
-                BrowseMemory(sel->address);
+            if (ImGui::Button("Show in memory view")) BrowseMemory(sel->address);
             ImGui::SameLine();
             if (ImGui::Button("Decompile function")) StartDecompile(sel->address);
             ImGui::SameLine();
-            ImGui::BeginDisabled(sel->length == 0);
-            if (!patched)
-            {
-                if (ImGui::Button("Replace with NOPs"))
-                {
-                    std::vector<uint8_t> orig(sel->length);
-                    std::vector<uint8_t> nops(sel->length, 0x90);
-                    if (m_proc.ReadExact(sel->address, orig.data(), orig.size()) &&
-                        m_proc.Write(sel->address, nops.data(), nops.size()))
-                    {
-                        m_patches[sel->address] = orig;
-                        Log("NOPed " + std::to_string(sel->length) + " bytes at " + m_proc.Symbolize(sel->address) +
-                            " (" + sel->text + ")");
-                    }
-                    else Log("Patch failed at " + m_proc.Symbolize(sel->address));
-                }
-                ImGui::SetItemTooltip("Overwrites this instruction with NOPs so it no longer runs.");
-            }
-            else if (ImGui::Button("Restore original"))
-            {
-                auto& orig = m_patches[sel->address];
-                if (m_proc.Write(sel->address, orig.data(), orig.size()))
-                {
-                    Log("Restored " + m_proc.Symbolize(sel->address));
-                    m_patches.erase(sel->address);
-                }
-                else Log("Restore failed at " + m_proc.Symbolize(sel->address));
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("Copy")) ImGui::SetClipboardText((m_proc.Symbolize(sel->address) + " - " + sel->text).c_str());
+            DrawInstructionActions(sel->address, sel->bytes, sel->text);
 
             DrawTraceRegs(sel->regs, m_mono);
             ImGui::TextDisabled("RIP/EIP is the instruction after the access, as reported by the CPU.");
@@ -2866,6 +2881,9 @@ void App::DrawDetourMenu(uint64_t a)
         }
         return;
     }
+    if (ImGui::MenuItem(ICON_PIN "  NOP script here (cheat table)")) TableAddNopScript(a);
+    ImGui::SetItemTooltip("Adds a cheat-table entry that stops this instruction from running while ticked\n"
+                          "(freezes what it writes), found by an AOB signature so it survives updates.");
     if (ImGui::MenuItem(ICON_CHIP "  Detour script here (cheat table)")) TableAddDetourScript(a);
     ImGui::SetItemTooltip("Adds an asm script to the cheat table that jumps from this instruction to a new\n"
                           "code cave, runs the original instructions there and jumps back. Write your code\n"

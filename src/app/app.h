@@ -196,7 +196,6 @@ private:
     int m_traceFocus = 0;   // select this tab id on the next frame
     bool StartTraceSlot(TraceWindow& t); // (re)arm a breakpoint for a tab; false + log on failure
     void StopTrace(TraceWindow& t);
-    std::map<uint64_t, std::vector<uint8_t>> m_patches; // instruction address -> original bytes
 
     // Decompile view
     bool m_showDecompile = false;
@@ -373,6 +372,12 @@ private:
     // Memory View right-click: a ready-to-switch-on asm detour at `address` (AOB, cave, the stolen
     // instructions copied over, jump back) added to the table and opened in its editor.
     void TableAddDetourScript(uint64_t address);
+    void TableAddNopScript(uint64_t address);    // asm entry that NOPs the instruction (switchable, survives updates)
+    std::string TableFindLine(uint64_t address);  // "aobscan(INJECT, ...)" or a fixed define(INJECT, ...)
+    void TableAddScript(const std::string& name, std::string script); // new asm entry, selected and shown
+    // Trace / decompiler buttons for one instruction: NOP it in place (Patches), or as a cheat-table
+    // script, or a detour script.
+    void DrawInstructionActions(uint64_t address, const std::vector<uint8_t>& bytes, const std::string& text);
     CheatTable m_table;
     bool m_showTable = false;
     int m_tableSel = 0;                     // selected entry id

@@ -463,22 +463,7 @@ void App::TableAddDetourScript(uint64_t a)
         stolen.push_back(std::move(s));
     }
 
-    // Where the code is found: a signature (unique in its module) survives game updates. It is
-    // searched for in all memory, not just that module: modules named with a build hash
-    // ("game-image-b99f876b74d4a77f.dll") change name with every update, and the scan runs on a
-    // worker thread anyway. Otherwise a fixed module+offset (or a raw address).
-    std::string module;
-    if (ModuleInfo mi; m_proc.ModuleFromAddress(a, mi)) module = mi.name; // plain name, never the quoted form
-    std::string findLine;
-    if (!module.empty())
-    {
-        SigMakerResult sig = MakeSignature(m_proc, a, SigMakerOptions{});
-        if (sig.ok && sig.unique && sig.pattern.resultOffset == 0)
-            findLine = "aobscan(INJECT, " + sig.pattern.ToIda() + ")   // in " + module + "\n";
-    }
-    if (findLine.empty())
-        findLine = "define(INJECT, " + (module.empty() ? ToHex(a) : sym) +
-                   ")   // fixed address: no unique signature here\n";
+    const std::string findLine = TableFindLine(a);
 
     // Copy the stolen instructions into the cave. Branch / RIP-relative targets become names relative
     // to INJECT (define), so they follow the game when it loads somewhere else next time.
@@ -523,17 +508,60 @@ void App::TableAddDetourScript(uint64_t a)
     if (len > 5) script += "  nop " + std::to_string(len - 5) + "\n";
     script += "return:\n";
 
+    TableAddScript("Detour " + sym, std::move(script));
+    Log("Added a detour script for " + sym + " to the cheat table");
+}
+
+std::string App::TableFindLine(uint64_t a)
+{
+    // Where the code is found: a signature (unique in its module) survives game updates. It is
+    // searched for in all memory, not just that module: modules named with a build hash
+    // ("game-image-b99f876b74d4a77f.dll") change name with every update, and the scan runs on a
+    // worker thread anyway. Otherwise a fixed module+offset (or a raw address).
+    std::string module;
+    if (ModuleInfo mi; m_proc.ModuleFromAddress(a, mi)) module = mi.name; // plain name, never the quoted form
+    if (!module.empty())
+    {
+        SigMakerResult sig = MakeSignature(m_proc, a, SigMakerOptions{});
+        if (sig.ok && sig.unique && sig.pattern.resultOffset == 0)
+            return "aobscan(INJECT, " + sig.pattern.ToIda() + ")   // in " + module + "\n";
+    }
+    return "define(INJECT, " + (module.empty() ? ToHex(a) : m_proc.Symbolize(a)) +
+           ")   // fixed address: no unique signature here\n";
+}
+
+void App::TableAddScript(const std::string& name, std::string script)
+{
     CtEntry e;
     e.id = m_table.nextId++;
     e.kind = CtKind::Asm;
-    e.name = "Detour " + sym;
+    e.name = name;
     e.script = std::move(script);
     m_table.entries.push_back(std::move(e));
     if (m_table.game.empty()) m_table.game = m_proc.Name();
     m_tableSel = m_table.nextId - 1;
     m_table.dirty = true;
     OpenWindow(m_showTable, kWinTable);
-    Log("Added a detour script for " + sym + " to the cheat table");
+}
+
+void App::TableAddNopScript(uint64_t a)
+{
+    if (!m_proc.IsOpen()) return;
+    AobInsn ins = AobDecode(m_proc, a);
+    if (!ins.ok || ins.length <= 0)
+    {
+        Log("NOP script: can't decode the instruction at " + m_proc.Symbolize(a));
+        return;
+    }
+    const std::string sym = m_proc.Symbolize(a);
+    std::string script;
+    script += "// Stops " + ins.text + " at " + sym + " from running (" + std::to_string(ins.length) + " bytes).\n";
+    script += "// For a value it writes, that freezes it at whatever it is now. Switching off restores it.\n";
+    script += TableFindLine(a);
+    script += "\nINJECT:\n";
+    script += "  nop " + std::to_string(ins.length) + "\n";
+    TableAddScript("NOP " + ins.text, std::move(script));
+    Log("Added a NOP script for " + sym + " to the cheat table");
 }
 
 // ---------------------------------------------------------------------------------------- UI
