@@ -405,7 +405,7 @@ void App::DrawMenuBar()
 {
     // A taller bar: it doubles as the window's title bar (see Glass::Caption and WM_NCHITTEST).
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                        ImVec2(ImGui::GetStyle().FramePadding.x, (Px(40) - ImGui::GetFontSize()) * 0.5f));
+                        ImVec2(ImGui::GetStyle().FramePadding.x, (Px(33) - ImGui::GetFontSize()) * 0.5f));
     bool barOpen = ImGui::BeginMainMenuBar();
     ImGui::PopStyleVar();
     if (!barOpen) return;
@@ -423,7 +423,7 @@ void App::DrawMenuBar()
     bar->AddLine(ImVec2(barMin.x, barMax.y - 1), ImVec2(barMax.x, barMax.y - 1), IM_COL32(255, 255, 255, 18));
 
     // Brand mark, matching the app icon.
-    const float logo = IM_ROUND(Px(26));
+    const float logo = IM_ROUND(Px(22));
     Glass::AsmLogo(bar, ImVec2(IM_ROUND(barMin.x + Px(12)), IM_ROUND(barMin.y + (barMax.y - barMin.y - logo) * 0.5f)), logo, m_mono);
     ImGui::SetCursorPosX(Px(12) + logo + Px(8));
     const float menusX0 = ImGui::GetCursorScreenPos().x;
