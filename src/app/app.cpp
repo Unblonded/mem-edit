@@ -223,7 +223,9 @@ static std::string ClockNow()
     return buf;
 }
 
-void App::InjectPath(const std::wstring& path)
+void App::InjectPath(const std::wstring& path) { InjectPath(path, m_injectMethod); }
+
+void App::InjectPath(const std::wstring& path, InjectMethod method)
 {
     if (!m_proc.IsOpen()) return;
     auto it = std::find_if(m_injected.begin(), m_injected.end(),
@@ -236,6 +238,7 @@ void App::InjectPath(const std::wstring& path)
         const size_t sep = full.find_last_of("\\/");
         d.name = sep == std::string::npos ? full : full.substr(sep + 1);
         d.folder = sep == std::string::npos ? std::string() : full.substr(0, sep);
+        d.method = method;
         m_injected.push_back(d);
         it = m_injected.end() - 1;
     }
@@ -247,7 +250,6 @@ void App::InjectPath(const std::wstring& path)
     m_showInjected = true;
 
     unsigned long pid = m_proc.Pid();
-    InjectMethod method = m_injectMethod;
     std::string dllName = d.name;
     std::string procName = m_proc.Name();
     std::thread([this, path, pid, method, dllName, procName]() {
@@ -514,6 +516,8 @@ void App::DrawSettingsMenu()
 void App::DrawInjectMethodMenu()
 {
     ImGui::SeparatorText("Method");
+    // Picking a method keeps the menu open, so you can change it again or go on to Choose DLL.
+    ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
     for (int i = 0; i < (int)InjectMethod::Count; i++)
     {
         const InjectMethod m = (InjectMethod)i;
@@ -523,6 +527,7 @@ void App::DrawInjectMethodMenu()
             ImGui::MarkIniSettingsDirty();
         }
     }
+    ImGui::PopItemFlag();
 }
 
 // Tools menu: "Inject DLL" opens a submenu to choose a DLL and the method, then lists
@@ -571,6 +576,16 @@ void App::DrawInjectMenu()
                 else
                 {
                     if (ImGui::MenuItem(ICON_REFRESH "  Inject again")) InjectPath(std::wstring(d.path));
+                    if (ImGui::BeginMenu(ICON_NEEDLE "  Inject with..."))
+                    {
+                        for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
+                        {
+                            const InjectMethod mm = (InjectMethod)mi;
+                            if (ImGui::MenuItem(InjectMethodName(mm)))
+                                InjectPath(std::wstring(d.path), mm);
+                        }
+                        ImGui::EndMenu();
+                    }
                     if (ImGui::MenuItem(ICON_DELETE "  Remove from list")) remove = i;
                 }
                 if (ImGui::MenuItem(ICON_STAR "  Save for quick access", nullptr, IsSavedDll(d.path)))
@@ -594,9 +609,22 @@ void App::DrawInjectMenu()
             const std::string name = sep == std::string::npos ? full : full.substr(sep + 1);
             const bool exists = GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
             ImGui::PushID(1000 + i);
-            if (ImGui::MenuItem((ICON_STAR "  " + name).c_str(), nullptr, false, exists)) InjectPath(p);
+            if (ImGui::BeginMenu((ICON_STAR "  " + name).c_str(), exists))
+            {
+                if (ImGui::MenuItem(("Inject (" + std::string(InjectMethodName(m_injectMethod)) + ")").c_str()))
+                    InjectPath(p);
+                ImGui::SeparatorText("Inject with");
+                for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
+                {
+                    const InjectMethod mm = (InjectMethod)mi;
+                    if (ImGui::MenuItem(InjectMethodName(mm)))
+                        InjectPath(p, mm);
+                }
+                ImGui::EndMenu();
+            }
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip(exists ? "Inject %s" : "Missing: %s", full.c_str());
+                ImGui::SetTooltip(exists ? "Inject %s (%s)" : "Missing: %s", full.c_str(),
+                                  exists ? InjectMethodName(m_injectMethod) : "");
             ImGui::PopID();
         }
         if (ImGui::BeginMenu("Forget saved"))
@@ -706,13 +734,14 @@ void App::DrawInjected()
     // The name column takes what's left; the others fit their contents.
     const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
                                ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings;
-    const int cols = narrow ? 3 : 4;
+    const int cols = narrow ? 3 : 5;
     int remove = -1;
     if (ImGui::BeginTable("##injectedlist", cols, tf))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("DLL", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Status");
+        if (!narrow) ImGui::TableSetupColumn("Method");
         if (!narrow) ImGui::TableSetupColumn("Time");
         ImGui::TableSetupColumn("##actions");
         ImGui::TableHeadersRow();
@@ -762,6 +791,30 @@ void App::DrawInjected()
             if (!narrow)
             {
                 ImGui::TableNextColumn();
+                if (live || busy)
+                {
+                    ImGui::TextDisabled("%s", InjectMethodName(d.method));
+                }
+                else
+                {
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (ImGui::BeginCombo("##m", InjectMethodName(d.method), ImGuiComboFlags_NoArrowButton))
+                    {
+                        for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
+                        {
+                            const InjectMethod mm = (InjectMethod)mi;
+                            if (ImGui::Selectable(InjectMethodName(mm), mm == d.method))
+                                d.method = mm;
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Method to use when re-injecting this DLL");
+                }
+            }
+
+            if (!narrow)
+            {
+                ImGui::TableNextColumn();
                 ImGui::TextDisabled("%s", d.when.c_str());
             }
 
@@ -789,7 +842,7 @@ void App::DrawInjected()
                 }
                 else
                 {
-                    if (ImGui::SmallButton(narrow ? ICON_REFRESH : ICON_REFRESH " Inject")) InjectPath(std::wstring(d.path));
+                    if (ImGui::SmallButton(narrow ? ICON_REFRESH : ICON_REFRESH " Inject")) InjectPath(std::wstring(d.path), d.method);
                     if (narrow && ImGui::IsItemHovered()) ImGui::SetTooltip("Inject again");
                     ImGui::SameLine(0, st.ItemInnerSpacing.x);
                     if (ImGui::SmallButton(ICON_DELETE)) remove = i;

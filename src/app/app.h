@@ -496,7 +496,8 @@ private:
     std::vector<InjectResult> m_injectResults;
     void DrainInjectResults();
     void InjectUserDll();                   // open the file picker and inject
-    void InjectPath(const std::wstring& path); // inject (or re-inject) one DLL, kept in the list
+    void InjectPath(const std::wstring& path); // inject (or re-inject) one DLL using the global method
+    void InjectPath(const std::wstring& path, InjectMethod method); // inject with a specific method
     void UnloadInjected(InjectedDll& d);
     void DrawInjected();
     void DrawInjectMethodCombo(float width);
