@@ -86,6 +86,7 @@ void App::OpenStructure(uint64_t address)
         target->name = "Struct" + std::to_string(target->id);
     }
     target->instances = { AddrText(address) };
+    target->groups = { 0 };
     target->fields.clear();
     target->expanded.clear();
     target->guessed = false;
@@ -124,6 +125,9 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
         }
     }
 
+    s.groups.resize(s.instances.size(), 0);
+    const bool haveB = std::any_of(s.groups.begin(), s.groups.end(), [](uint8_t g) { return g != 0; });
+    if (depth == 0) s.differCount = s.splitCount = 0;
     for (size_t fi = 0; fi < fields.size(); fi++)
     {
         StructField& f = fields[fi];
@@ -131,6 +135,21 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
         const std::string key = OffKey(path, f.offset);
         const bool isPtr = f.kind == FieldKind::Pointer;
         const bool open = isPtr && s.expanded.count(key);
+
+        // Compare the instances: list only what the filter asks for.
+        FieldCompare cmp;
+        if (n > 1)
+        {
+            std::vector<const uint8_t*> vals(n);
+            for (size_t i = 0; i < n; i++) vals[i] = ok[i] && f.offset + fs <= span ? mem[i].data() + f.offset : nullptr;
+            cmp = CompareField(vals, s.groups, fs);
+            if (depth == 0)
+            {
+                s.differCount += !cmp.allSame;
+                s.splitCount += cmp.splitsGroups;
+            }
+            if (!FieldShown(s.filter, cmp)) continue;
+        }
 
         ImGui::TableNextRow();
         ImGui::PushID(key.c_str());
@@ -199,6 +218,7 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
                     d.id = m_structNextId++;
                     d.name = "Struct" + std::to_string(d.id);
                     d.instances = { AddrText(target) };
+                    d.groups = { 0 };
                     m_structFocus = d.id;
                     m_structSaveAt = ImGui::GetTime() + 1.0;
                 }
@@ -239,7 +259,8 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
             const uint8_t* p = mem[i].data() + f.offset;
             std::string text = FormatField(m_proc, f, p, is64);
             ImVec4 colr = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-            if (n > 1 && i > 0 && ok[0] && memcmp(p, mem[0].data() + f.offset, fs) != 0) colr = kColOk;
+            if (haveB && cmp.splitsGroups) colr = kColAccent; // tells group A from group B
+            else if (n > 1 && i > 0 && ok[0] && memcmp(p, mem[0].data() + f.offset, fs) != 0) colr = kColOk;
             if (depth == 0 && i < s.changedAt.size() && s.changedAt[i].size() >= f.offset + fs)
             {
                 float t = -100.0f;
@@ -404,12 +425,21 @@ void App::DrawStructures()
                             if (i == 0 && s.name == "Struct" + std::to_string(s.id)) { s.name = cls; m_structSaveAt = ImGui::GetTime() + 1.0; }
                         }
                     }
+                    if (s.instances.size() > 1)
+                    {
+                        s.groups.resize(s.instances.size(), 0);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(s.groups[i] ? "B##grp" : "A##grp")) s.groups[i] ^= 1, m_structSaveAt = ImGui::GetTime() + 1.0;
+                        ImGui::SetItemTooltip("Compare group. Put e.g. your own player in A and enemies in B, then show\n"
+                                              "fields that are the same within each group but differ between them.");
+                    }
                     if (i > 0)
                     {
                         ImGui::SameLine();
                         if (ImGui::SmallButton(ICON_DELETE "##rm"))
                         {
                             s.instances.erase(s.instances.begin() + i);
+                            if (i < s.groups.size()) s.groups.erase(s.groups.begin() + i);
                             s.last.clear();
                             s.changedAt.clear();
                             ImGui::PopID();
@@ -418,17 +448,31 @@ void App::DrawStructures()
                     }
                     ImGui::PopID();
                 }
-                if (s.instances.size() < 4)
+                if (s.instances.size() < kMaxStructInstances)
                 {
                     if (ImGui::SmallButton(ICON_ADD "  Compare with another instance"))
                     {
                         s.instances.push_back("");
+                        s.groups.resize(s.instances.size(), 0);
+                        s.groups.back() = s.instances.size() > 2 ? s.groups[s.instances.size() - 2] : 1;
                         s.last.clear();
                         s.changedAt.clear();
+                        m_structSaveAt = ImGui::GetTime() + 1.0;
                     }
                     ImGui::SameLine();
-                    ImGui::TextDisabled("Values that differ from #1 are tinted; changes flash.");
                 }
+                if (s.instances.size() > 1)
+                {
+                    static const char* const kFilters[] = { "All fields", "Fields that differ", "Same in each group, A != B",
+                                                            "Fields that are the same" };
+                    ImGui::SetNextItemWidth(Px(210));
+                    int fsel = (int)s.filter;
+                    if (ImGui::Combo("##sfilter", &fsel, kFilters, IM_ARRAYSIZE(kFilters))) s.filter = (StructFilter)fsel;
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%d differ, %d split A/B", s.differCount, s.splitCount);
+                }
+                else
+                    ImGui::TextDisabled("Values that differ from #1 are tinted; changes flash.");
 
                 // (Re)guess the layout from instance #1 when needed.
                 if (bases[0] && (!s.guessed || s.guessedFor != s.instances[0]))
@@ -461,7 +505,10 @@ void App::DrawStructures()
                         ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, Px(70));
                         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, Px(110));
                         for (size_t i = 0; i < s.instances.size(); i++)
-                            ImGui::TableSetupColumn(("#" + std::to_string(i + 1)).c_str(), ImGuiTableColumnFlags_WidthStretch);
+                            ImGui::TableSetupColumn(("#" + std::to_string(i + 1) +
+                                                     (s.instances.size() > 1 ? (i < s.groups.size() && s.groups[i] ? " B" : " A") : ""))
+                                                        .c_str(),
+                                                    ImGuiTableColumnFlags_WidthStretch);
                         ImGui::TableHeadersRow();
                         StructRows(s, s.fields, bases, 0, "");
                         ImGui::EndTable();

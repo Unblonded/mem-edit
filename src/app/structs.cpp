@@ -323,6 +323,37 @@ std::string ExportStruct(const StructDef& s, bool is64)
     return out;
 }
 
+FieldCompare CompareField(const std::vector<const uint8_t*>& values, const std::vector<uint8_t>& groups, uint32_t size)
+{
+    FieldCompare r;
+    const uint8_t* first = nullptr;
+    const uint8_t* firstOf[2] = {};
+    bool groupSame[2] = { true, true };
+    for (size_t i = 0; i < values.size(); i++)
+    {
+        const uint8_t* v = values[i];
+        if (!v) continue;
+        if (!first) first = v;
+        else if (memcmp(v, first, size)) r.allSame = false;
+        const int g = i < groups.size() && groups[i] ? 1 : 0;
+        if (!firstOf[g]) firstOf[g] = v;
+        else if (memcmp(v, firstOf[g], size)) groupSame[g] = false;
+    }
+    r.splitsGroups = firstOf[0] && firstOf[1] && groupSame[0] && groupSame[1] && memcmp(firstOf[0], firstOf[1], size) != 0;
+    return r;
+}
+
+bool FieldShown(StructFilter filter, const FieldCompare& c)
+{
+    switch (filter)
+    {
+    case StructFilter::Differ: return !c.allSame;
+    case StructFilter::SplitGroups: return c.splitsGroups;
+    case StructFilter::Same: return c.allSame;
+    default: return true;
+    }
+}
+
 void SaveStructs(const std::vector<StructDef>& defs, const char* path)
 {
     std::ofstream f(path, std::ios::trunc);
@@ -331,7 +362,8 @@ void SaveStructs(const std::vector<StructDef>& defs, const char* path)
     for (const auto& d : defs)
     {
         f << "struct " << std::hex << d.size << std::dec << " " << d.name << "\n";
-        for (const auto& a : d.instances) f << "addr " << a << "\n";
+        for (size_t i = 0; i < d.instances.size(); i++)
+            f << (i < d.groups.size() && d.groups[i] ? "addrb " : "addr ") << d.instances[i] << "\n";
         for (const auto& fl : d.fields)
             if (fl.user || !fl.name.empty())
                 f << "field " << std::hex << fl.offset << std::dec << " " << FieldKindName(fl.kind) << " " << fl.len << " "
@@ -359,15 +391,20 @@ std::vector<StructDef> LoadStructs(const char* path)
             cur = &out.back();
             cur->id = id++;
             cur->instances.clear();
+            cur->groups.clear();
             ss >> std::hex >> cur->size >> std::dec;
             std::getline(ss >> std::ws, cur->name);
             if (cur->size == 0 || cur->size > 0x10000) cur->size = 0x100;
         }
-        else if (tag == "addr" && cur)
+        else if ((tag == "addr" || tag == "addrb") && cur) // addrb: an instance in compare group B
         {
             std::string a;
             std::getline(ss >> std::ws, a);
-            if (cur->instances.size() < 4) cur->instances.push_back(a);
+            if (cur->instances.size() < kMaxStructInstances)
+            {
+                cur->instances.push_back(a);
+                cur->groups.push_back(tag == "addrb" ? 1 : 0);
+            }
         }
         else if (tag == "field" && cur)
         {
@@ -383,7 +420,7 @@ std::vector<StructDef> LoadStructs(const char* path)
         }
         else if (tag == "end" && cur)
         {
-            if (cur->instances.empty()) cur->instances.push_back("");
+            if (cur->instances.empty()) { cur->instances.push_back(""); cur->groups.push_back(0); }
             cur = nullptr;
         }
     }
