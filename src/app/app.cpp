@@ -2930,6 +2930,7 @@ std::string App::CppStarter() const
         "    switch (site) {\n"
         "    case 0:\n"
         "        Print(\"site 0: arg1=%lld arg2=%lld\\n\", r->rcx, r->rdx);\n"
+        "        Watch(\"last arg1\", (long long)r->rcx);    // live in the Watch table below\n"
         "        // r->rcx = 999;                         // change an argument\n"
         "        // r->rax = 1; r->skipOriginal = 1;      // don't run the function; return 1\n"
         "        break;\n"
@@ -3273,6 +3274,7 @@ void App::DrawCppHooks()
     m_cppScrollToError = false;
     if (edited) m_cppSaveAt = ImGui::GetTime() + 1.0;
 
+    DrawCppWatches(m_cpp);
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Output");
     ImGui::SameLine();
@@ -3318,6 +3320,52 @@ void App::DrawCppHooks()
     ImGui::EndChild();
 
     ImGui::End();
+}
+
+void App::DrawCppWatches(const CppHook& hook)
+{
+    const auto watches = hook.Watches();
+    if (watches.empty()) return;
+    const float rowH = ImGui::GetTextLineHeightWithSpacing();
+    const float h = rowH * (float)(std::min<size_t>(watches.size(), 6) + 1) + Px(6);
+    if (!ImGui::BeginTable("##watches", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV,
+                           ImVec2(-FLT_MIN, h)))
+        return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Watch", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+    ImGui::TableSetupColumn("Updates", ImGuiTableColumnFlags_WidthFixed, Px(80));
+    ImGui::TableHeadersRow();
+    for (size_t i = 0; i < watches.size(); i++)
+    {
+        const auto& w = watches[i];
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::PushID((int)i);
+        ImGui::Selectable(w.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns);
+        if (ImGui::BeginPopupContextItem("##wctx"))
+        {
+            if (ImGui::MenuItem(ICON_COPY "  Copy value")) ImGui::SetClipboardText(w.text.c_str());
+            // A pointer, or an integer that is a readable address: the usual address tools.
+            uint8_t probe = 0;
+            if ((w.type == 5 || w.type == 2 || w.type == 1) && w.bits && m_proc.ReadExact(w.bits, &probe, 1))
+            {
+                ImGui::Separator();
+                if (ImGui::MenuItem(ICON_ADD "  Add to address list")) AddWatch(w.bits, ValueType::Int32, 4);
+                DrawAddressTools(w.bits, ValueType::Int32, 4);
+                if (IsCodeAddress(w.bits)) DrawCodeTools(w.bits);
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::TableNextColumn();
+        if (m_mono) ImGui::PushFont(m_mono);
+        ImGui::TextUnformatted(w.type == 5 ? m_proc.Symbolize(w.bits).c_str() : w.text.c_str());
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%llu", (unsigned long long)w.updates);
+        if (m_mono) ImGui::PopFont();
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
 }
 
 int App::RecommendCaveBytes() const

@@ -797,6 +797,7 @@ void App::TableEditor(CtEntry& e)
         }
     }
 
+    if (e.kind == CtKind::Cpp && e.cpp) DrawCppWatches(*e.cpp);
     const bool showOut = (e.kind == CtKind::Asm && m_tableListingFor == e.id && !m_tableListing.empty()) ||
                          (e.kind == CtKind::Cpp && !e.log.empty());
     const float outH = showOut ? std::max(Px(90), ImGui::GetContentRegionAvail().y * 0.28f) : 0.0f;

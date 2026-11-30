@@ -13,7 +13,9 @@
 //
 //   void OnRun(const char* a)   runs each time you press Run (F6), with the params box as `a`.
 //
-// Helpers: Print(fmt, ...) writes to the window's output live, from any thread; Read<T>(addr) /
+// Helpers: Print(fmt, ...) writes to the window's output live, from any thread; Watch("hp", value)
+// shows the latest value of a variable in the window's Watch table (numbers, bools, pointers - cheap
+// enough to call on every hit); Read<T>(addr) /
 // Write<T>(addr, v) touch the target's memory safely; OriginalAt(site) is the call-original address
 // of a site (Original == OriginalAt(0)), called through Fn<>: Fn<int(int, int)>(Original)(2, 3).
 //
@@ -26,6 +28,7 @@
 #include <cstring>
 #include <vector>
 #include <initializer_list>
+#include <type_traits>
 #include "cpphook_ipc.h"
 
 namespace memhook
@@ -48,6 +51,7 @@ struct Regs
 };
 
 inline cpphookipc::Block* g_block = nullptr;
+inline uint32_t g_loadGen = 0; // this build's loadGen: once a newer build claims the block, stop writing Watch()
 inline uint64_t Original = 0; // site 0's call-original address; cast with Fn<>
 inline uint64_t OriginalAt(int site)
 {
@@ -75,6 +79,52 @@ inline void Print(const char* fmt, ...)
     }
     else b->logDropped += (uint32_t)n;
     InterlockedExchange(&b->logLock, 0);
+}
+
+// The Watch slot for `name`, claimed on first use (nullptr once all of them are taken).
+inline cpphookipc::Watch* WatchSlot(const char* name)
+{
+    using namespace cpphookipc;
+    Block* b = g_block;
+    if (!b || !name || !*name || b->loadGen != g_loadGen) return nullptr;
+    auto find = [&]() -> Watch* {
+        uint32_t n = b->watchCount;
+        if (n > kMaxWatches) n = kMaxWatches;
+        for (uint32_t i = 0; i < n; i++)
+            if (!strncmp(b->watches[i].name, name, sizeof(b->watches[i].name) - 1)) return &b->watches[i];
+        return nullptr;
+    };
+    if (Watch* w = find()) return w;
+    while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
+    Watch* w = find(); // another thread may have claimed it meanwhile
+    if (!w && b->watchCount < kMaxWatches)
+    {
+        w = &b->watches[b->watchCount];
+        strncpy_s(w->name, name, _TRUNCATE);
+        w->type = 0;
+        w->updates = 0;
+        MemoryBarrier();
+        b->watchCount = b->watchCount + 1;
+    }
+    InterlockedExchange(&b->logLock, 0);
+    return w;
+}
+
+// Shows `v` under `name` in the window's Watch table, live.
+template <class T> inline void Watch(const char* name, T v)
+{
+    cpphookipc::Watch* w = WatchSlot(name);
+    if (!w) return;
+    uint64_t bits = 0;
+    uint32_t type;
+    if constexpr (std::is_same_v<T, bool>) { type = 4; bits = v ? 1 : 0; }
+    else if constexpr (std::is_floating_point_v<T>) { type = 3; double d = (double)v; memcpy(&bits, &d, 8); }
+    else if constexpr (std::is_pointer_v<T>) { type = 5; bits = (uint64_t)(uintptr_t)v; }
+    else if constexpr (std::is_signed_v<T>) { type = 1; bits = (uint64_t)(int64_t)v; }
+    else { type = 2; bits = (uint64_t)v; }
+    w->bits = bits;
+    w->type = type;
+    InterlockedIncrement64((volatile LONG64*)&w->updates);
 }
 
 template <class T> inline T Read(uint64_t addr)
@@ -233,6 +283,8 @@ inline DWORD WINAPI Worker(LPVOID)
     }
     // Claim this load. A newer build bumps loadGen again, which retires us so only one worker runs.
     uint32_t myGen = (uint32_t)InterlockedIncrement((volatile LONG*)&blk->loadGen);
+    g_loadGen = myGen;
+    blk->watchCount = 0; // a fresh build starts with an empty Watch table (the old one stops writing it)
     blk->ready = 1;
 
     uint32_t seen = blk->runGen;

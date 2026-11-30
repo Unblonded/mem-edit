@@ -417,6 +417,35 @@ bool CppHook::StartRun(const std::string& args, std::string& error)
     return true;
 }
 
+std::vector<CppHook::WatchValue> CppHook::Watches() const
+{
+    std::vector<WatchValue> out;
+    if (!m_block) return out;
+    const uint32_t n = std::min<uint32_t>((uint32_t)m_block->watchCount, cpphookipc::kMaxWatches);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const cpphookipc::Watch& w = m_block->watches[i];
+        WatchValue v;
+        v.name.assign(w.name, strnlen(w.name, sizeof(w.name)));
+        v.type = w.type;
+        v.bits = w.bits;
+        v.updates = w.updates;
+        char buf[64] = "";
+        switch (v.type)
+        {
+        case 1: snprintf(buf, sizeof(buf), "%lld", (long long)v.bits); break;
+        case 2: snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v.bits); break;
+        case 3: { double d; memcpy(&d, &v.bits, 8); snprintf(buf, sizeof(buf), "%.6g", d); break; }
+        case 4: snprintf(buf, sizeof(buf), "%s", v.bits ? "true" : "false"); break;
+        case 5: snprintf(buf, sizeof(buf), "%llX", (unsigned long long)v.bits); break;
+        default: snprintf(buf, sizeof(buf), "-"); break;
+        }
+        v.text = buf;
+        if (!v.name.empty()) out.push_back(std::move(v));
+    }
+    return out;
+}
+
 void CppHook::DrainOutput(std::string& out)
 {
     if (!m_block || !m_block->logLen) return;

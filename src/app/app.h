@@ -254,7 +254,8 @@ private:
     char m_cppRunArgs[512] = "";      // params passed to OnRun
     bool m_cppInit = false;           // seeded the editor with the starter template yet?
     bool m_cppHighlight = true;       // colour the editor
-    std::string CppStarter() const;                   // the blank OnCall/OnRun template
+    std::string CppStarter() const;
+    void DrawCppWatches(const CppHook& hook); // the build's Watch() values, if it set any                   // the blank OnCall/OnRun template
     std::string CppTemplateFor(uint64_t entry) const; // starter + the original function decompiled
 
     // Structure dissector (structview.cpp)

@@ -50,6 +50,9 @@ public:
 
     // Appends new Print() output from the target (non-blocking; skips a frame if the target holds the lock).
     void DrainOutput(std::string& out);
+    // The loaded build's Watch() values, in the order first set.
+    struct WatchValue { std::string name, text; uint32_t type = 0; uint64_t bits = 0, updates = 0; };
+    std::vector<WatchValue> Watches() const;
     int64_t Hits(int slot) const { return m_block && slot >= 0 && slot < (int)cpphookipc::kMaxSites ? m_block->hits[slot] : 0; }
     uint32_t LoadGen() const { return m_block ? m_block->loadGen : 0; }
     bool Loaded() const { return m_block && m_block->ready; }
