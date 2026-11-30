@@ -2678,6 +2678,10 @@ void App::DrawDetourMenu(uint64_t a)
         }
         return;
     }
+    if (ImGui::MenuItem(ICON_CHIP "  Detour script here (cheat table)")) TableAddDetourScript(a);
+    ImGui::SetItemTooltip("Adds an asm script to the cheat table that jumps from this instruction to a new\n"
+                          "code cave, runs the original instructions there and jumps back. Write your code\n"
+                          "at the marked spot and tick the box to switch it on.");
     if (ImGui::BeginMenu(ICON_FLASH "  Detour this function"))
     {
         if (ImGui::MenuItem(ICON_ADD "  Trampoline cave (original still runs)")) InstallCaveAt(a);

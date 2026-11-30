@@ -3,11 +3,14 @@
 #include "app/app.h"
 #include "app/app_ui.h"
 #include "code/cpphook.h"
+#include "scan/aobscan.h"
 #include "ui/ui.h"
 #include "misc/cpp/imgui_stdlib.h"
 
 #include <windows.h>
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -33,16 +36,20 @@ const char* kAsmTemplate =
     "// Runs when switched on. Switching off restores every byte written here and keeps the\n"
     "// allocated memory for next time, so no [DISABLE] section is needed.\n"
     "//\n"
-    "// aobscanmodule(INJECT, game.exe, 89 46 08 8B 45 ??)   // find the code (survives updates)\n"
-    "// alloc(newmem, 0x1000, INJECT)                       // memory near it\n"
+    "// Tip: right-click an instruction in the Memory View and pick \"Detour script here\"\n"
+    "// to get this filled in for that spot.\n"
+    "//\n"
+    "// Find the code (survives updates), then get memory near it:\n"
+    "// aobscanmodule(INJECT, game.exe, 89 46 08 8B 45 ??)\n"
+    "// alloc(newmem, 0x1000, INJECT)\n"
     "//\n"
     "// newmem:\n"
-    "//   mov dword ptr [rsi+8], 999                         // your code\n"
+    "//   mov dword ptr [rsi+8], 999   // your code\n"
     "//   jmp return\n"
     "//\n"
     "// INJECT:\n"
     "//   jmp newmem\n"
-    "//   nop 1                                             // pad to the end of the instruction\n"
+    "//   nop 1                        // pad to the end of the instruction\n"
     "// return:\n";
 
 const char* kCppTemplate =
@@ -391,6 +398,100 @@ void App::TableAdd(CtKind kind, int nearId)
     m_table.dirty = true;
 }
 
+void App::TableAddDetourScript(uint64_t a)
+{
+    if (!m_proc.IsOpen()) return;
+    const std::string sym = m_proc.Symbolize(a);
+
+    // Instructions overwritten by the 5-byte jmp (whole instructions only).
+    struct Stolen { AobInsn ins; std::vector<uint8_t> bytes; };
+    std::vector<Stolen> stolen;
+    int len = 0;
+    while (len < 5)
+    {
+        AobInsn ins = AobDecode(m_proc, a + len);
+        if (!ins.ok || ins.length <= 0 || ins.text.empty())
+        {
+            Log("Detour script: can't decode the instruction at " + m_proc.Symbolize(a + len));
+            return;
+        }
+        Stolen s{ ins, std::vector<uint8_t>((size_t)ins.length) };
+        m_proc.Read(a + len, s.bytes.data(), s.bytes.size());
+        len += ins.length;
+        stolen.push_back(std::move(s));
+    }
+
+    // Where the code is found: a unique signature inside its module survives game updates;
+    // otherwise a fixed module+offset (or a raw address outside any module).
+    std::string module;
+    if (ModuleInfo mi; m_proc.ModuleFromAddress(a, mi)) module = mi.name; // plain name, never the quoted form
+    std::string findLine;
+    if (!module.empty())
+    {
+        SigMakerResult sig = MakeSignature(m_proc, a, SigMakerOptions{});
+        if (sig.ok && sig.unique && sig.pattern.resultOffset == 0)
+            findLine = "aobscanmodule(INJECT, " + module + ", " + sig.pattern.ToIda() + ")\n";
+    }
+    if (findLine.empty())
+        findLine = "define(INJECT, " + (module.empty() ? ToHex(a) : sym) +
+                   ")   // fixed address: no unique signature here\n";
+
+    // Copy the stolen instructions into the cave. Branch / RIP-relative targets become names relative
+    // to INJECT (define), so they follow the game when it loads somewhere else next time.
+    std::string defines, copied;
+    int refs = 0;
+    for (const Stolen& s : stolen)
+    {
+        std::string text = s.ins.text;
+        if (s.ins.hasTarget)
+        {
+            // Replace the hex number Zydis printed for the target ("0x00007FF6A0001234") with refN.
+            for (size_t p = text.find("0x"); p != std::string::npos; p = text.find("0x", p + 2))
+            {
+                size_t q = p + 2;
+                while (q < text.size() && isxdigit((unsigned char)text[q])) q++;
+                if (q == p + 2 || strtoull(text.substr(p + 2, q - p - 2).c_str(), nullptr, 16) != s.ins.target) continue;
+                const std::string name = "ref" + std::to_string(++refs);
+                const int64_t d = (int64_t)(s.ins.target - a);
+                defines += "define(" + name + ", INJECT" + (d < 0 ? "-" : "+") + ToHex((uint64_t)(d < 0 ? -d : d)) + ")\n";
+                text.replace(p, q - p, name);
+                break;
+            }
+        }
+        std::string line = "  " + text;
+        if (line.size() < 40) line.resize(40, ' ');
+        copied += line + "   // " + BytesToHex(s.bytes.data(), s.bytes.size()) + "\n";
+    }
+
+    std::string script;
+    script += "// Detour at " + sym + " (" + std::to_string(len) + " bytes taken by the jump).\n";
+    script += "// Switching off puts the original bytes back.\n";
+    script += findLine;
+    script += "alloc(newmem, 0x1000, INJECT)\n";
+    script += defines;
+    script += "\nnewmem:\n";
+    script += "  // your code here\n\n";
+    script += "  // original code:\n";
+    script += copied;
+    script += "  jmp return\n\n";
+    script += "INJECT:\n";
+    script += "  jmp newmem\n";
+    if (len > 5) script += "  nop " + std::to_string(len - 5) + "\n";
+    script += "return:\n";
+
+    CtEntry e;
+    e.id = m_table.nextId++;
+    e.kind = CtKind::Asm;
+    e.name = "Detour " + sym;
+    e.script = std::move(script);
+    m_table.entries.push_back(std::move(e));
+    if (m_table.game.empty()) m_table.game = m_proc.Name();
+    m_tableSel = m_table.nextId - 1;
+    m_table.dirty = true;
+    OpenWindow(m_showTable, kWinTable);
+    Log("Added a detour script for " + sym + " to the cheat table");
+}
+
 // ---------------------------------------------------------------------------------------- UI
 
 void App::TableRows(std::vector<CtEntry>& v, int depth)
@@ -588,7 +689,10 @@ void App::TableEditor(CtEntry& e)
     const float outH = showOut ? std::max(Px(90), ImGui::GetContentRegionAvail().y * 0.28f) : 0.0f;
     if (m_mono) ImGui::PushFont(m_mono);
     ImGui::BeginDisabled(e.kind == CtKind::Cpp && (e.active || e.busy));
-    if (ImGui::InputTextMultiline("##src", &e.script, ImVec2(-FLT_MIN, -(outH + (showOut ? ImGui::GetStyle().ItemSpacing.y : 0))),
+    // Fill the rest of the editor. A height of exactly 0 means ImGui's default (~8 lines), which left a
+    // short box and a big empty gap under it, so without the output pane use -FLT_MIN (all the space).
+    const float srcH = showOut ? -(outH + ImGui::GetStyle().ItemSpacing.y) : -FLT_MIN;
+    if (ImGui::InputTextMultiline("##src", &e.script, ImVec2(-FLT_MIN, srcH),
                                   ImGuiInputTextFlags_AllowTabInput))
         m_table.dirty = true;
     ImGui::EndDisabled();

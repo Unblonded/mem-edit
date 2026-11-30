@@ -382,8 +382,11 @@ static bool IEquals(const std::string& a, const std::string& b)
     return true;
 }
 
-bool Process::FindModule(const std::string& name, ModuleInfo& out) const
+bool Process::FindModule(const std::string& rawName, ModuleInfo& out) const
 {
+    // Accept the quoted form Symbolize gives names with dashes or spaces ("my-game.dll").
+    std::string name = rawName;
+    if (name.size() >= 2 && name.front() == '"' && name.back() == '"') name = name.substr(1, name.size() - 2);
     std::lock_guard<std::mutex> lock(m_modMutex);
     for (const auto& m : m_modules)
     {

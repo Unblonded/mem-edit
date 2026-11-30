@@ -864,6 +864,9 @@ void HexView::DrawDisasm(Process& proc)
         if (ImGui::BeginPopupContextItem("##dctx"))
         {
             m_cursor = m_selAnchor = a;
+            if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(ToHex(a).c_str());
+            if (ImGui::MenuItem("Copy as module+offset")) ImGui::SetClipboardText(proc.Symbolize(a).c_str());
+            ImGui::Separator();
             if (onExplain && ok && ImGui::MenuItem("Explain this instruction")) onExplain(text);
             if (drawCodeMenu) drawCodeMenu(a);
             if (drawDetourMenu) drawDetourMenu(a);

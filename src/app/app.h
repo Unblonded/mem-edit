@@ -361,6 +361,9 @@ private:
     void TableAddWatches(bool selectedOnly); // address list entries -> value entries
     bool TableSave(bool saveAs);
     void TableAdd(CtKind kind, int nearId);
+    // Memory View right-click: a ready-to-switch-on asm detour at `address` (AOB, cave, the stolen
+    // instructions copied over, jump back) added to the table and opened in its editor.
+    void TableAddDetourScript(uint64_t address);
     CheatTable m_table;
     bool m_showTable = false;
     int m_tableSel = 0;                     // selected entry id
