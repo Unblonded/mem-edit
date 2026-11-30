@@ -32,6 +32,10 @@ struct PointerScanOptions
     uint64_t maxOffset = 0x800;      // largest +offset added at each hop
     bool allowNegative = false;      // also try offsets down to -maxOffset
     bool staticOnly = true;          // only keep paths whose base is in a module
+    // The last offset is already known (from the instruction that writes the value, e.g. the 0x48 in
+    // [rcx+0x48]): the first hop then only looks for pointers to target - lastOffset.
+    bool knownLastOffset = false;
+    int64_t lastOffset = 0;
     size_t maxResults = 20000;
 
     // Which regions to mine for pointer values (the "pointer map").

@@ -232,6 +232,34 @@ void FillRegContext(ZydisRegisterContext& rc, const TraceRegs& regs)
     rc.values[ZYDIS_REGISTER_RIP] = regs.ip;
     rc.values[ZYDIS_REGISTER_EIP] = regs.ip & 0xFFFFFFFF;
 }
+
+// [reg + disp] (no index, not rip-relative): the field offset a pointer scan can start from.
+void SetFieldOffset(const ZydisDecodedOperand& op, TraceHit& h)
+{
+    const ZydisRegister b = op.mem.base;
+    if (b == ZYDIS_REGISTER_NONE || b == ZYDIS_REGISTER_RIP || b == ZYDIS_REGISTER_EIP ||
+        op.mem.index != ZYDIS_REGISTER_NONE)
+        return;
+    h.hasFieldOffset = true;
+    h.fieldOffset = op.mem.disp.value;
+}
+
+// The memory operand of a decoded instruction that touched [watched, watched+size), for its offset.
+void FindWatchedOperand(const ZydisDecodedInstruction& ins, const ZydisDecodedOperand* ops, uint64_t insAddr,
+                        const ZydisRegisterContext& rc, uint64_t watched, int size, TraceHit& h)
+{
+    for (int o = 0; o < ins.operand_count_visible; o++)
+    {
+        if (ops[o].type != ZYDIS_OPERAND_TYPE_MEMORY || ops[o].mem.type != ZYDIS_MEMOP_TYPE_MEM) continue;
+        ZyanU64 ea = 0;
+        if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&ins, &ops[o], insAddr, &rc, &ea)) && ea < watched + size &&
+            ea + ops[o].size / 8 > watched)
+        {
+            SetFieldOffset(ops[o], h);
+            return;
+        }
+    }
+}
 } // namespace
 
 TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const TraceRegs& regs,
@@ -257,6 +285,9 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
             ZydisFormatter fmt = MakeFormatter();
             hit.text = FormatInsn(fmt, ins, ops, hit.address);
             if (hit.text.empty()) hit.text = BytesToHex(hit.bytes.data(), hit.bytes.size());
+            ZydisRegisterContext rc{};
+            FillRegContext(rc, regs); // a fault comes before the instruction: registers still as it used them
+            FindWatchedOperand(ins, ops, hit.address, rc, watched, watchedSize, hit);
         }
         else
             hit.text = "(could not decode)";
@@ -333,6 +364,8 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
     ZydisFormatter fmt = MakeFormatter();
     hit.text = FormatInsn(fmt, best, bestOps, hit.address);
     if (hit.text.empty()) hit.text = BytesToHex(hit.bytes.data(), hit.bytes.size());
+    // Registers are as they were after the instruction; fine unless it changed its own base register.
+    FindWatchedOperand(best, bestOps, hit.address, rc, watched, watchedSize, hit);
     return hit;
 }
 
@@ -387,6 +420,7 @@ std::vector<TraceHit> DecodeInstructionTargets(HANDLE process, bool is64, const 
         h.regs = regs;
         h.dataSize = std::max(1, (int)op.size / 8);
         h.dataWrite = (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+        SetFieldOffset(op, h);
         out.push_back(std::move(h));
     }
     return out;

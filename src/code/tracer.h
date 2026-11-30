@@ -39,6 +39,10 @@ struct TraceHit
     // `dataSize` how many bytes, `dataWrite` whether it writes them. text/bytes are the instruction.
     int dataSize = 0;
     bool dataWrite = false;
+    // The memory operand was [register + offset] with no index: the register held the start of a
+    // structure and `fieldOffset` is where the value sits in it - the last offset of a pointer path.
+    bool hasFieldOffset = false;
+    int64_t fieldOffset = 0;
 };
 
 // Data breakpoints fire *after* the instruction, so given the instruction pointer afterwards (plus

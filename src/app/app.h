@@ -98,11 +98,15 @@ private:
     void StartTrace(uint64_t address, int size, TraceKind kind);
     void DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits); // one Instruction tab's body
     char m_traceInsExpr[128] = {}; // Tools menu: instruction to trace
+    bool m_ptrUseLastOff = false;  // pointer scan: last offset known
+    char m_ptrLastOff[24] = "0";
     void DrawDecompile();
     void DrawCalculator();
     void DrawOpcodes();
     void DrawPointerScan();
-    void OpenPointerScan(uint64_t target);
+    // knownLastOffset: the offset the writing instruction uses (from a trace) - narrows the scan.
+    void OpenPointerScan(uint64_t target, const int64_t* knownLastOffset = nullptr);
+    void DrawPointerScanFrom(uint64_t target, const TraceHit& h); // trace-row menu item when h has an offset
     void OpenOpcodes(const std::string& query); // Opcodes window searching for `query`
     void DrawDetourMenu(uint64_t address);   // right-click "Detour this function" items
     void OpenDetours(uint64_t entry);        // Decompile window, Detours tab, entry selected

@@ -2258,6 +2258,7 @@ void App::DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits
             {
                 t.selected = h.address;
                 if (ImGui::MenuItem(ICON_ADD "  Add to address list")) AddWatch(h.address, type, h.dataSize);
+                DrawPointerScanFrom(h.address, h);
                 DrawAddressTools(h.address, type, h.dataSize);
                 if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(ToHex(h.address).c_str());
                 ImGui::EndPopup();
@@ -2401,6 +2402,7 @@ void App::DrawTraceWindows()
                 if (ImGui::BeginPopupContextItem("##hitctx"))
                 {
                     t.selected = h.address;
+                    DrawPointerScanFrom(t.address, h);
                     DrawCodeTools(h.address, h.text.c_str());
                     if (ImGui::MenuItem(ICON_COPY "  Copy with instruction"))
                         ImGui::SetClipboardText((m_proc.Symbolize(h.address) + " - " + h.text).c_str());
@@ -4001,12 +4003,29 @@ void App::DrawCalculator()
     ImGui::End();
 }
 
-void App::OpenPointerScan(uint64_t target)
+void App::OpenPointerScan(uint64_t target, const int64_t* knownLastOffset)
 {
     m_showPtrScan = true;
     snprintf(m_ptrTarget, sizeof(m_ptrTarget), "%llX", (unsigned long long)target);
     m_ptrOpts.target = target;
+    m_ptrUseLastOff = knownLastOffset != nullptr;
+    if (knownLastOffset)
+        snprintf(m_ptrLastOff, sizeof(m_ptrLastOff), "%s%llX", *knownLastOffset < 0 ? "-" : "",
+                 (unsigned long long)(*knownLastOffset < 0 ? -*knownLastOffset : *knownLastOffset));
     ImGui::SetWindowFocus(kWinPtrScan);
+}
+
+void App::DrawPointerScanFrom(uint64_t target, const TraceHit& h)
+{
+    if (!h.hasFieldOffset) return;
+    char label[96];
+    snprintf(label, sizeof(label), ICON_SEARCH "  Pointer scan, last offset %s0x%llX", h.fieldOffset < 0 ? "-" : "+",
+             (unsigned long long)(h.fieldOffset < 0 ? -h.fieldOffset : h.fieldOffset));
+    if (ImGui::MenuItem(label)) OpenPointerScan(target, &h.fieldOffset);
+    ImGui::SetItemTooltip("The instruction reaches the value as [register %s 0x%llX], so the register held the start of\n"
+                          "a structure. Every pointer path must end with this offset, which makes the scan much faster.",
+                          h.fieldOffset < 0 ? "-" : "+",
+                          (unsigned long long)(h.fieldOffset < 0 ? -h.fieldOffset : h.fieldOffset));
 }
 
 void App::DrawPointerScan()
@@ -4034,6 +4053,14 @@ void App::DrawPointerScan()
     ImGui::InputText("max offset", m_ptrMaxOffset, sizeof(m_ptrMaxOffset));
     ImGui::SameLine();
     ImGui::Checkbox("negative offsets", &m_ptrAllowNeg);
+    ImGui::Checkbox("last offset is", &m_ptrUseLastOff);
+    ImGui::SetItemTooltip("Known from \"find out what writes to this address\": the offset in the instruction's\n"
+                          "[register + offset]. Only paths ending with it are searched.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!m_ptrUseLastOff);
+    ImGui::SetNextItemWidth(Px(80));
+    ImGui::InputText("##lastoff", m_ptrLastOff, sizeof(m_ptrLastOff), ImGuiInputTextFlags_CharsNoBlank);
+    ImGui::EndDisabled();
 
     const bool busy = m_ptrScan.Busy();
     ImGui::BeginDisabled(busy || !m_proc.IsOpen());
@@ -4051,6 +4078,13 @@ void App::DrawPointerScan()
             m_ptrOpts.maxDepth = m_ptrMaxDepth;
             m_ptrOpts.maxOffset = maxOff ? maxOff : 0x800;
             m_ptrOpts.allowNegative = m_ptrAllowNeg;
+            m_ptrOpts.knownLastOffset = m_ptrUseLastOff;
+            {
+                const bool neg = m_ptrLastOff[0] == '-';
+                uint64_t lv = 0;
+                ParseHexU64(m_ptrLastOff + (neg ? 1 : 0), lv);
+                m_ptrOpts.lastOffset = neg ? -(int64_t)lv : (int64_t)lv;
+            }
             m_ptrOpts.staticOnly = true;
             if (!m_ptrScan.Start(m_proc, m_ptrOpts, err)) m_ptrStatus = err;
             else m_ptrStatus = "Scanning...";

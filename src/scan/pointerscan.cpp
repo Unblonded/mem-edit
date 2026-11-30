@@ -286,9 +286,11 @@ void PointerScanner::Run(const Process* proc, PointerScanOptions o)
             if (m_cancel || emitted.load(std::memory_order_relaxed) >= o.maxResults) return;
             const Node& node = frontier[ni];
 
-            // Pointers whose value V satisfies V + off == node.addr for off in [-hiSpan, loSpan].
+            // Pointers whose value V satisfies V + off == node.addr for off in [-hiSpan, loSpan]
+            // (exactly the known offset at the first hop, when there is one).
             uint64_t lo = node.addr > loSpan ? node.addr - loSpan : 0;
             uint64_t hi = node.addr + hiSpan;
+            if (depth == 0 && o.knownLastOffset) lo = hi = node.addr - (uint64_t)o.lastOffset;
             auto itLo = std::lower_bound(map.begin(), map.end(), lo,
                                          [](const Entry& e, uint64_t val) { return e.v < val; });
             auto itHi = std::upper_bound(map.begin(), map.end(), hi,
