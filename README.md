@@ -6,10 +6,9 @@ A process memory browser / scanner / editor for Windows, built with C++20, Dear 
 
 **Download:** the latest build of `main` is always on the [Nightly release](https://github.com/Unblonded/x90/releases/tag/nightly); tagged versions are under [Releases](https://github.com/Unblonded/x90/releases).
 
-**Requirements:** Windows 10/11 x64. x90 is a single exe, but it needs:
+**Requirements:** Windows 10/11 x64. x90 is a single exe with nothing to install: no DLLs beside it and no Visual C++ Redistributable.
 
-- the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs with games already have; without it Windows reports a missing `MSVCP140.dll` / `VCRUNTIME140.dll`.
-- only for C++ hooks and C++ cheat-table entries: [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the "Desktop development with C++" workload. x90 shows this link itself when it can't find the compiler.
+Only for C++ hooks and C++ cheat-table entries: [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the "Desktop development with C++" workload. x90 shows this link itself when it can't find the compiler.
 
 ## Build
 
