@@ -576,16 +576,6 @@ void App::DrawInjectMenu()
                 else
                 {
                     if (ImGui::MenuItem(ICON_REFRESH "  Inject again")) InjectPath(std::wstring(d.path));
-                    if (ImGui::BeginMenu(ICON_NEEDLE "  Inject with..."))
-                    {
-                        for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
-                        {
-                            const InjectMethod mm = (InjectMethod)mi;
-                            if (ImGui::MenuItem(InjectMethodName(mm)))
-                                InjectPath(std::wstring(d.path), mm);
-                        }
-                        ImGui::EndMenu();
-                    }
                     if (ImGui::MenuItem(ICON_DELETE "  Remove from list")) remove = i;
                 }
                 if (ImGui::MenuItem(ICON_STAR "  Save for quick access", nullptr, IsSavedDll(d.path)))
@@ -609,22 +599,9 @@ void App::DrawInjectMenu()
             const std::string name = sep == std::string::npos ? full : full.substr(sep + 1);
             const bool exists = GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
             ImGui::PushID(1000 + i);
-            if (ImGui::BeginMenu((ICON_STAR "  " + name).c_str(), exists))
-            {
-                if (ImGui::MenuItem(("Inject (" + std::string(InjectMethodName(m_injectMethod)) + ")").c_str()))
-                    InjectPath(p);
-                ImGui::SeparatorText("Inject with");
-                for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
-                {
-                    const InjectMethod mm = (InjectMethod)mi;
-                    if (ImGui::MenuItem(InjectMethodName(mm)))
-                        InjectPath(p, mm);
-                }
-                ImGui::EndMenu();
-            }
+            if (ImGui::MenuItem((ICON_STAR "  " + name).c_str(), nullptr, false, exists)) InjectPath(p);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip(exists ? "Inject %s (%s)" : "Missing: %s", full.c_str(),
-                                  exists ? InjectMethodName(m_injectMethod) : "");
+                ImGui::SetTooltip(exists ? "Inject %s" : "Missing: %s", full.c_str());
             ImGui::PopID();
         }
         if (ImGui::BeginMenu("Forget saved"))
@@ -692,38 +669,54 @@ void App::DrawInjected()
     const float fullW = ImGui::GetContentRegionAvail().x;
     const bool narrow = fullW < Px(340); // icon-only buttons, no time column
 
-    // Toolbar: what fits on one line; the rest drops out or onto the next line.
+    // Toolbar row 1: inject button + default method combo.
     if (Glass::AccentButton(narrow ? ICON_NEEDLE "##inject" : ICON_NEEDLE "  Inject DLL...")) InjectUserDll();
     if (narrow && ImGui::IsItemHovered()) ImGui::SetTooltip("Inject DLL...");
     ImGui::SameLine();
-    DrawInjectMethodCombo(ImClamp(ImGui::GetContentRegionAvail().x * 0.5f, Px(90), Px(150)));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Default:");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Default method for new injections");
+    ImGui::SameLine();
+    DrawInjectMethodCombo(ImClamp(ImGui::GetContentRegionAvail().x * 0.45f, Px(90), Px(150)));
 
     const int loaded = (int)std::count_if(m_injected.begin(), m_injected.end(),
                                           [](const InjectedDll& d) { return d.state == InjectedDll::Loaded; });
+    const int unloaded = (int)std::count_if(m_injected.begin(), m_injected.end(),
+                                            [](const InjectedDll& d) { return d.state == InjectedDll::Unloaded || d.state == InjectedDll::Failed; });
     const int busy = (int)std::count_if(m_injected.begin(), m_injected.end(),
                                         [](const InjectedDll& d) { return d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading; });
-    const bool anyIdle = std::any_of(m_injected.begin(), m_injected.end(),
-                                     [](const InjectedDll& d) { return d.state != InjectedDll::Loaded && d.state != InjectedDll::Injecting && d.state != InjectedDll::Unloading; });
+    const bool anyIdle = unloaded > 0;
+
+    // Status + batch actions on the same line when there's room.
     char count[64];
     if (busy) snprintf(count, sizeof(count), "%d loaded, %d pending", loaded, busy);
     else snprintf(count, sizeof(count), "%d loaded", loaded);
-    const char* clear = narrow ? ICON_DELETE "##clear" : "Clear unloaded";
-    const float clearW = anyIdle ? ImGui::CalcTextSize(clear, nullptr, true).x + st.FramePadding.x * 2 : 0.f;
-    const float countW = ImGui::CalcTextSize(count).x;
-    // Space left on the toolbar line after the method combo.
-    const float room = ImGui::GetContentRegionMax().x - (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x) -
-                       st.ItemSpacing.x;
-    if (room >= countW + (anyIdle ? clearW + st.ItemSpacing.x : 0.f))
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s", count);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s in %s", count, m_proc.Name().c_str());
+
+    // Toolbar row 2: batch actions.
+    if (loaded > 0)
     {
+        if (ImGui::SmallButton(ICON_STOP "  Unload all"))
+            for (auto& d : m_injected)
+                if (d.state == InjectedDll::Loaded) UnloadInjected(d);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Unload all loaded DLLs");
         ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", count);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s in %s", count, m_proc.Name().c_str());
     }
     if (anyIdle)
     {
-        if (room >= clearW) ImGui::SameLine(ImGui::GetContentRegionMax().x - clearW);
-        if (ImGui::Button(clear))
+        if (ImGui::SmallButton(ICON_REFRESH "  Inject all"))
+            for (auto& d : m_injected)
+                if (d.state == InjectedDll::Unloaded || d.state == InjectedDll::Failed)
+                    InjectPath(std::wstring(d.path), d.method);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Re-inject all unloaded DLLs using their per-DLL method");
+        ImGui::SameLine();
+    }
+    if (anyIdle)
+    {
+        if (ImGui::SmallButton(ICON_DELETE "  Clear unloaded"))
             m_injected.erase(std::remove_if(m_injected.begin(), m_injected.end(),
                                             [](const InjectedDll& d) { return d.state != InjectedDll::Loaded && d.state != InjectedDll::Injecting && d.state != InjectedDll::Unloading; }),
                              m_injected.end());
@@ -753,7 +746,15 @@ void App::DrawInjected()
             ImGui::PushID(i);
             ImGui::TableNextRow();
 
+            // Invisible selectable spanning the row for right-click context menu.
             ImGui::TableNextColumn();
+            const float rowMinY = ImGui::GetCursorScreenPos().y;
+            ImGui::Selectable("##row", false,
+                              ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
+                              ImVec2(0, ImGui::GetTextLineHeight()));
+            ImGui::OpenPopupOnItemClick("##ctx", ImGuiPopupFlags_MouseButtonRight);
+            ImGui::SameLine(0, 0);
+            ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowMinY));
             ImGui::PushStyleColor(ImGuiCol_Text, busy                                ? ImGui::GetStyleColorVec4(ImGuiCol_Text)
                                                  : live                              ? kColOk
                                                  : d.state == InjectedDll::Failed    ? kColErr
@@ -849,6 +850,54 @@ void App::DrawInjected()
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove from the list");
                 }
             }
+            // Right-click context menu with full per-DLL options.
+            if (ImGui::BeginPopup("##ctx"))
+            {
+                ImGui::TextDisabled("%s", d.name.c_str());
+                if (!d.folder.empty()) ImGui::TextDisabled("%s", d.folder.c_str());
+                if (!d.when.empty()) ImGui::TextDisabled("Last: %s", d.when.c_str());
+                if (!d.error.empty()) ImGui::TextColored(kColErr, "%s", d.error.c_str());
+                ImGui::Separator();
+                if (!busy)
+                {
+                    if (live)
+                    {
+                        ImGui::TextColored(kColOk, "Loaded via %s", InjectMethodName(d.method));
+                        ImGui::Separator();
+                        if (ImGui::MenuItem(ICON_STOP "  Unload")) UnloadInjected(d);
+                    }
+                    else
+                    {
+                        if (ImGui::MenuItem(ICON_REFRESH "  Inject again", InjectMethodName(d.method)))
+                            InjectPath(std::wstring(d.path), d.method);
+                        if (ImGui::BeginMenu(ICON_NEEDLE "  Inject with..."))
+                        {
+                            for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
+                            {
+                                const InjectMethod mm = (InjectMethod)mi;
+                                if (ImGui::MenuItem(InjectMethodName(mm)))
+                                    InjectPath(std::wstring(d.path), mm);
+                            }
+                            ImGui::EndMenu();
+                        }
+                        ImGui::SeparatorText("Next inject method");
+                        for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
+                        {
+                            const InjectMethod mm = (InjectMethod)mi;
+                            if (ImGui::MenuItem(InjectMethodName(mm), nullptr, mm == d.method))
+                                d.method = mm;
+                        }
+                    }
+                    ImGui::Separator();
+                    const bool saved = IsSavedDll(d.path);
+                    if (ImGui::MenuItem(ICON_STAR "  Save for quick access", nullptr, saved))
+                        ToggleSavedDll(d.path);
+                    if (!live && ImGui::MenuItem(ICON_DELETE "  Remove from list")) remove = i;
+                }
+                else ImGui::TextDisabled("Busy...");
+                ImGui::EndPopup();
+            }
+
             ImGui::PopID();
         }
         ImGui::EndTable();
