@@ -441,7 +441,13 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
 
         // Value / status
         ImGui::TableNextColumn();
-        if (!e.status.empty())
+        if (e.kind == CtKind::Cpp && e.status.rfind("No Visual C++ compiler", 0) == 0)
+        {
+            // The one error the user fixes outside x90: link straight to the installer.
+            ImGui::TextLinkOpenURL(ICON_WARNING " No C++ compiler - download Build Tools", CppHook::kBuildToolsUrl);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.status.c_str());
+        }
+        else if (!e.status.empty())
         {
             ImGui::TextColored(e.busy ? kColAccent : kColErr, "%s", e.status.c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.status.c_str());
@@ -569,6 +575,12 @@ void App::TableEditor(CtEntry& e)
     {
         ImGui::TextDisabled(e.active ? "Switch it off to edit. Switching on rebuilds when the code changed."
                                      : "Needs Visual Studio's C++ compiler. Print() output shows below.");
+        std::string whyNot;
+        if (!e.active && !m_cpp.Available(whyNot))
+        {
+            ImGui::SameLine();
+            ImGui::TextLinkOpenURL(ICON_WARNING " Not installed - download Build Tools", CppHook::kBuildToolsUrl);
+        }
     }
 
     const bool showOut = (e.kind == CtKind::Asm && m_tableListingFor == e.id && !m_tableListing.empty()) ||

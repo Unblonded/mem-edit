@@ -68,6 +68,10 @@ bool WriteFile(const std::string& path, const std::string& text)
 bool CppHook::FindCompiler(std::string& vcvars) const
 {
     if (!m_vcvarsCache.empty()) { vcvars = m_vcvarsCache; return true; }
+    // Not found recently: don't re-run vswhere every frame, but notice an install within a few seconds.
+    const unsigned long long now = GetTickCount64();
+    if (m_missCheckedAt && now - m_missCheckedAt < 5000) return false;
+    m_missCheckedAt = now;
 
     std::string pf = EnvVar("ProgramFiles(x86)");
     if (pf.empty()) pf = EnvVar("ProgramFiles");
@@ -93,8 +97,8 @@ bool CppHook::Available(std::string& whyNot) const
 {
     std::string vc;
     if (FindCompiler(vc)) return true;
-    whyNot = "No Visual C++ compiler was found. Install the \"Desktop development with C++\" workload "
-             "(the same one that builds x90) so cl.exe is available.";
+    whyNot = "No Visual C++ compiler was found. Install the free Visual Studio Build Tools with the "
+             "\"Desktop development with C++\" workload, then try again (no restart of x90 needed).";
     return false;
 }
 

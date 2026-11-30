@@ -23,6 +23,8 @@ public:
     uint32_t Channel() const { return m_channel; }
 
     bool Available(std::string& whyNot) const; // is a C++ compiler (cl.exe via vswhere) reachable?
+    // Where to get it: the free Build Tools installer (pick "Desktop development with C++").
+    static constexpr const char* kBuildToolsUrl = "https://visualstudio.microsoft.com/visual-cpp-build-tools/";
 
     // Opens the target and creates the shared block. Safe to call repeatedly for the same pid.
     bool Attach(const Process& proc, std::string& error);
@@ -69,6 +71,7 @@ private:
     std::string m_buildDir;
     int m_build = 0;
     mutable std::string m_vcvarsCache;
+    mutable unsigned long long m_missCheckedAt = 0; // last failed search (GetTickCount64), so the UI can poll cheaply
     mutable std::string m_envBlock; // VAR=VAL\0...\0 from vcvars, reused for every build
     mutable std::string m_clPath;   // full path to cl.exe
 

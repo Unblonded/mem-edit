@@ -52,7 +52,9 @@ jobs:
           gh release delete nightly --yes --cleanup-tag
           if ($LASTEXITCODE -ne 0) { Write-Host "No previous nightly to replace" }
           $short = $env:GITHUB_SHA.Substring(0, 7)
-          $notes = "Automatic build of ``main`` at $short.`n`nDownload and run **x90.exe** (Windows 10/11 x64, no install needed)."
+          $notes = "Automatic build of ``main`` at $short.`n`nDownload and run **x90.exe** (Windows 10/11 x64, no install needed).`n`n" +
+                   "**Needs:** the [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) if Windows says MSVCP140.dll is missing, " +
+                   "and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++) for C++ hooks only."
           gh release create nightly dist/x90.exe --prerelease --target $env:GITHUB_SHA --title "Nightly ($short)" --notes $notes
           exit $LASTEXITCODE
 
@@ -62,5 +64,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/x90.exe --verify-tag --title "x90 $env:GITHUB_REF_NAME" --generate-notes
+          $needs = "**Needs:** the [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) if Windows says MSVCP140.dll is missing, " +
+                   "and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++) for C++ hooks only."
+          gh release create $env:GITHUB_REF_NAME dist/x90.exe --verify-tag --title "x90 $env:GITHUB_REF_NAME" --generate-notes --notes $needs
           exit $LASTEXITCODE

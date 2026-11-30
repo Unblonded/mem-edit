@@ -2902,7 +2902,10 @@ void App::DrawCppHooks()
 
     std::string whyNot;
     if (!m_cpp.Available(whyNot))
+    {
         ImGui::TextColored(kColErr, ICON_WARNING "  %s", whyNot.c_str());
+        ImGui::TextLinkOpenURL("Download Visual Studio Build Tools", CppHook::kBuildToolsUrl);
+    }
 
     // A site whose detour was removed elsewhere frees its slot (other slots keep their numbers).
     for (auto& e : m_cppSites)
