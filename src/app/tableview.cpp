@@ -135,17 +135,9 @@ void App::TableSetActive(CtEntry& e, bool on)
         return;
     }
     case CtKind::Asm:
-        if (on ? AsmEnable(m_proc, e.script, e.asmState, err) : AsmDisable(m_proc, e.script, e.asmState, err))
-        {
-            e.active = on;
-            e.status.clear();
-            Log(std::string("Table: ") + e.name + (on ? " on" : " off"));
-        }
-        else
-        {
-            e.status = err;
-            Log("Table: " + e.name + ": " + err);
-        }
+        // Off the render thread: aobscan can take seconds. TablePoll picks up the result.
+        TableStartAsmJob(e, on ? CtJob::On : CtJob::Off);
+        e.status = on ? "Switching on..." : "Switching off...";
         return;
     case CtKind::Cpp:
     {
@@ -211,9 +203,58 @@ void App::TableSetActive(CtEntry& e, bool on)
     }
 }
 
+void App::TableStartAsmJob(CtEntry& e, int mode)
+{
+    auto job = std::make_shared<CtJob>();
+    job->mode = (CtJob::Mode)mode;
+    job->state = e.asmState;
+    CtJob* j = job.get(); // the entry owns the job; ~CtJob joins, so the thread never outlives it
+    const Process* proc = &m_proc;
+    job->thread = std::thread([j, proc, script = e.script] {
+        switch (j->mode)
+        {
+        case CtJob::On: j->ok = AsmEnable(*proc, script, j->state, j->err); break;
+        case CtJob::Off: j->ok = AsmDisable(*proc, script, j->state, j->err); break;
+        case CtJob::Check: j->ok = AsmCheck(*proc, script, j->listing, j->err); break;
+        }
+        j->done = true;
+    });
+    e.job = std::move(job);
+    e.busy = 4;
+}
+
+void App::TableFinishAsmJob(CtEntry& e, bool wait)
+{
+    if (!e.job || (!wait && !e.job->done)) return;
+    std::shared_ptr<CtJob> job = std::move(e.job);
+    if (job->thread.joinable()) job->thread.join();
+    e.busy = 0;
+    if (job->mode == CtJob::Check)
+    {
+        m_tableListingFor = e.id;
+        m_tableListing = job->ok ? job->listing : "error: " + job->err;
+        e.status.clear();
+        return;
+    }
+    e.asmState = std::move(job->state);
+    const bool on = job->mode == CtJob::On;
+    if (job->ok)
+    {
+        e.active = on;
+        e.status.clear();
+        Log(std::string("Table: ") + e.name + (on ? " on" : " off"));
+    }
+    else
+    {
+        e.status = job->err;
+        Log("Table: " + e.name + ": " + job->err);
+    }
+}
+
 void App::TablePoll()
 {
     ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.job) TableFinishAsmJob(e, false);
         if (e.kind != CtKind::Cpp || !e.cpp) return;
         std::string err;
         if (e.busy == 1)
@@ -268,6 +309,7 @@ void App::TableDeactivateAll(bool processAlive)
 {
     ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
         std::string err;
+        TableFinishAsmJob(e, true); // let a running switch finish, so what it wrote is undone below
         if (processAlive && e.active && e.kind == CtKind::Asm) AsmDisable(m_proc, e.script, e.asmState, err);
         if (processAlive && e.kind == CtKind::Cpp)
             for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
@@ -421,8 +463,10 @@ void App::TableAddDetourScript(uint64_t a)
         stolen.push_back(std::move(s));
     }
 
-    // Where the code is found: a unique signature inside its module survives game updates;
-    // otherwise a fixed module+offset (or a raw address outside any module).
+    // Where the code is found: a signature (unique in its module) survives game updates. It is
+    // searched for in all memory, not just that module: modules named with a build hash
+    // ("game-image-b99f876b74d4a77f.dll") change name with every update, and the scan runs on a
+    // worker thread anyway. Otherwise a fixed module+offset (or a raw address).
     std::string module;
     if (ModuleInfo mi; m_proc.ModuleFromAddress(a, mi)) module = mi.name; // plain name, never the quoted form
     std::string findLine;
@@ -430,7 +474,7 @@ void App::TableAddDetourScript(uint64_t a)
     {
         SigMakerResult sig = MakeSignature(m_proc, a, SigMakerOptions{});
         if (sig.ok && sig.unique && sig.pattern.resultOffset == 0)
-            findLine = "aobscanmodule(INJECT, " + module + ", " + sig.pattern.ToIda() + ")\n";
+            findLine = "aobscan(INJECT, " + sig.pattern.ToIda() + ")   // in " + module + "\n";
     }
     if (findLine.empty())
         findLine = "define(INJECT, " + (module.empty() ? ToHex(a) : sym) +
@@ -661,13 +705,18 @@ void App::TableEditor(CtEntry& e)
     // Toolbar for the source.
     if (e.kind == CtKind::Asm)
     {
-        if (ImGui::Button(ICON_PLAY "  Check"))
+        ImGui::BeginDisabled(e.busy != 0);
+        if (ImGui::Button(e.busy && e.job && e.job->mode == CtJob::Check ? ICON_PLAY "  Checking..." : ICON_PLAY "  Check"))
         {
-            std::string err;
             m_tableListingFor = e.id;
             if (!m_proc.IsOpen()) m_tableListing = "Attach to the game to check the script.";
-            else if (!AsmCheck(m_proc, e.script, m_tableListing, err)) m_tableListing = "error: " + err;
+            else
+            {
+                m_tableListing = "Checking (scanning for the AOB patterns)...";
+                TableStartAsmJob(e, CtJob::Check);
+            }
         }
+        ImGui::EndDisabled();
         ImGui::SetItemTooltip("Assemble without writing anything and show the bytes");
         ImGui::SameLine();
         ImGui::TextDisabled("aobscanmodule  alloc  define  label  name:  [ENABLE]/[DISABLE] optional");
@@ -677,7 +726,7 @@ void App::TableEditor(CtEntry& e)
         ImGui::TextDisabled(e.active ? "Switch it off to edit. Switching on rebuilds when the code changed."
                                      : "Needs Visual Studio's C++ compiler. Print() output shows below.");
         std::string whyNot;
-        if (!e.active && !m_cpp.Available(whyNot))
+        if (!e.active && !m_cpp.Available(whyNot) && !CppHook::Searching())
         {
             ImGui::SameLine();
             ImGui::TextLinkOpenURL(ICON_WARNING " Not installed - download Build Tools", CppHook::kBuildToolsUrl);
@@ -833,7 +882,7 @@ void App::DrawTable()
             {
                 CtEntry copy = (*parent)[i];
                 std::vector<CtEntry> one{ copy };
-                ForEachEntry(one, [](CtEntry& c, int) { c.active = false; c.busy = 0; c.cpp.reset(); c.asmState = AsmState{}; c.hookEntries.clear(); c.builtSource.clear(); });
+                ForEachEntry(one, [](CtEntry& c, int) { c.active = false; c.busy = 0; c.cpp.reset(); c.job.reset(); c.asmState = AsmState{}; c.hookEntries.clear(); c.builtSource.clear(); });
                 Renumber(one, m_table.nextId);
                 one[0].name += " (copy)";
                 parent->insert(parent->begin() + i + 1, std::move(one[0]));
@@ -847,6 +896,7 @@ void App::DrawTable()
                 parent->erase(parent->begin() + i);
                 ForEachEntry(gone, [&](CtEntry& c, int) {
                     std::string err;
+                    TableFinishAsmJob(c, true);
                     if (c.active && c.kind == CtKind::Asm) AsmDisable(m_proc, c.script, c.asmState, err);
                     if (c.kind == CtKind::Cpp)
                     {

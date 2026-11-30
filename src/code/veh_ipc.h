@@ -18,7 +18,7 @@ struct Slot
 {
     uint32_t active;   // 0/1
     uint32_t size;     // 1, 2, 4 or 8 bytes
-    uint32_t kind;     // 0 = writes, 1 = reads+writes
+    uint32_t kind;     // 0 = writes, 1 = reads+writes, 2 = execute (instruction trace)
     uint32_t _pad;
     uint64_t address;
 };
@@ -26,7 +26,7 @@ struct Slot
 // A register snapshot the agent captured when a breakpoint fired (x64 layout).
 struct Hit
 {
-    uint64_t ip;        // instruction pointer after the access
+    uint64_t ip;        // instruction pointer after the access (execute: the instruction itself)
     uint64_t gp[16];    // rax rcx rdx rbx rsp rbp rsi rdi r8..r15
     uint64_t flags;
     uint32_t slot;      // which watch fired

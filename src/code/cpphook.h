@@ -22,7 +22,9 @@ public:
     ~CppHook() { Detach(); }
     uint32_t Channel() const { return m_channel; }
 
-    bool Available(std::string& whyNot) const; // is a C++ compiler (cl.exe via vswhere) reachable?
+    bool Available(std::string& whyNot) const; // is a C++ compiler (cl.exe via vswhere) reachable? Never blocks.
+    static void WarmUp();    // start looking for the compiler in the background (x90 calls it at startup)
+    static bool Searching(); // the first search hasn't finished yet
     // Where to get it: the free Build Tools installer (pick "Desktop development with C++").
     static constexpr const char* kBuildToolsUrl = "https://visualstudio.microsoft.com/visual-cpp-build-tools/";
 
@@ -60,7 +62,7 @@ private:
     void ApplyWorker(std::vector<uint64_t> trampolines, std::string source);
     bool Compile(const std::string& source, std::string& dllPath, std::string& log);
     bool Inject(const std::string& dll, std::string& error);
-    bool FindCompiler(std::string& vcvars) const;
+    bool FindCompiler(std::string& vcvars, bool wait = false) const; // wait: worker threads only
     bool EnsureEnv(std::string& error) const; // cache the toolchain env + cl.exe path (once)
 
     uint32_t m_channel = 0;
@@ -70,8 +72,6 @@ private:
     cpphookipc::Block* m_block = nullptr;
     std::string m_buildDir;
     int m_build = 0;
-    mutable std::string m_vcvarsCache;
-    mutable unsigned long long m_missCheckedAt = 0; // last failed search (GetTickCount64), so the UI can poll cheaply
     mutable std::string m_envBlock; // VAR=VAL\0...\0 from vcvars, reused for every build
     mutable std::string m_clPath;   // full path to cl.exe
 

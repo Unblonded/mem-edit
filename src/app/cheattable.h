@@ -33,10 +33,12 @@
 #include "core/target.h"
 #include "core/values.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 class CppHook;
@@ -62,6 +64,19 @@ struct AsmState
     std::map<std::string, std::pair<uint64_t, uint32_t>> allocs; // name -> (address, size); kept and reused
 };
 
+// An asm script being switched on/off or checked on a worker thread (an aobscan over the whole
+// game can take seconds). The UI polls `done`, then takes `state` / `err` / `listing` back.
+struct CtJob
+{
+    enum Mode { Off, On, Check } mode = On;
+    std::thread thread;
+    std::atomic<bool> done{ false };
+    bool ok = false;
+    AsmState state;           // in: the entry's state; out: after the run
+    std::string err, listing;
+    ~CtJob() { if (thread.joinable()) thread.join(); }
+};
+
 struct CtEntry
 {
     int id = 0;               // unique within the loaded table (also the C++ channel)
@@ -84,9 +99,10 @@ struct CtEntry
     // Runtime (not saved)
     bool active = false;      // value: frozen; script: enabled
     bool open = true;         // group expanded
-    int busy = 0;             // C++: 1 enabling (building), 2 disabling
+    int busy = 0;             // C++: 1 enabling (building), 2 disabling, 3 OnRun; asm: 4 worker job
     std::string status;       // last error / note shown next to the entry
     AsmState asmState;
+    std::shared_ptr<CtJob> job; // asm: running enable / disable / check
     std::shared_ptr<CppHook> cpp;
     std::vector<uint64_t> hookEntries; // C++: installed detour entries, in site order
     std::string log;          // C++ Print() output / build log

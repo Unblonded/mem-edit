@@ -75,6 +75,7 @@ void App::Init(void* hwnd, ImFont* uiFont, ImFont* monoFont)
     m_hex.monoFont = monoFont;
     m_hex.onAddToList = [this](uint64_t a, ValueType t) { AddWatch(a, t); };
     m_hex.onLog = [this](const std::string& s) { Log(s); };
+    CppHook::WarmUp(); // find the C++ compiler in the background, before anyone needs it
     m_hex.onFindAccess = [this](uint64_t a, int size, TraceKind k) { StartTrace(a, size, k); };
     m_hex.onRequestAttach = [this] { m_openPicker = true; };
     m_hex.drawToolsMenu = [this](uint64_t a, int size) { DrawAddressTools(a, ValueType::Int32, size, false); };
@@ -498,6 +499,25 @@ void App::DrawMenuBar()
         tool(m_showSpeed, kWinSpeed);
         tool(m_showHotkeys, kWinHotkeys);
         tool(m_showCalc, kWinCalc);
+        ImGui::SeparatorText("Debug");
+        ImGui::BeginDisabled(!m_proc.IsOpen());
+        ImGui::TextDisabled("What addresses does an instruction access?");
+        ImGui::SetNextItemWidth(Px(200));
+        const bool go = ImGui::InputTextWithHint("##traceins", "game.exe+1A2B30", m_traceInsExpr, sizeof(m_traceInsExpr),
+                                                 ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if ((ImGui::Button("Trace") || go) && m_traceInsExpr[0])
+        {
+            uint64_t a = 0;
+            std::string err;
+            if (EvaluateAddress(m_proc, m_traceInsExpr, a, &err))
+            {
+                StartTrace(a, 1, TraceKind::Instruction);
+                ImGui::CloseCurrentPopup();
+            }
+            else Log("Trace: " + err);
+        }
+        ImGui::EndDisabled();
         //@TOOLS@
         ImGui::EndMenu();
     }
@@ -1999,6 +2019,25 @@ void App::DrawAbout()
 
 // ---------------------------------------------------------------------------
 
+static const char* TraceTitle(TraceKind k)
+{
+    return k == TraceKind::Writes ? "Writes: " : k == TraceKind::Accesses ? "Accesses: " : "Addresses used by ";
+}
+
+// The value type an instruction's memory operand most likely holds: floats for SSE scalar moves.
+static ValueType TypeForAccess(const TraceHit& h)
+{
+    const bool xmm = h.text.find("xmm") != std::string::npos;
+    switch (h.dataSize)
+    {
+    case 1: return ValueType::UInt8;
+    case 2: return ValueType::Int16;
+    case 4: return xmm ? ValueType::Float : ValueType::Int32;
+    case 8: return xmm ? ValueType::Double : ValueType::Int64;
+    default: return ValueType::ByteArray;
+    }
+}
+
 void App::StartTrace(uint64_t address, int size, TraceKind kind)
 {
     if (!m_proc.IsOpen()) return;
@@ -2018,6 +2057,17 @@ void App::StartTrace(uint64_t address, int size, TraceKind kind)
     t.address = address;
     t.size = size;
     t.label = m_proc.Symbolize(address);
+    if (kind == TraceKind::Instruction)
+    {
+        AobInsn ins = AobDecode(m_proc, address);
+        if (!ins.ok)
+        {
+            Log("Trace: can't decode an instruction at " + t.label);
+            return;
+        }
+        t.insText = ins.text;
+        t.size = 1;
+    }
     if (!StartTraceSlot(t)) return;
     m_traceFocus = t.id;
     m_traces.push_back(t);
@@ -2034,8 +2084,9 @@ bool App::StartTraceSlot(TraceWindow& t)
     }
     t.slot = slot;
     t.frozen.clear();
-    Log(std::string("Watching ") + (t.kind == TraceKind::Writes ? "writes to " : "accesses to ") + t.label +
-        " with hardware breakpoint DR" + std::to_string(slot));
+    Log(std::string("Watching ") +
+        (t.kind == TraceKind::Writes ? "writes to " : t.kind == TraceKind::Accesses ? "accesses to " : "the addresses used by ") +
+        t.label + " with hardware breakpoint DR" + std::to_string(slot));
     return true;
 }
 
@@ -2045,7 +2096,115 @@ void App::StopTrace(TraceWindow& t)
     t.frozen = Dbg()->Hits(t.slot);
     Dbg()->Remove(t.slot);
     t.slot = -1;
-    Log("Stopped watching " + t.label + " (" + std::to_string(t.frozen.size()) + " instruction(s) kept)");
+    Log("Stopped watching " + t.label + " (" + std::to_string(t.frozen.size()) +
+        (t.kind == TraceKind::Instruction ? " address(es) kept)" : " instruction(s) kept)"));
+}
+
+static void DrawTraceRegs(const TraceRegs& r)
+{
+    const int n = r.is64 ? 16 : 8;
+    if (!ImGui::BeginTable("##regs", 4, ImGuiTableFlags_SizingStretchSame)) return;
+    for (int i = 0; i < n; i++)
+    {
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%-3s", AccessTracer::RegName(i, r.is64));
+        ImGui::SameLine();
+        ImGui::Text("%s", ToHex(r.gp[i], r.is64 ? 16 : 8).c_str());
+    }
+    ImGui::TableNextColumn();
+    ImGui::TextDisabled("%s", r.is64 ? "RIP" : "EIP");
+    ImGui::SameLine();
+    ImGui::Text("%s", ToHex(r.ip, r.is64 ? 16 : 8).c_str());
+    ImGui::TableNextColumn();
+    ImGui::TextDisabled("FLG");
+    ImGui::SameLine();
+    ImGui::Text("%08llX", (unsigned long long)r.flags);
+    ImGui::EndTable();
+}
+
+void App::DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits)
+{
+    ImGui::TextDisabled("Instruction");
+    ImGui::SameLine();
+    if (m_mono) ImGui::PushFont(m_mono);
+    Syntax::Instruction(t.insText.c_str());
+    if (m_mono) ImGui::PopFont();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Show")) ShowDisasm(t.address);
+
+    const TraceHit* sel = nullptr;
+    const float detailsH = Px(150);
+    ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
+                         ImGuiTableFlags_Resizable;
+    if (ImGui::BeginTable("##targets", 4, tf, ImVec2(0, -detailsH)))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, Px(60));
+        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+        ImGui::TableSetupColumn("Access", ImGuiTableColumnFlags_WidthFixed, Px(90));
+        ImGui::TableSetupColumn("Value now", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableHeadersRow();
+        if (m_mono) ImGui::PushFont(m_mono);
+        for (const auto& h : hits)
+        {
+            const ValueType type = TypeForAccess(h);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::PushID((void*)(uintptr_t)h.address);
+            const bool selected = t.selected == h.address;
+            if (selected) sel = &h;
+            char cnt[32];
+            snprintf(cnt, sizeof(cnt), "%llu", (unsigned long long)h.count);
+            if (ImGui::Selectable(cnt, selected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
+            {
+                t.selected = h.address;
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) AddWatch(h.address, type, h.dataSize);
+            }
+            ImGui::SetItemTooltip("Double-click to add it to the address list");
+            if (ImGui::BeginPopupContextItem("##tgtctx"))
+            {
+                t.selected = h.address;
+                if (ImGui::MenuItem(ICON_ADD "  Add to address list")) AddWatch(h.address, type, h.dataSize);
+                DrawAddressTools(h.address, type, h.dataSize);
+                if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(ToHex(h.address).c_str());
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(AddrText(h.address).c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s %d byte%s", h.dataWrite ? "write" : "read", h.dataSize, h.dataSize == 1 ? "" : "s");
+            ImGui::TableNextColumn();
+            uint8_t buf[64];
+            const size_t n = (size_t)std::min(h.dataSize, (int)sizeof(buf));
+            if (m_proc.ReadExact(h.address, buf, n)) ImGui::TextUnformatted(FormatValue(type, buf, n, false).c_str());
+            else ImGui::TextDisabled("??");
+        }
+        if (m_mono) ImGui::PopFont();
+        ImGui::EndTable();
+    }
+
+    ImGui::BeginChild("##details", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    if (hits.empty())
+        ImGui::TextDisabled(t.Running() ? "Waiting for the instruction to run. Do whatever in the game makes it run\n"
+                                          "(for a health write: take damage)."
+                                        : "The instruction didn't run while it was traced.");
+    else if (!sel)
+        ImGui::TextDisabled("Select an address to see the registers the last time it was used.\n"
+                            "Double-click one to add it to the address list.");
+    else
+    {
+        if (ImGui::Button(ICON_ADD "  Add to address list")) AddWatch(sel->address, TypeForAccess(*sel), sel->dataSize);
+        ImGui::SameLine();
+        if (ImGui::Button("Browse memory")) BrowseMemory(sel->address);
+        ImGui::SameLine();
+        if (ImGui::Button("Copy")) ImGui::SetClipboardText(ToHex(sel->address).c_str());
+        if (m_mono) ImGui::PushFont(m_mono);
+        DrawTraceRegs(sel->regs);
+        if (m_mono) ImGui::PopFont();
+        ImGui::TextDisabled("Registers just before the instruction ran (the last time it used this address).");
+    }
+    ImGui::EndChild();
 }
 
 void App::DrawTraceWindows()
@@ -2068,7 +2227,7 @@ void App::DrawTraceWindows()
     for (auto& t : m_traces)
     {
         std::string title = std::string(t.Running() ? "" : "[stopped] ") +
-                            (t.kind == TraceKind::Writes ? "Writes: " : "Accesses: ") + t.label +
+                            TraceTitle(t.kind) + t.label +
                             "###trace" + std::to_string(t.id);
         ImGuiTabItemFlags tif = 0;
         if (m_traceFocus == t.id) tif |= ImGuiTabItemFlags_SetSelected;
@@ -2077,10 +2236,18 @@ void App::DrawTraceWindows()
         std::vector<TraceHit> hits = t.Running() ? Dbg()->Hits(t.slot) : t.frozen;
         std::string err = t.Running() ? Dbg()->Error() : std::string();
         const char* dbgName = m_debuggerMode == 1 ? "VEH debugger (injected)" : "Windows debugger";
+        const bool insTrace = t.kind == TraceKind::Instruction;
         if (!t.Running())
-            ImGui::TextDisabled("Stopped - %d byte(s) at %s. Results kept; the breakpoint is free.", t.size,
-                                AddrText(t.address).c_str());
+        {
+            if (insTrace)
+                ImGui::TextDisabled("Stopped - instruction at %s. Results kept; the breakpoint is free.", t.label.c_str());
+            else
+                ImGui::TextDisabled("Stopped - %d byte(s) at %s. Results kept; the breakpoint is free.", t.size,
+                                    AddrText(t.address).c_str());
+        }
         else if (!err.empty()) ImGui::TextColored(kColErr, "%s", err.c_str());
+        else if (Dbg()->Attached() && insTrace)
+            ImGui::TextColored(kColOk, "%s - breakpoint on the instruction at %s (DR%d)", dbgName, t.label.c_str(), t.slot);
         else if (Dbg()->Attached())
             ImGui::TextColored(kColOk, "%s - watching %d byte(s) at %s (DR%d)", dbgName, t.size,
                                AddrText(t.address).c_str(), t.slot);
@@ -2103,8 +2270,14 @@ void App::DrawTraceWindows()
             ImGui::SetItemTooltip("Arm the breakpoint again (starts with an empty list).");
         }
         ImGui::SameLine();
-        ImGui::TextDisabled("%zu instruction(s).%s", hits.size(),
+        ImGui::TextDisabled("%zu %s.%s", hits.size(), insTrace ? "address(es)" : "instruction(s)",
                             t.Running() ? " The target is paused briefly on every hit." : "");
+        if (insTrace)
+        {
+            DrawInstructionTrace(t, hits);
+            ImGui::EndTabItem();
+            continue;
+        }
 
         const TraceHit* sel = nullptr;
         float detailsH = Px(150);
@@ -2203,27 +2376,7 @@ void App::DrawTraceWindows()
             if (ImGui::Button("Copy")) ImGui::SetClipboardText((m_proc.Symbolize(sel->address) + " - " + sel->text).c_str());
 
             if (m_mono) ImGui::PushFont(m_mono);
-            const TraceRegs& r = sel->regs;
-            int n = r.is64 ? 16 : 8;
-            if (ImGui::BeginTable("##regs", 4, ImGuiTableFlags_SizingStretchSame))
-            {
-                for (int i = 0; i < n; i++)
-                {
-                    ImGui::TableNextColumn();
-                    ImGui::TextDisabled("%-3s", AccessTracer::RegName(i, r.is64));
-                    ImGui::SameLine();
-                    ImGui::Text("%s", ToHex(r.gp[i], r.is64 ? 16 : 8).c_str());
-                }
-                ImGui::TableNextColumn();
-                ImGui::TextDisabled("%s", r.is64 ? "RIP" : "EIP");
-                ImGui::SameLine();
-                ImGui::Text("%s", ToHex(r.ip, r.is64 ? 16 : 8).c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextDisabled("FLG");
-                ImGui::SameLine();
-                ImGui::Text("%08llX", (unsigned long long)r.flags);
-                ImGui::EndTable();
-            }
+            DrawTraceRegs(sel->regs);
             if (m_mono) ImGui::PopFont();
             ImGui::TextDisabled("RIP/EIP is the instruction after the access, as reported by the CPU.");
         }
@@ -2905,7 +3058,9 @@ void App::DrawCppHooks()
     }
 
     std::string whyNot;
-    if (!m_cpp.Available(whyNot))
+    if (!m_cpp.Available(whyNot) && CppHook::Searching())
+        ImGui::TextDisabled("%s", whyNot.c_str());
+    else if (!whyNot.empty())
     {
         ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
         ImGui::TextWrapped(ICON_WARNING "  %s", whyNot.c_str());
@@ -4115,6 +4270,7 @@ void App::DrawAddressTools(uint64_t address, ValueType type, int size, bool brow
 
 void App::DrawCodeTools(uint64_t address)
 {
+    if (ImGui::MenuItem(ICON_SEARCH "  Find out what addresses this accesses")) StartTrace(address, 1, TraceKind::Instruction);
     if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(address);
     if (ImGui::MenuItem(ICON_FLASH "  Hook with C++ here")) OpenCppHooks(address);
     if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(address);

@@ -445,7 +445,15 @@ bool Assemble(const Process& proc, const std::vector<std::pair<int, std::string>
                 o.start = m.base;
                 o.end = m.base + m.size;
             }
+            // Code first: a copy of the same bytes in a heap or data buffer must not win over the
+            // real instructions. Data patterns (no executable match) still fall back to all memory.
+            o.executableOnly = true;
             auto hits = AobFind(proc, p, o, 2);
+            if (hits.empty())
+            {
+                o.executableOnly = false;
+                hits = AobFind(proc, p, o, 2);
+            }
             if (hits.empty()) return fail(ln, "pattern for " + a[0] + " not found (game updated?)");
             st.symbols[Lower(a[0])] = hits[0];
             continue;

@@ -25,9 +25,17 @@ int VehTracer::Add(DWORD pid, bool is64, uint64_t address, int size, TraceKind k
         return -1;
     }
 
-    // Hardware watchpoints must be 1, 2, 4 or 8 bytes and naturally aligned.
+    if (kind == TraceKind::Instruction && m_method == 1)
+    {
+        error = "Tracing an instruction needs a hardware breakpoint: switch the VEH debugger to the hardware "
+                "method, or use the Windows debugger.";
+        return -1;
+    }
+
+    // Hardware watchpoints must be 1, 2, 4 or 8 bytes and naturally aligned (execute: length 1).
     int len = 8;
     while (len > 1 && (len > size || address % len != 0)) len /= 2;
+    if (kind == TraceKind::Instruction) len = 1;
 
     m_pid = pid;
     m_is64 = is64;
@@ -214,7 +222,7 @@ void VehTracer::PushConfig()
         const Slot& s = m_slots[i];
         m_block->slots[i].active = s.used ? 1 : 0;
         m_block->slots[i].size = (uint32_t)s.size;
-        m_block->slots[i].kind = s.kind == TraceKind::Writes ? 0 : 1;
+        m_block->slots[i].kind = s.kind == TraceKind::Writes ? 0 : s.kind == TraceKind::Instruction ? 2 : 1;
         m_block->slots[i].address = s.address;
     }
     InterlockedIncrement((volatile LONG*)&m_block->configGen);
@@ -222,6 +230,25 @@ void VehTracer::PushConfig()
 
 void VehTracer::Record(int slot, const vehipc::Hit& h)
 {
+    TraceRegs r;
+    r.is64 = m_is64;
+    for (int i = 0; i < 16; i++) r.gp[i] = h.gp[i];
+    r.ip = h.ip;
+    r.flags = h.flags;
+
+    bool isInstruction;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        isInstruction = m_slots[slot].used && m_slots[slot].kind == TraceKind::Instruction;
+    }
+    if (isInstruction)
+    {
+        std::vector<TraceHit> found = DecodeInstructionTargets(m_process, m_is64, r);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_slots[slot].used) MergeInstructionTargets(m_slots[slot].hits, std::move(found));
+        return;
+    }
+
     uint64_t watched;
     int size;
     {
@@ -237,12 +264,6 @@ void VehTracer::Record(int slot, const vehipc::Hit& h)
         watched = s.address;
         size = s.size;
     }
-
-    TraceRegs r;
-    r.is64 = m_is64;
-    for (int i = 0; i < 16; i++) r.gp[i] = h.gp[i];
-    r.ip = h.ip;
-    r.flags = h.flags;
 
     TraceHit hit = DecodeTraceHit(m_process, m_is64, h.ip, r, watched, size, m_method == 1);
     hit.count = 1;

@@ -44,9 +44,10 @@ int AccessTracer::Add(DWORD pid, bool is64, uint64_t address, int size, TraceKin
             error = "All 4 hardware breakpoints are in use. Close a trace window first.";
             return -1;
         }
-        // Hardware watchpoints must be 1, 2, 4 or 8 bytes and naturally aligned.
+        // Hardware watchpoints must be 1, 2, 4 or 8 bytes and naturally aligned (execute: length 1).
         int len = 8;
         while (len > 1 && (len > size || address % len != 0)) len /= 2;
+        if (kind == TraceKind::Instruction) len = 1;
         Slot& s = m_slots[slot];
         s = Slot{};
         s.used = true;
@@ -131,7 +132,8 @@ void AccessTracer::ApplyToThread(HANDLE thread)
             const Slot& s = m_slots[i];
             if (!s.used) continue;
             dr[i] = s.address;
-            DWORD64 rw = s.kind == TraceKind::Writes ? 1 : 3; // 01 = write, 11 = read/write
+            // 00 = execute (length must be 0), 01 = write, 11 = read/write
+            DWORD64 rw = s.kind == TraceKind::Instruction ? 0 : s.kind == TraceKind::Writes ? 1 : 3;
             DWORD64 len = s.size == 1 ? 0 : s.size == 2 ? 1 : s.size == 8 ? 2 : 3;
             dr7 |= 1ull << (i * 2);                         // local enable
             dr7 |= (rw << (16 + i * 4)) | (len << (18 + i * 4));
@@ -279,6 +281,87 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
     return hit;
 }
 
+namespace
+{
+void FillRegContext(ZydisRegisterContext& rc, const TraceRegs& regs)
+{
+    for (int i = 0; i < 16; i++)
+    {
+        rc.values[ZYDIS_REGISTER_RAX + i] = regs.gp[i];
+        if (i < 8) rc.values[ZYDIS_REGISTER_EAX + i] = regs.gp[i] & 0xFFFFFFFF;
+        else rc.values[ZYDIS_REGISTER_R8D + (i - 8)] = regs.gp[i] & 0xFFFFFFFF;
+    }
+    rc.values[ZYDIS_REGISTER_RIP] = regs.ip;
+    rc.values[ZYDIS_REGISTER_EIP] = regs.ip & 0xFFFFFFFF;
+}
+} // namespace
+
+std::vector<TraceHit> DecodeInstructionTargets(HANDLE process, bool is64, const TraceRegs& regs)
+{
+    std::vector<TraceHit> out;
+    uint8_t ib[16] = {};
+    SIZE_T got = 0;
+    for (size_t k = sizeof(ib); k > 0 && !got; k--) // shorter reads at the end of a readable page
+        if (!ReadProcessMemory(process, (LPCVOID)regs.ip, ib, k, &got)) got = 0;
+    ZydisDecoder dec;
+    if (is64) ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    else ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!got || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, ib, got, &ins, ops))) return out;
+
+    ZydisFormatter fmt;
+    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
+    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
+    char text[256];
+    std::string insText = ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible, text,
+                                                                         sizeof(text), regs.ip, nullptr))
+                              ? std::string(text)
+                              : BytesToHex(ib, ins.length);
+    ZydisRegisterContext rc{};
+    FillRegContext(rc, regs);
+    // All operands, hidden ones too (movs / stos use rsi / rdi without naming them); lea only
+    // computes an address (AGEN), it doesn't touch memory.
+    for (int o = 0; o < ins.operand_count; o++)
+    {
+        const ZydisDecodedOperand& op = ops[o];
+        if (op.type != ZYDIS_OPERAND_TYPE_MEMORY || op.mem.type != ZYDIS_MEMOP_TYPE_MEM) continue;
+        ZyanU64 ea = 0;
+        if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&ins, &op, regs.ip, &rc, &ea))) continue;
+        if (!is64) ea &= 0xFFFFFFFF;
+        TraceHit h;
+        h.address = ea;
+        h.count = 1;
+        h.length = ins.length;
+        h.bytes.assign(ib, ib + ins.length);
+        h.text = insText;
+        h.regs = regs;
+        h.dataSize = std::max(1, (int)op.size / 8);
+        h.dataWrite = (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+        out.push_back(std::move(h));
+    }
+    return out;
+}
+
+void MergeInstructionTargets(std::map<uint64_t, TraceHit>& hits, std::vector<TraceHit>&& found)
+{
+    for (TraceHit& h : found)
+    {
+        auto it = hits.find(h.address);
+        if (it == hits.end()) { hits.emplace(h.address, std::move(h)); continue; }
+        it->second.count++;
+        it->second.regs = h.regs;
+        it->second.dataWrite |= h.dataWrite;
+    }
+}
+
+void AccessTracer::RecordInstruction(int slot, const TraceRegs& regs)
+{
+    std::vector<TraceHit> found = DecodeInstructionTargets(m_process, m_is64, regs); // outside the lock
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_slots[slot].used) MergeInstructionTargets(m_slots[slot].hits, std::move(found));
+}
+
 void AccessTracer::Record(int slot, const TraceRegs& regs)
 {
     uint64_t watched;
@@ -335,12 +418,35 @@ bool AccessTracer::HandleSingleStep(HANDLE thread)
         }
     }
 
+    bool execute = false;
     for (int i = 0; i < kSlots; i++)
-        if (bits & (1ull << i)) Record(i, r);
+    {
+        if (!(bits & (1ull << i))) continue;
+        bool isInstruction;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            isInstruction = m_slots[i].used && m_slots[i].kind == TraceKind::Instruction;
+        }
+        if (isInstruction) { RecordInstruction(i, r); execute = true; }
+        else Record(i, r);
+    }
 
-    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    // An execute breakpoint fires *before* the instruction and would fire again forever: the resume
+    // flag (RF) lets this one execution through.
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | (execute && m_is64 ? CONTEXT_CONTROL : 0);
     ctx.Dr6 = 0;
+    if (execute && m_is64) ctx.EFlags |= 0x10000;
     SetThreadContext(thread, &ctx);
+    if (execute && !m_is64)
+    {
+        WOW64_CONTEXT w{};
+        w.ContextFlags = WOW64_CONTEXT_CONTROL;
+        if (Wow64GetThreadContext(thread, &w))
+        {
+            w.EFlags |= 0x10000;
+            Wow64SetThreadContext(thread, &w);
+        }
+    }
     return true;
 }
 

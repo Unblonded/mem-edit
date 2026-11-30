@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <algorithm>
 #include <fstream>
+#include <mutex>
+#include <thread>
 
 using namespace cpphookipc;
 
@@ -65,40 +67,87 @@ bool WriteFile(const std::string& path, const std::string& text)
 }
 } // namespace
 
-bool CppHook::FindCompiler(std::string& vcvars) const
+// Compiler detection runs vswhere, which takes a moment: it happens on a background thread (shared by
+// every CppHook), so asking Available() from the UI never stalls a frame.
+namespace
 {
-    if (!m_vcvarsCache.empty()) { vcvars = m_vcvarsCache; return true; }
-    // Not found recently: don't re-run vswhere every frame, but notice an install within a few seconds.
-    const unsigned long long now = GetTickCount64();
-    if (m_missCheckedAt && now - m_missCheckedAt < 5000) return false;
-    m_missCheckedAt = now;
+std::mutex g_compilerMutex;
+std::string g_vcvars;                 // found vcvars64.bat
+bool g_searching = false;
+bool g_searched = false;              // at least one search finished
+unsigned long long g_lastSearch = 0;  // when the last failed search finished (re-check after 5 s)
 
+std::string SearchVcvars()
+{
     std::string pf = EnvVar("ProgramFiles(x86)");
     if (pf.empty()) pf = EnvVar("ProgramFiles");
     std::string vswhere = pf + "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
-    if (GetFileAttributesA(vswhere.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-
+    if (GetFileAttributesA(vswhere.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
     std::string install;
     RunExe(vswhere, "-latest -prerelease -products * "
                     "-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 "
                     "-property installationPath", "", "", install);
     while (!install.empty() && (install.back() == '\r' || install.back() == '\n' || install.back() == ' '))
         install.pop_back();
-    if (install.empty()) return false;
-
+    if (install.empty()) return {};
     std::string path = install + "\\VC\\Auxiliary\\Build\\vcvars64.bat";
-    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-    m_vcvarsCache = path;
-    vcvars = path;
-    return true;
+    return GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES ? std::string() : path;
+}
+
+void FinishSearch(const std::string& path)
+{
+    std::lock_guard<std::mutex> lock(g_compilerMutex);
+    g_vcvars = path;
+    g_searching = false;
+    g_searched = true;
+    g_lastSearch = GetTickCount64();
+}
+} // namespace
+
+void CppHook::WarmUp()
+{
+    std::lock_guard<std::mutex> lock(g_compilerMutex);
+    if (!g_vcvars.empty() || g_searching) return;
+    if (g_searched && GetTickCount64() - g_lastSearch < 5000) return;
+    g_searching = true;
+    std::thread([] { FinishSearch(SearchVcvars()); }).detach();
+}
+
+bool CppHook::Searching()
+{
+    std::lock_guard<std::mutex> lock(g_compilerMutex);
+    return g_searching && !g_searched;
+}
+
+bool CppHook::FindCompiler(std::string& vcvars, bool wait) const
+{
+    {
+        std::lock_guard<std::mutex> lock(g_compilerMutex);
+        if (!g_vcvars.empty()) { vcvars = g_vcvars; return true; }
+    }
+    if (wait)
+    {
+        // Worker threads only: search now (or wait for the search already running).
+        bool running;
+        { std::lock_guard<std::mutex> lock(g_compilerMutex); running = g_searching; if (!running) g_searching = true; }
+        if (running)
+            while ([] { std::lock_guard<std::mutex> l(g_compilerMutex); return g_searching; }()) Sleep(20);
+        else FinishSearch(SearchVcvars());
+        std::lock_guard<std::mutex> lock(g_compilerMutex);
+        vcvars = g_vcvars;
+        return !vcvars.empty();
+    }
+    WarmUp(); // not found (yet): look again in the background
+    return false;
 }
 
 bool CppHook::Available(std::string& whyNot) const
 {
     std::string vc;
     if (FindCompiler(vc)) return true;
-    whyNot = "No Visual C++ compiler was found. Install the free Visual Studio Build Tools with the "
-             "\"Desktop development with C++\" workload, then try again (no restart of x90 needed).";
+    whyNot = Searching() ? "Looking for the Visual C++ compiler..."
+                         : "No Visual C++ compiler was found. Install the free Visual Studio Build Tools with the "
+                           "\"Desktop development with C++\" workload, then try again (no restart of x90 needed).";
     return false;
 }
 
@@ -107,7 +156,7 @@ bool CppHook::EnsureEnv(std::string& error) const
     if (!m_envBlock.empty() && !m_clPath.empty()) return true;
 
     std::string vcvars;
-    if (!FindCompiler(vcvars)) { error = "No Visual C++ compiler (cl.exe) was found."; return false; }
+    if (!FindCompiler(vcvars, true)) { error = "No Visual C++ compiler (cl.exe) was found."; return false; }
 
     // Run vcvars once and capture the resulting environment, so later builds skip it entirely.
     char comspec[MAX_PATH]; if (!GetEnvironmentVariableA("ComSpec", comspec, MAX_PATH)) strcpy_s(comspec, "cmd.exe");

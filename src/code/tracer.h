@@ -13,6 +13,9 @@ enum class TraceKind
 {
     Writes,
     Accesses, // reads or writes
+    // An instruction rather than an address: an execute breakpoint on it, recording every address its
+    // memory operands touch ("find out what addresses this instruction accesses").
+    Instruction,
 };
 
 // Register snapshot taken the last time an instruction hit the watchpoint.
@@ -32,6 +35,10 @@ struct TraceHit
     std::string text;        // disassembly
     std::vector<uint8_t> bytes;
     TraceRegs regs;
+    // TraceKind::Instruction: `address` is the memory the instruction touched (not the instruction),
+    // `dataSize` how many bytes, `dataWrite` whether it writes them. text/bytes are the instruction.
+    int dataSize = 0;
+    bool dataWrite = false;
 };
 
 // Data breakpoints fire *after* the instruction, so given the instruction pointer afterwards (plus
@@ -44,6 +51,12 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
                         uint64_t watched, int watchedSize, bool ipIsStart = false);
 
 const char* TraceRegName(int i, bool is64);
+
+// For an execute breakpoint (fires before the instruction runs, so regs.ip is the instruction):
+// one hit per memory operand, keyed by the address it accesses. Empty if it has no memory operand.
+std::vector<TraceHit> DecodeInstructionTargets(HANDLE process, bool is64, const TraceRegs& regs);
+// Adds them to a slot's results (call with the slot's lock held).
+void MergeInstructionTargets(std::map<uint64_t, TraceHit>& hits, std::vector<TraceHit>&& found);
 
 // A memory-access tracer: both the Windows-debugger and the injected-VEH backend implement this,
 // so the UI can drive either interchangeably.
@@ -96,6 +109,7 @@ private:
     void ApplyAll(bool suspend);
     bool HandleSingleStep(HANDLE thread);
     void Record(int slot, const TraceRegs& regs);
+    void RecordInstruction(int slot, const TraceRegs& regs);
 
     mutable std::mutex m_mutex;
     Slot m_slots[kSlots];

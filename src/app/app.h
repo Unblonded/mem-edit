@@ -68,7 +68,8 @@ struct TraceWindow
     bool open = true;
     bool stopRequested = false;
     std::vector<TraceHit> frozen; // results captured when the trace was stopped
-    uint64_t selected = 0; // instruction address of the selected row
+    uint64_t selected = 0; // instruction address of the selected row (Instruction: the data address)
+    std::string insText;   // TraceKind::Instruction: the traced instruction
     bool Running() const { return slot >= 0; }
 };
 
@@ -95,6 +96,8 @@ private:
     void DrawEditValuePopup();
     void DrawTraceWindows();
     void StartTrace(uint64_t address, int size, TraceKind kind);
+    void DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits); // one Instruction tab's body
+    char m_traceInsExpr[128] = {}; // Tools menu: instruction to trace
     void DrawDecompile();
     void DrawCalculator();
     void DrawOpcodes();
@@ -353,7 +356,9 @@ private:
     void TableRows(std::vector<CtEntry>& v, int depth);
     void TableEditor(CtEntry& e);
     void TableSetActive(CtEntry& e, bool on);
-    void TablePoll();                       // every frame: C++ script builds and their output
+    void TablePoll();                       // every frame: script jobs, C++ builds and their output
+    void TableStartAsmJob(CtEntry& e, int mode); // CtJob::Mode on a worker thread
+    void TableFinishAsmJob(CtEntry& e, bool wait); // take a finished (or, with wait, any) job's result
     void TableFreeze();                     // with UpdateWatches: frozen value entries
     void TableDeactivateAll(bool processAlive);
     void TableOpenFile();     // .x90t, or a legacy .mtbl address table (imported as value entries)

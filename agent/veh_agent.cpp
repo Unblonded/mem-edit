@@ -56,8 +56,9 @@ static void ArmThreadDR(HANDLE th)
             const Slot& s = g_block->slots[i];
             if (!s.active) continue;
             dr[i] = s.address;
-            DWORD64 rw = s.kind == 0 ? 1 : 3;
-            DWORD64 len = s.size == 1 ? 0 : s.size == 2 ? 1 : s.size == 8 ? 2 : 3;
+            // 00 = execute (length 0), 01 = write, 11 = read/write
+            DWORD64 rw = s.kind == 2 ? 0 : s.kind == 0 ? 1 : 3;
+            DWORD64 len = s.kind == 2 || s.size == 1 ? 0 : s.size == 2 ? 1 : s.size == 8 ? 2 : 3;
             dr7 |= 1ull << (i * 2);
             dr7 |= (rw << (16 + i * 4)) | (len << (18 + i * 4));
         }
