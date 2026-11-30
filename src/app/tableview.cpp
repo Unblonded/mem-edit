@@ -390,6 +390,120 @@ void App::TableAddWatches(bool selectedOnly)
     Log("Added " + std::to_string(n) + (n == 1 ? " entry" : " entries") + " to cheat table " + m_table.name);
 }
 
+void App::TableCheckSignatures()
+{
+    if (!m_proc.IsOpen() || m_sigCheckJob.valid()) return;
+    std::vector<ScriptRef> scripts;
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.kind == CtKind::Asm) scripts.push_back({ e.id, e.name, e.script });
+    });
+    m_sigCheckJob = std::async(std::launch::async, [this, scripts] { return CheckSignatures(m_proc, scripts); });
+}
+
+void App::DrawSignatureHealth()
+{
+    // A finished check: keep the details here and the summary in the table (saved with it).
+    if (m_sigCheckJob.valid() && m_sigCheckJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        m_sigHealth = m_sigCheckJob.get();
+        m_table.checked = SummarizeSignatures(m_proc, m_sigHealth);
+        m_table.dirty = true;
+        const SigCheck& k = m_table.checked;
+        Log("Cheat table: " + std::to_string(k.ok) + " of " + std::to_string(k.total) + " signatures match " + k.module +
+            (k.missing ? ", " + std::to_string(k.missing) + " missing" : "") +
+            (k.ambiguous ? ", " + std::to_string(k.ambiguous) + " match more than once" : ""));
+    }
+    if (m_sigBuildPid != m_proc.Pid())
+    {
+        SigCheck now;
+        m_sigBuildNow = m_proc.IsOpen() && GameBuild(m_proc, now) ? now.timestamp : 0;
+        m_sigBuildPid = m_proc.Pid();
+    }
+
+    const SigCheck& k = m_table.checked;
+    if (m_sigCheckJob.valid())
+    {
+        ImGui::TextDisabled(ICON_SHIELD "  Checking the signatures...");
+        return;
+    }
+    if (k.module.empty()) return;
+    const bool otherBuild = m_sigBuildNow && _stricmp(k.module.c_str(), m_proc.Name().c_str()) == 0 && k.timestamp != m_sigBuildNow;
+    const ImVec4 col = k.missing ? kColErr : k.ambiguous || otherBuild ? kColChanged : kColOk;
+    ImGui::TextColored(col, ICON_SHIELD "  Signatures: %d of %d match", k.ok, k.total);
+    ImGui::SameLine();
+    std::string issues;
+    if (k.missing) issues += std::to_string(k.missing) + " missing  ";
+    if (k.ambiguous) issues += std::to_string(k.ambiguous) + " match more than once  ";
+    ImGui::TextDisabled("%s(checked %s against %s build %08X)", issues.c_str(), k.date.c_str(), k.module.c_str(), k.timestamp);
+    if (otherBuild)
+    {
+        ImGui::TextColored(kColChanged, ICON_WARNING "  The attached %s is a different build (%08X). Check the signatures again.",
+                           m_proc.Name().c_str(), m_sigBuildNow);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Details")) ImGui::OpenPopup("##sighealth");
+    if (ImGui::BeginPopup("##sighealth"))
+    {
+        if (m_sigHealth.empty())
+        {
+            ImGui::TextDisabled("From the saved check:");
+            for (const auto& d : k.details) ImGui::TextUnformatted(d.c_str());
+            if (k.details.empty()) ImGui::TextDisabled("(details are listed after a check in this session)");
+        }
+        else if (ImGui::BeginTable("##sh", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerV))
+        {
+            ImGui::TableSetupColumn("Script");
+            ImGui::TableSetupColumn("Symbol");
+            ImGui::TableSetupColumn("State");
+            ImGui::TableSetupColumn("Where");
+            ImGui::TableHeadersRow();
+            for (size_t i = 0; i < m_sigHealth.size(); i++)
+            {
+                const SigHealth& h = m_sigHealth[i];
+                ImGui::PushID((int)i);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(h.entry.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(h.sig.name.c_str());
+                ImGui::SetItemTooltip("%s", h.sig.pattern.c_str());
+                ImGui::TableNextColumn();
+                if (h.matches == 1) ImGui::TextColored(kColOk, "ok");
+                else if (h.matches > 1) ImGui::TextColored(kColChanged, "more than one match");
+                else
+                {
+                    ImGui::TextColored(kColErr, "missing");
+                    ImGui::SameLine();
+                    if (ImGui::TextLink("Re-find"))
+                    {
+                        OpenAobRefind(h.sig.pattern, h.sig.module, h.entryId, h.sig.name);
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::TableNextColumn();
+                if (h.address)
+                {
+                    if (ImGui::TextLink(m_proc.Symbolize(h.address).c_str())) ShowDisasm(h.address);
+                }
+                else ImGui::TextDisabled("%s", h.error.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Separator();
+        if (ImGui::Button(ICON_COPY "  Copy report"))
+        {
+            std::string r = m_table.name + " - signatures checked " + k.date + " against " + k.module + " build " +
+                            [&] { char b[16]; snprintf(b, sizeof(b), "%08X", k.timestamp); return std::string(b); }() + "\n";
+            for (const auto& d : k.details) r += d + "\n";
+            ImGui::SetClipboardText(r.c_str());
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Saved with the table, so whoever opens it sees which build it was checked on.");
+        ImGui::EndPopup();
+    }
+}
+
 bool App::TableSave(bool saveAs)
 {
     std::wstring path = Utf8ToWide(m_table.path);
@@ -849,6 +963,16 @@ void App::DrawTable()
         ImGui::EndPopup();
     }
     ImGui::SameLine();
+    {
+        int asmScripts = 0;
+        ForEachEntry(m_table.entries, [&](CtEntry& e, int) { asmScripts += e.kind == CtKind::Asm && e.script.find("aobscan") != std::string::npos; });
+        ImGui::BeginDisabled(!m_proc.IsOpen() || !asmScripts || m_sigCheckJob.valid());
+        if (ImGui::Button(ICON_SHIELD "  Check signatures")) TableCheckSignatures();
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Scan the game for every aobscan in the table's scripts: which still match once, and\n"
+                              "which broke with an update. The result is saved with the table.");
+    }
+    ImGui::SameLine();
     if (ImGui::Button(ICON_INFO "  Table info")) ImGui::OpenPopup("##info");
     if (ImGui::BeginPopup("##info"))
     {
@@ -884,6 +1008,7 @@ void App::DrawTable()
     if (!m_table.about.empty()) ImGui::TextWrapped("%s", m_table.about.c_str());
     if (m_proc.IsOpen() && !m_table.game.empty() && _stricmp(m_table.game.c_str(), m_proc.Name().c_str()) != 0)
         ImGui::TextColored(kColErr, ICON_WARNING "  Made for %s, but x90 is attached to %s.", m_table.game.c_str(), m_proc.Name().c_str());
+    DrawSignatureHealth();
     if (m_table.fromFile)
     {
         int scripts = 0;

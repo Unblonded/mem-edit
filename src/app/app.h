@@ -404,6 +404,12 @@ private:
     // script, or a detour script.
     void DrawInstructionActions(uint64_t address, const std::vector<uint8_t>& bytes, const std::string& text);
     CheatTable m_table;
+    void TableCheckSignatures();                 // starts the check on a worker thread
+    void DrawSignatureHealth();                  // header line + details popup
+    std::future<std::vector<SigHealth>> m_sigCheckJob;
+    std::vector<SigHealth> m_sigHealth;          // last check (this session)
+    uint32_t m_sigBuildNow = 0;                  // attached game's PE timestamp (0 = unknown)
+    DWORD m_sigBuildPid = 0;
     bool m_showTable = false;
     int m_tableSel = 0;                     // selected entry id
     int m_tableCapture = 0;                 // entry waiting for its hotkey (PollHotkeys)

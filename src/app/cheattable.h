@@ -109,6 +109,18 @@ struct CtEntry
     std::string builtSource;  // C++: source of the build now loaded (re-enable skips the compile)
 };
 
+// The game build a table's signatures were last checked against, and how they fared. Saved with the
+// table, so whoever opens it can see whether it was checked against their version of the game.
+struct SigCheck
+{
+    std::string module;      // the game's main module ("game.exe"); empty = never checked
+    uint32_t timestamp = 0;  // its PE TimeDateStamp: differs between builds
+    uint32_t imageSize = 0;
+    std::string date;        // "2026-11-30"
+    int total = 0, ok = 0, ambiguous = 0, missing = 0;
+    std::vector<std::string> details; // one line per signature, written to the file as comments
+};
+
 struct CheatTable
 {
     std::string name = "New table", author, game, about;
@@ -117,6 +129,7 @@ struct CheatTable
     bool fromFile = false;    // opened from disk: scripts are someone else's code until reviewed
     bool dirty = false;
     int nextId = 1;
+    SigCheck checked;
 };
 
 std::string SerializeTable(const CheatTable& t);
@@ -171,3 +184,21 @@ std::vector<ScriptAob> ScriptAobScans(const std::string& script);
 std::vector<uint64_t> FindScriptAob(const Process& proc, const ScriptAob& sig, std::string& error);
 // Puts `pattern` in place of the pattern on the line that defines `name`. False if there is none.
 bool ReplaceScriptAob(std::string& script, const std::string& name, const std::string& pattern);
+
+// One signature of a table, checked against the running game.
+struct SigHealth
+{
+    int entryId = 0;
+    std::string entry;        // the script's name
+    ScriptAob sig;
+    size_t matches = 0;       // 1 = healthy, 2 = more than one (the first is used), 0 = broken
+    uint64_t address = 0;     // first match
+    std::string error;
+};
+struct ScriptRef { int id; std::string name, script; };
+// Every aobscan of the given asm scripts. Slow (a memory scan each): run it on a worker thread.
+std::vector<SigHealth> CheckSignatures(const Process& proc, const std::vector<ScriptRef>& scripts);
+// The game's main module build (name, PE timestamp, image size). False without one.
+bool GameBuild(const Process& proc, SigCheck& out);
+// Summary + details of a check, stamped with the game build and today's date.
+SigCheck SummarizeSignatures(const Process& proc, const std::vector<SigHealth>& health);

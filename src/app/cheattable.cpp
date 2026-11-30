@@ -183,6 +183,16 @@ std::string SerializeTable(const CheatTable& t)
     if (!t.author.empty()) o << "author = " << Escape(t.author) << "\n";
     if (!t.game.empty()) o << "game = " << Escape(t.game) << "\n";
     if (!t.about.empty()) o << "about = " << Escape(t.about) << "\n";
+    if (!t.checked.module.empty())
+    {
+        // timestamp imagesize date total ok ambiguous missing module (last: it may hold spaces), then the
+        // details, as comments.
+        char line[160];
+        snprintf(line, sizeof(line), "signatures = %08X %X %s %d %d %d %d ", t.checked.timestamp, t.checked.imageSize,
+                 t.checked.date.c_str(), t.checked.total, t.checked.ok, t.checked.ambiguous, t.checked.missing);
+        o << line << t.checked.module << "\n";
+        for (const auto& d : t.checked.details) o << "# " << d << "\n";
+    }
     o << "\n";
     WriteEntries(o, t.entries, 0);
     return o.str();
@@ -296,6 +306,14 @@ bool ParseTable(const std::string& text, CheatTable& out, std::string& error)
             else if (key == "author") t.author = val;
             else if (key == "game") t.game = val;
             else if (key == "about") t.about = val;
+            else if (key == "signatures")
+            {
+                std::istringstream ss(val);
+                SigCheck k;
+                ss >> std::hex >> k.timestamp >> k.imageSize >> std::dec >> k.date >> k.total >> k.ok >> k.ambiguous >> k.missing;
+                std::getline(ss >> std::ws, k.module);
+                if (!ss.fail() && !k.module.empty()) t.checked = k;
+            }
             continue; // unknown table fields are ignored (newer versions)
         }
         if (key == "hotkey")
@@ -673,6 +691,61 @@ bool ReplaceScriptAob(std::string& script, const std::string& name, const std::s
         return true;
     }
     return false;
+}
+
+std::vector<SigHealth> CheckSignatures(const Process& proc, const std::vector<ScriptRef>& scripts)
+{
+    std::vector<SigHealth> out;
+    for (const ScriptRef& sc : scripts)
+        for (const ScriptAob& sig : ScriptAobScans(sc.script))
+        {
+            SigHealth h;
+            h.entryId = sc.id;
+            h.entry = sc.name;
+            h.sig = sig;
+            auto hits = FindScriptAob(proc, sig, h.error);
+            h.matches = hits.size();
+            h.address = hits.empty() ? 0 : hits[0];
+            out.push_back(std::move(h));
+        }
+    return out;
+}
+
+bool GameBuild(const Process& proc, SigCheck& out)
+{
+    ModuleInfo m;
+    if (!proc.FindModule(proc.Name(), m)) return false;
+    DWORD lfanew = 0;
+    IMAGE_FILE_HEADER fh{};
+    DWORD imageSize = 0;
+    if (!proc.ReadExact(m.base + 0x3C, &lfanew, 4) || !proc.ReadExact(m.base + lfanew + 4, &fh, sizeof(fh)) ||
+        !proc.ReadExact(m.base + lfanew + 4 + sizeof(fh) + offsetof(IMAGE_OPTIONAL_HEADER32, SizeOfImage), &imageSize, 4))
+        return false;
+    out.module = m.name;
+    out.timestamp = fh.TimeDateStamp;
+    out.imageSize = imageSize;
+    return true;
+}
+
+SigCheck SummarizeSignatures(const Process& proc, const std::vector<SigHealth>& health)
+{
+    SigCheck k;
+    if (!GameBuild(proc, k)) k.module = proc.Name();
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char date[16];
+    snprintf(date, sizeof(date), "%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
+    k.date = date;
+    for (const SigHealth& h : health)
+    {
+        k.total++;
+        const char* state = h.matches == 1 ? "ok" : h.matches > 1 ? "AMBIGUOUS" : "MISSING";
+        if (h.matches == 1) k.ok++;
+        else if (h.matches > 1) k.ambiguous++;
+        else k.missing++;
+        k.details.push_back(std::string(state) + "  " + h.entry + " / " + h.sig.name + "  " + h.sig.pattern);
+    }
+    return k;
 }
 
 bool AsmEnable(const Process& proc, const std::string& script, AsmState& st, std::string& error)
