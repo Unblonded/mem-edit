@@ -36,6 +36,8 @@
 #define ICON_FLASH        "\xee\xa5\x85" // U+E945
 #define ICON_PULSE        "\xee\xa7\x99" // U+E9D9
 #define ICON_WARNING      "\xee\x9e\xba" // U+E7BA
+#define ICON_ERROR        "\xee\x9e\x83" // U+E783
+#define ICON_CHECK        "\xee\x9c\xbe" // U+E73E
 #define ICON_INFO         "\xee\xa5\x86" // U+E946
 #define ICON_LAYERS       "\xee\xa0\x9e" // U+E81E
 #define ICON_EYE          "\xee\x9e\xb3" // U+E7B3

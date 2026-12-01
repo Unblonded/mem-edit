@@ -22,7 +22,9 @@
 
 #include <atomic>
 #include <future>
+#include <functional>
 #include <map>
+#include <set>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -144,6 +146,9 @@ private:
     void Detach();
     void UpdateWatches();
     void AddWatch(uint64_t address, ValueType type, int length = 32);
+    // Keeps the expression as written (pointer paths, module+offset), not the address it resolves to.
+    void AddWatchExpr(const std::string& expression, const std::string& description, ValueType type, int length,
+                      bool hex = false);
     void DumpMemory(uint64_t base, uint64_t size, const std::string& suggestedName);
     void Log(const std::string& msg);
     std::string AddrText(uint64_t a) const;
@@ -187,6 +192,13 @@ private:
     char m_editBuf[512] = "";
     bool m_openEditPopup = false;
 
+    // Pointer-path resolve for watch entries (background scan).
+    PointerScanner m_watchPtrScan;
+    int m_watchResolveIdx = -1;      // which watch entry is being resolved (-1 = none)
+    bool m_watchResolveToTable = false; // send result to cheat table instead of updating expression
+    void WatchResolvePointer(int idx, bool toTable);
+    void WatchPollResolve();
+
     // Regions / modules
     std::vector<RegionInfo> m_regions;
     char m_regionFilter[64] = "";
@@ -194,7 +206,16 @@ private:
     double m_regionsRefreshed = -100;
     char m_moduleFilter[64] = "";
 
-    std::vector<std::string> m_log;
+    struct LogEntry
+    {
+        std::string time; // "HH:MM:SS" (of the latest repeat)
+        std::string msg;
+        int kind = 0;     // LogKind in app.cpp: picks the icon and colour
+        int count = 1;    // the same message logged this many times in a row
+    };
+    std::vector<LogEntry> m_log;
+    char m_logFilter[128] = "";
+    bool m_logErrorsOnly = false;
     bool m_logScroll = false;
 
     // Access tracing (hardware breakpoints). Two interchangeable backends: the Windows debugger and
@@ -413,7 +434,28 @@ private:
     uint32_t m_sigBuildNow = 0;                  // attached game's PE timestamp (0 = unknown)
     DWORD m_sigBuildPid = 0;
     bool m_showTable = false;
-    int m_tableSel = 0;                     // selected entry id
+    int m_tableSel = 0;                     // focused entry id (the one the editor shows)
+    std::set<int> m_tableMulti;             // every selected entry id (includes m_tableSel)
+    int m_tableAnchor = 0;                  // Shift+click ranges start here
+    std::vector<int> m_tableVisible;        // row order as drawn (for Shift ranges)
+    enum { TableBatchNone, TableBatchDelete, TableBatchDuplicate, TableBatchGroup };
+    int m_tableBatch = 0;                   // batch action to run after the rows are drawn
+    bool TableIsSel(int id) const;
+    void TableSelectOnly(int id);
+    void TableSelClick(int id);
+    std::vector<int> TableTopSelected();
+    void TableDeleteEntry(int id);
+    void TableDeleteSelected();
+    void TableDuplicateSelected();
+    void TableGroupSelected();
+    void TableCopySelected();
+    void TablePaste();
+    void TableToggleSelected();
+    void TableSelectedToWatches();
+    void TableKeyboard();
+    void TableBatchMenu();
+    void TableBatchPanel();
+    void TableRunBatch();
     int m_tableCapture = 0;                 // entry waiting for its hotkey (PollHotkeys)
     std::string m_tableListing;             // asm Check output for the selected entry
     int m_tableListingFor = 0;

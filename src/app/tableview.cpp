@@ -6,6 +6,7 @@
 #include "scan/aobscan.h"
 #include "ui/ui.h"
 #include "misc/cpp/imgui_stdlib.h"
+#include "imgui_internal.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -13,6 +14,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <functional>
+#include <set>
 
 namespace
 {
@@ -355,7 +358,7 @@ void App::TableOpenFile()
         t.fromFile = true;
     }
     m_table = std::move(t);
-    m_tableSel = 0;
+    TableSelectOnly(0);
     m_tableListing.clear();
     Log("Opened cheat table " + m_table.name);
 }
@@ -703,13 +706,21 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
         ImGui::TableNextColumn();
         ImGuiTreeNodeFlags tf = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow;
         if (e.kind != CtKind::Group) tf |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-        if (m_tableSel == e.id) tf |= ImGuiTreeNodeFlags_Selected;
+        if (TableIsSel(e.id)) tf |= ImGuiTreeNodeFlags_Selected;
+        m_tableVisible.push_back(e.id);
         if (e.kind == CtKind::Group) ImGui::SetNextItemOpen(e.open);
         const char* icon = e.kind == CtKind::Group ? ICON_LAYERS : e.kind == CtKind::Value ? ICON_STAR : e.kind == CtKind::Asm ? ICON_CHIP : ICON_CODE;
         bool open = ImGui::TreeNodeEx("##node", tf, "%s  %s", icon, e.name.c_str());
         if (e.kind == CtKind::Group) e.open = open;
-        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) m_tableSel = e.id;
-        if (ImGui::BeginPopupContextItem("##ctx"))
+        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) TableSelClick(e.id);
+        // Right-clicking outside the selection selects just that row; inside it keeps the selection.
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !TableIsSel(e.id)) TableSelectOnly(e.id);
+        if (m_tableMulti.size() > 1 && TableIsSel(e.id) && ImGui::BeginPopupContextItem("##ctx"))
+        {
+            TableBatchMenu();
+            ImGui::EndPopup();
+        }
+        else if (ImGui::BeginPopupContextItem("##ctx"))
         {
             m_tableSel = e.id;
             if (ImGui::BeginMenu(ICON_ADD "  Add"))
@@ -718,12 +729,19 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                     if (ImGui::MenuItem(KindName(k))) m_tableOp = { 4, e.id, k };
                 ImGui::EndMenu();
             }
-            if (ImGui::MenuItem(ICON_COPY "  Duplicate")) m_tableOp = { 3, e.id };
+            if (ImGui::MenuItem(ICON_COPY "  Duplicate", "Ctrl+D")) m_tableOp = { 3, e.id };
+            if (ImGui::MenuItem(ICON_COPY "  Copy entry", "Ctrl+C")) TableCopySelected();
+            if (ImGui::MenuItem(ICON_OPEN "  Paste", "Ctrl+V")) TablePaste();
             uint64_t at = 0;
             if (e.kind == CtKind::Value && m_proc.IsOpen() && EvaluateAddress(m_proc, e.address, at))
             {
                 ImGui::Separator();
-                if (ImGui::MenuItem(ICON_ADD "  Add to address list")) AddWatch(at, e.type, e.length);
+                if (ImGui::MenuItem(ICON_ADD "  Add to address list"))
+                    AddWatchExpr(e.address, e.name, e.type, e.length, e.hex);
+                if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(e.address.c_str());
+                ImGui::SetItemTooltip("%s", e.address.c_str());
+                if (ImGui::MenuItem(ICON_COPY "  Copy resolved address")) ImGui::SetClipboardText(ToHex(at).c_str());
+                ImGui::SetItemTooltip("%s (where it points right now)", ToHex(at).c_str());
                 DrawAddressTools(at, e.type, (int)EntrySize(e));
                 if (IsCodeAddress(at)) DrawCodeTools(at);
                 ImGui::Separator();
@@ -741,10 +759,10 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                 ImGui::SetItemTooltip("For a script that stopped working after a game update: find where the\n"
                                       "signature's code went and put a new signature in the script.");
             }
-            if (ImGui::MenuItem("Move up")) m_tableOp = { 1, e.id };
-            if (ImGui::MenuItem("Move down")) m_tableOp = { 2, e.id };
+            if (ImGui::MenuItem("Move up", "Ctrl+Up")) m_tableOp = { 1, e.id };
+            if (ImGui::MenuItem("Move down", "Ctrl+Down")) m_tableOp = { 2, e.id };
             ImGui::Separator();
-            if (ImGui::MenuItem(ICON_DELETE "  Delete")) m_tableOp = { 5, e.id };
+            if (ImGui::MenuItem(ICON_DELETE "  Delete", "Del")) m_tableBatch = TableBatchDelete;
             ImGui::EndPopup();
         }
 
@@ -810,6 +828,448 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
             ImGui::TreePop();
         }
         ImGui::PopID();
+    }
+}
+
+// ------------------------------------------------------------------------------- selection & batch
+// Several entries can be selected (Ctrl / Shift click, Ctrl+A); the editor shows when one is, and a
+// batch panel when more are. m_tableSel is the focused entry, m_tableMulti everything selected.
+
+namespace
+{
+// Clears what only makes sense for the entry that was running (copies start switched off).
+void ResetRuntime(std::vector<CtEntry>& v)
+{
+    ForEachEntry(v, [](CtEntry& c, int) {
+        c.active = false;
+        c.busy = 0;
+        c.status.clear();
+        c.frozenBytes.clear();
+        c.cpp.reset();
+        c.job.reset();
+        c.asmState = AsmState{};
+        c.hookEntries.clear();
+        c.builtSource.clear();
+        c.log.clear();
+    });
+}
+} // namespace
+
+bool App::TableIsSel(int id) const
+{
+    return m_tableMulti.count(id) != 0;
+}
+
+void App::TableSelectOnly(int id)
+{
+    m_tableMulti.clear();
+    if (id) m_tableMulti.insert(id);
+    m_tableSel = id;
+    m_tableAnchor = id;
+}
+
+void App::TableSelClick(int id)
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.KeyShift && m_tableAnchor)
+    {
+        // Range over the rows as shown (last frame's order), from the anchor to here.
+        auto a = std::find(m_tableVisible.begin(), m_tableVisible.end(), m_tableAnchor);
+        auto b = std::find(m_tableVisible.begin(), m_tableVisible.end(), id);
+        if (a != m_tableVisible.end() && b != m_tableVisible.end())
+        {
+            if (a > b) std::swap(a, b);
+            if (!io.KeyCtrl) m_tableMulti.clear();
+            for (auto it = a; it <= b; ++it) m_tableMulti.insert(*it);
+            m_tableSel = id;
+            return;
+        }
+    }
+    if (io.KeyCtrl)
+    {
+        if (TableIsSel(id))
+        {
+            m_tableMulti.erase(id);
+            if (m_tableSel == id) m_tableSel = m_tableMulti.empty() ? 0 : *m_tableMulti.begin();
+        }
+        else
+        {
+            m_tableMulti.insert(id);
+            m_tableSel = id;
+        }
+        m_tableAnchor = id;
+        return;
+    }
+    TableSelectOnly(id);
+}
+
+// Selected entries whose parent group isn't also selected (a group carries its children).
+std::vector<int> App::TableTopSelected()
+{
+    std::vector<int> out;
+    std::function<void(std::vector<CtEntry>&)> walk = [&](std::vector<CtEntry>& v) {
+        for (auto& e : v)
+        {
+            if (TableIsSel(e.id)) out.push_back(e.id);
+            else walk(e.children);
+        }
+    };
+    walk(m_table.entries);
+    return out;
+}
+
+void App::TableDeleteEntry(int id)
+{
+    std::vector<CtEntry>* parent = nullptr;
+    size_t i = 0;
+    if (!Locate(m_table.entries, id, parent, i)) return;
+    // Switch it (and anything inside) off first, so nothing is left patched.
+    std::vector<CtEntry> gone{ std::move((*parent)[i]) };
+    parent->erase(parent->begin() + i);
+    ForEachEntry(gone, [&](CtEntry& c, int) {
+        std::string err;
+        TableFinishAsmJob(c, true);
+        if (c.active && c.kind == CtKind::Asm) AsmDisable(m_proc, c.script, c.asmState, err);
+        if (c.kind == CtKind::Cpp)
+        {
+            if (c.active && c.cpp && c.cpp->Loaded()) c.cpp->StartRun("@x90:disable", err);
+            for (uint64_t h : c.hookEntries) m_detours.Remove(m_proc, h);
+        }
+        m_tableMulti.erase(c.id);
+        if (m_tableSel == c.id) m_tableSel = 0;
+    });
+    m_table.dirty = true;
+}
+
+void App::TableDeleteSelected()
+{
+    const auto ids = TableTopSelected();
+    for (int id : ids) TableDeleteEntry(id);
+    m_tableMulti.clear();
+    m_tableSel = 0;
+}
+
+void App::TableDuplicateSelected()
+{
+    std::set<int> added;
+    for (int id : TableTopSelected())
+    {
+        std::vector<CtEntry>* parent = nullptr;
+        size_t i = 0;
+        if (!Locate(m_table.entries, id, parent, i)) continue;
+        std::vector<CtEntry> one{ (*parent)[i] };
+        ResetRuntime(one);
+        Renumber(one, m_table.nextId);
+        one[0].name += " (copy)";
+        added.insert(one[0].id);
+        parent->insert(parent->begin() + i + 1, std::move(one[0]));
+    }
+    if (added.empty()) return;
+    m_tableMulti = added;
+    m_tableSel = *added.rbegin();
+    m_table.dirty = true;
+}
+
+void App::TableGroupSelected()
+{
+    const auto ids = TableTopSelected();
+    if (ids.empty()) return;
+    std::vector<CtEntry>* parent = nullptr;
+    size_t at = 0;
+    if (!Locate(m_table.entries, ids[0], parent, at)) return;
+    CtEntry group;
+    group.id = m_table.nextId++;
+    group.kind = CtKind::Group;
+    group.name = "New group";
+    group.open = true;
+    const int gid = group.id;
+    parent->insert(parent->begin() + at, std::move(group));
+    std::vector<CtEntry> moved;
+    for (int id : ids)
+    {
+        std::vector<CtEntry>* p = nullptr;
+        size_t i = 0;
+        if (!Locate(m_table.entries, id, p, i)) continue;
+        moved.push_back(std::move((*p)[i]));
+        p->erase(p->begin() + i);
+    }
+    if (CtEntry* g = FindEntry(m_table.entries, gid)) g->children = std::move(moved);
+    TableSelectOnly(gid); // its name is in the editor, ready to change
+    m_table.dirty = true;
+}
+
+void App::TableCopySelected()
+{
+    CheatTable t;
+    t.name = m_table.name;
+    for (int id : TableTopSelected())
+        if (CtEntry* e = FindEntry(m_table.entries, id)) t.entries.push_back(*e);
+    if (t.entries.empty()) return;
+    ResetRuntime(t.entries);
+    ImGui::SetClipboardText(SerializeTable(t).c_str());
+    Log("Copied " + std::to_string(t.entries.size()) + (t.entries.size() == 1 ? " entry" : " entries") +
+        " from the cheat table");
+}
+
+// Pastes entries copied from a table (this one or another x90), or, from plain text, one value entry per
+// line: an address list copy ("name<TAB>address<TAB>..."), or bare addresses / pointer paths.
+void App::TablePaste()
+{
+    const char* clip = ImGui::GetClipboardText();
+    if (!clip || !*clip) return;
+    CheatTable t;
+    std::string err;
+    if (!ParseTable(clip, t, err) || t.entries.empty())
+    {
+        t = CheatTable{};
+        std::istringstream in(clip);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (line.empty()) continue;
+            CtEntry e;
+            e.kind = CtKind::Value;
+            const size_t tab = line.find('\t');
+            if (tab != std::string::npos)
+            {
+                e.name = line.substr(0, tab);
+                const size_t tab2 = line.find('\t', tab + 1);
+                e.address = line.substr(tab + 1, tab2 == std::string::npos ? std::string::npos : tab2 - tab - 1);
+            }
+            else
+            {
+                e.address = line;
+                e.name = "Pasted value";
+            }
+            if (e.address.empty() || e.address.size() > 512) continue;
+            t.entries.push_back(std::move(e));
+            if (t.entries.size() >= 1000) break;
+        }
+        if (t.entries.empty())
+        {
+            Log("Nothing to paste: the clipboard has no table entries or addresses.");
+            return;
+        }
+    }
+    ResetRuntime(t.entries);
+    Renumber(t.entries, m_table.nextId);
+
+    // After the focused entry (inside it, if it's an open group), else at the end.
+    std::vector<CtEntry>* parent = &m_table.entries;
+    size_t at = m_table.entries.size();
+    std::vector<CtEntry>* p = nullptr;
+    size_t i = 0;
+    if (m_tableSel && Locate(m_table.entries, m_tableSel, p, i))
+    {
+        if ((*p)[i].kind == CtKind::Group)
+        {
+            (*p)[i].open = true;
+            parent = &(*p)[i].children;
+            at = parent->size();
+        }
+        else
+        {
+            parent = p;
+            at = i + 1;
+        }
+    }
+    m_tableMulti.clear();
+    for (auto& e : t.entries) m_tableMulti.insert(e.id);
+    m_tableSel = t.entries.back().id;
+    const size_t n = t.entries.size();
+    parent->insert(parent->begin() + at, std::make_move_iterator(t.entries.begin()),
+                   std::make_move_iterator(t.entries.end()));
+    if (m_table.game.empty() && m_proc.IsOpen()) m_table.game = m_proc.Name();
+    m_table.dirty = true;
+    Log("Pasted " + std::to_string(n) + (n == 1 ? " entry" : " entries") + " into the cheat table");
+}
+
+// Switches every selected value / script on, or off if they're all on already.
+void App::TableToggleSelected()
+{
+    std::vector<CtEntry*> list;
+    for (int id : m_tableMulti)
+        if (CtEntry* e = FindEntry(m_table.entries, id))
+            if (e->kind != CtKind::Group && !e->busy) list.push_back(e);
+    if (list.empty()) return;
+    const bool allOn = std::all_of(list.begin(), list.end(), [](CtEntry* e) { return e->active; });
+    for (CtEntry* e : list) TableSetActive(*e, !allOn);
+}
+
+void App::TableSelectedToWatches()
+{
+    int n = 0;
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.kind == CtKind::Value && TableIsSel(e.id))
+        {
+            AddWatchExpr(e.address, e.name, e.type, e.length, e.hex);
+            n++;
+        }
+    });
+    if (n) Log("Added " + std::to_string(n) + (n == 1 ? " value" : " values") + " to the address list");
+}
+
+void App::TableKeyboard()
+{
+    if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || ImGui::GetIO().WantTextInput) return;
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
+    const bool ctrl = ImGui::GetIO().KeyCtrl;
+    if (ctrl && ImGui::IsKeyPressed(ImGuiKey_A, false))
+    {
+        m_tableMulti.clear();
+        ForEachEntry(m_table.entries, [&](CtEntry& e, int) { m_tableMulti.insert(e.id); });
+        if (!m_tableSel && !m_table.entries.empty()) m_tableSel = m_table.entries[0].id;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) TableSelectOnly(0);
+    if (m_tableMulti.empty())
+    {
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_V, false)) TablePaste();
+        return;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Delete, false)) m_tableBatch = TableBatchDelete;
+    if (ctrl && ImGui::IsKeyPressed(ImGuiKey_C, false)) TableCopySelected();
+    if (ctrl && ImGui::IsKeyPressed(ImGuiKey_X, false)) { TableCopySelected(); m_tableBatch = TableBatchDelete; }
+    if (ctrl && ImGui::IsKeyPressed(ImGuiKey_V, false)) TablePaste();
+    if (ctrl && ImGui::IsKeyPressed(ImGuiKey_D, false)) m_tableBatch = TableBatchDuplicate;
+    if (ctrl && ImGui::IsKeyPressed(ImGuiKey_G, false)) m_tableBatch = TableBatchGroup;
+    // Space on a focused widget (a row's checkbox) already toggles that one through keyboard nav.
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false) && ImGui::GetCurrentContext()->NavActivateId == 0) TableToggleSelected();
+    if (ctrl && m_tableSel && m_tableMulti.size() == 1)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) m_tableOp = { 1, m_tableSel };
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) m_tableOp = { 2, m_tableSel };
+    }
+}
+
+// The selection's right-click menu when more than one entry is selected.
+void App::TableBatchMenu()
+{
+    const int n = (int)m_tableMulti.size();
+    ImGui::TextDisabled("%d entries selected", n);
+    ImGui::Separator();
+    if (ImGui::MenuItem(ICON_PLAY "  Switch on / off", "Space")) TableToggleSelected();
+    if (ImGui::MenuItem(ICON_ADD "  Add values to address list")) TableSelectedToWatches();
+    ImGui::Separator();
+    if (ImGui::MenuItem(ICON_COPY "  Copy", "Ctrl+C")) TableCopySelected();
+    if (ImGui::MenuItem(ICON_COPY "  Duplicate", "Ctrl+D")) m_tableBatch = TableBatchDuplicate;
+    if (ImGui::MenuItem(ICON_LAYERS "  Group", "Ctrl+G")) m_tableBatch = TableBatchGroup;
+    ImGui::Separator();
+    if (ImGui::MenuItem(ICON_DELETE "  Delete", "Del")) m_tableBatch = TableBatchDelete;
+}
+
+// In place of the editor while several entries are selected.
+void App::TableBatchPanel()
+{
+    int values = 0, scripts = 0, groups = 0, on = 0;
+    std::vector<CtEntry*> vals;
+    for (int id : m_tableMulti)
+        if (CtEntry* e = FindEntry(m_table.entries, id))
+        {
+            if (e->kind == CtKind::Value) values++, vals.push_back(e);
+            else if (e->kind == CtKind::Group) groups++;
+            else scripts++;
+            on += e->active;
+        }
+    ImGui::PushFont(Glass::GetFonts().bold ? Glass::GetFonts().bold : ImGui::GetFont());
+    ImGui::Text("%d entries selected", (int)m_tableMulti.size());
+    ImGui::PopFont();
+    ImGui::SameLine();
+    std::string parts;
+    auto part = [&](int k, const char* one, const char* many) {
+        if (!k) return;
+        if (!parts.empty()) parts += ", ";
+        parts += std::to_string(k) + " " + (k == 1 ? one : many);
+    };
+    part(values, "value", "values");
+    part(scripts, "script", "scripts");
+    part(groups, "group", "groups");
+    if (on) parts += "  -  " + std::to_string(on) + " on";
+    ImGui::TextDisabled("%s", parts.c_str());
+
+    if (Glass::AccentButton(ICON_PLAY "  Switch on / off")) TableToggleSelected();
+    ImGui::SetItemTooltip("Space. Switches them all on, or all off if they're all on.");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_COPY "  Copy")) TableCopySelected();
+    ImGui::SetItemTooltip("Ctrl+C. Paste into this or another table with Ctrl+V.");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_COPY "  Duplicate")) m_tableBatch = TableBatchDuplicate;
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_LAYERS "  Group")) m_tableBatch = TableBatchGroup;
+    ImGui::SetItemTooltip("Ctrl+G. Put them in a new group.");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_DELETE "  Delete")) m_tableBatch = TableBatchDelete;
+
+    if (!vals.empty())
+    {
+        ImGui::SeparatorText("Values");
+        if (ImGui::Button(ICON_ADD "  Add to address list")) TableSelectedToWatches();
+        ImGui::SameLine();
+        // Set the type of all of them at once.
+        const ValueType first = vals[0]->type;
+        const bool same = std::all_of(vals.begin(), vals.end(), [&](CtEntry* e) { return e->type == first; });
+        ImGui::SetNextItemWidth(Px(150));
+        if (ImGui::BeginCombo("Type##batch", same ? ValueTypeName(first) : "(mixed)"))
+        {
+            for (int t = 0; t < (int)ValueType::Count; t++)
+                if (ImGui::Selectable(ValueTypeName((ValueType)t), same && first == (ValueType)t))
+                {
+                    for (CtEntry* e : vals) e->type = (ValueType)t, e->frozenBytes.clear();
+                    m_table.dirty = true;
+                }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        const bool allHex = std::all_of(vals.begin(), vals.end(), [](CtEntry* e) { return e->hex; });
+        bool hex = allHex;
+        if (ImGui::Checkbox("Hex##batch", &hex))
+        {
+            for (CtEntry* e : vals) e->hex = hex;
+            m_table.dirty = true;
+        }
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("Ctrl+A select all   Ctrl/Shift+click to pick   Esc clear   Ctrl+X cut   Ctrl+V paste");
+}
+
+// Runs the batch action asked for this frame (outside the row loop), confirming bigger deletes.
+void App::TableRunBatch()
+{
+    if (m_tableBatch == TableBatchDuplicate) TableDuplicateSelected();
+    else if (m_tableBatch == TableBatchGroup) TableGroupSelected();
+    else if (m_tableBatch == TableBatchDelete)
+    {
+        // One plain entry goes straight away; more (or a group with things in it) asks first.
+        const auto ids = TableTopSelected();
+        bool big = ids.size() > 1;
+        for (int id : ids)
+            if (CtEntry* e = FindEntry(m_table.entries, id))
+                big |= !e->children.empty();
+        if (big) ImGui::OpenPopup("Delete entries?");
+        else TableDeleteSelected();
+    }
+    m_tableBatch = 0;
+
+    if (ImGui::BeginPopupModal("Delete entries?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        int total = 0;
+        for (int id : TableTopSelected())
+            if (CtEntry* e = FindEntry(m_table.entries, id))
+            {
+                std::vector<CtEntry> one{ *e };
+                ForEachEntry(one, [&](CtEntry&, int) { total++; });
+            }
+        ImGui::Text("Delete %d %s?", total, total == 1 ? "entry" : "entries");
+        ImGui::TextDisabled("Scripts that are on are switched off first. This can't be undone.");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        if (Glass::AccentButton(ICON_DELETE "  Delete") || ImGui::IsKeyPressed(ImGuiKey_Enter, false))
+        {
+            TableDeleteSelected();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
     }
 }
 
@@ -1023,12 +1483,19 @@ void App::DrawTable()
         }
     }
 
-    // Entry tree (top) and the selected entry's editor (bottom).
-    CtEntry* sel = m_tableSel ? FindEntry(m_table.entries, m_tableSel) : nullptr;
-    if (!sel) m_tableSel = 0;
+    // Selection: drop ids that are gone; an entry focused elsewhere (Add, paste) becomes the selection.
+    for (auto it = m_tableMulti.begin(); it != m_tableMulti.end();)
+        it = FindEntry(m_table.entries, *it) ? std::next(it) : m_tableMulti.erase(it);
+    if (m_tableSel && !TableIsSel(m_tableSel)) TableSelectOnly(m_tableSel);
+    TableKeyboard();
+
+    // Entry tree (top) and the selected entry's editor (bottom), or the batch panel for several.
+    const bool batch = m_tableMulti.size() > 1;
+    CtEntry* sel = !batch && m_tableSel ? FindEntry(m_table.entries, m_tableSel) : nullptr;
+    if (!sel && !batch) m_tableSel = 0;
     const bool bigEditor = sel && (sel->kind == CtKind::Asm || sel->kind == CtKind::Cpp);
     const float avail = ImGui::GetContentRegionAvail().y;
-    const float treeH = sel ? (bigEditor ? avail * 0.38f : avail - Px(150)) : 0.0f;
+    const float treeH = sel ? (bigEditor ? avail * 0.38f : avail - Px(150)) : batch ? avail - Px(130) : 0.0f;
     if (m_table.entries.empty())
     {
         Glass::EmptyState(ICON_PIN, "Empty table",
@@ -1046,6 +1513,7 @@ void App::DrawTable()
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Px(220));
         ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, Px(110));
         ImGui::TableHeadersRow();
+        m_tableVisible.clear();
         TableRows(m_table.entries, 0);
         ImGui::EndTable();
     }
@@ -1056,6 +1524,14 @@ void App::DrawTable()
         TableEditor(*sel);
         ImGui::EndChild();
     }
+    else if (batch)
+    {
+        ImGui::Separator();
+        ImGui::BeginChild("##batch", ImVec2(0, 0));
+        TableBatchPanel();
+        ImGui::EndChild();
+    }
+    TableRunBatch();
 
     // Deferred tree edits (safe now that nothing is iterating the entries).
     if (m_tableOp.op)
@@ -1075,28 +1551,13 @@ void App::DrawTable()
                 ForEachEntry(one, [](CtEntry& c, int) { c.active = false; c.busy = 0; c.cpp.reset(); c.job.reset(); c.asmState = AsmState{}; c.hookEntries.clear(); c.builtSource.clear(); });
                 Renumber(one, m_table.nextId);
                 one[0].name += " (copy)";
+                const int copyId = one[0].id;
                 parent->insert(parent->begin() + i + 1, std::move(one[0]));
+                TableSelectOnly(copyId);
                 break;
             }
             case 4: TableAdd(m_tableOp.kind, m_tableOp.id); break;
-            case 5:
-            {
-                // Switch it (and anything inside) off first, so nothing is left patched.
-                std::vector<CtEntry> gone{ (*parent)[i] };
-                parent->erase(parent->begin() + i);
-                ForEachEntry(gone, [&](CtEntry& c, int) {
-                    std::string err;
-                    TableFinishAsmJob(c, true);
-                    if (c.active && c.kind == CtKind::Asm) AsmDisable(m_proc, c.script, c.asmState, err);
-                    if (c.kind == CtKind::Cpp)
-                    {
-                        if (c.active && c.cpp && c.cpp->Loaded()) c.cpp->StartRun("@x90:disable", err);
-                        for (uint64_t h : c.hookEntries) m_detours.Remove(m_proc, h);
-                    }
-                });
-                if (m_tableSel == m_tableOp.id) m_tableSel = 0;
-                break;
-            }
+            case 5: TableDeleteEntry(m_tableOp.id); break;
             }
             if (m_tableOp.op != 4) m_table.dirty = true;
         }
@@ -1120,7 +1581,7 @@ void App::DrawTable()
         TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
         m_table = CheatTable{};
         if (m_proc.IsOpen()) m_table.game = m_proc.Name();
-        m_tableSel = 0;
+        TableSelectOnly(0);
         m_tableConfirm = 0;
     }
     else if (m_tableConfirm == -2)

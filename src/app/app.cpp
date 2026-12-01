@@ -107,15 +107,305 @@ void App::Init(void* hwnd, ImFont* uiFont, ImFont* monoFont)
         (dbg ? ", SeDebugPrivilege enabled." : "."));
 }
 
+// ---- Log ----------------------------------------------------------------------------------------
+// Each entry has a kind (picked from its wording) that gives it an icon and an accent colour, and its
+// message is drawn with addresses, modules, numbers and quoted text picked out. A message logged
+// again straight away bumps a "xN" count instead of adding a line.
+
+namespace
+{
+enum LogKind { LogInfo, LogOk, LogWarn, LogError, LogScan, LogTrace, LogPatch, LogInject, LogProcess, LogKindCount };
+
+int ClassifyLog(const std::string& msg)
+{
+    std::string low = msg;
+    for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+    auto has = [&](const char* s) { return low.find(s) != std::string::npos; };
+    if (has("fail") || has("error") || has("invalid") || has("could not") || has("cannot") || has("couldn't") ||
+        has("denied"))
+        return LogError;
+    if (has("inject") || has("unload") || has(".dll")) return LogInject;
+    if (has("detached") || has("exited") || has("suspended") || has("not elevated") || has("cancel") ||
+        has("waiting for") || has("warning"))
+        return LogWarn;
+    if (has("attached") || has("re-attached") || has("resumed")) return LogProcess;
+    if (has("watching") || has("trace") || has("breakpoint") || has("accesses") || has("writes to")) return LogTrace;
+    if (has("nop") || has("redirect") || has("patch") || has("cave") || has("detour") || has("assembl") ||
+        has("hook"))
+        return LogPatch;
+    if (has("scan") || has("results") || has("matches") || has("paths")) return LogScan;
+    if (has("saved") || has("loaded") || has("installed") || has("running as administrator") || has("restored") ||
+        has("started") || has("done") || has("copied"))
+        return LogOk;
+    return LogInfo;
+}
+
+const char* LogIcon(int k)
+{
+    switch (k)
+    {
+    case LogOk: return ICON_CHECK;
+    case LogWarn: return ICON_WARNING;
+    case LogError: return ICON_ERROR;
+    case LogScan: return ICON_SEARCH;
+    case LogTrace: return ICON_PULSE;
+    case LogPatch: return ICON_FLASH;
+    case LogInject: return ICON_NEEDLE;
+    case LogProcess: return ICON_LINK;
+    default: return ICON_INFO;
+    }
+}
+
+ImVec4 LogAccent(int k)
+{
+    switch (k)
+    {
+    case LogOk: return Syntax::kModule;
+    case LogWarn: return Syntax::kCall;
+    case LogError: return Syntax::kSystem;
+    case LogScan: return Syntax::kMove;
+    case LogTrace: return Syntax::kJump;
+    case LogPatch: return Syntax::kSimd;
+    case LogInject: return Syntax::kCompare;
+    case LogProcess: return Syntax::kNumber;
+    default: return Syntax::kDim;
+    }
+}
+
+const char* LogKindName(int k)
+{
+    static const char* const names[] = { "Info", "Success", "Warning", "Error", "Scan",
+                                         "Debugger", "Patch", "Injection", "Process" };
+    return k >= 0 && k < LogKindCount ? names[k] : "Info";
+}
+
+// Colour for one word of a message, or the text colour.
+ImVec4 LogWordColor(std::string_view w, const ImVec4& text)
+{
+    // Ignore trailing punctuation and wrapping brackets when deciding.
+    while (!w.empty() && strchr(",.;:)]!", w.back())) w.remove_suffix(1);
+    while (!w.empty() && strchr("([", w.front())) w.remove_prefix(1);
+    if (w.empty()) return text;
+    if (w.front() == '"' || w.front() == '\'') return Syntax::kCall;
+    std::string low(w);
+    for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+    if (low.find(".exe") != std::string::npos || low.find(".dll") != std::string::npos ||
+        low.find(".sys") != std::string::npos)
+        return Syntax::kModule;
+    std::string_view h = low;
+    if (h.size() > 2 && h[0] == '0' && h[1] == 'x') return Syntax::kMove;
+    bool hex = true, digits = true, anyDigit = false;
+    for (char c : h)
+    {
+        const bool d = c >= '0' && c <= '9';
+        anyDigit |= d;
+        digits &= d || c == '%';
+        hex &= d || (c >= 'a' && c <= 'f');
+    }
+    if (hex && anyDigit && h.size() >= 6) return Syntax::kMove; // an address
+    if (digits && anyDigit) return Syntax::kNumber;
+    return text;
+}
+} // namespace
+
 void App::Log(const std::string& msg)
 {
     SYSTEMTIME t;
     GetLocalTime(&t);
     char ts[16];
-    snprintf(ts, sizeof(ts), "[%02d:%02d:%02d] ", t.wHour, t.wMinute, t.wSecond);
-    m_log.push_back(ts + msg);
+    snprintf(ts, sizeof(ts), "%02d:%02d:%02d", t.wHour, t.wMinute, t.wSecond);
+    if (!m_log.empty() && m_log.back().msg == msg)
+    {
+        m_log.back().count++;
+        m_log.back().time = ts;
+    }
+    else m_log.push_back({ ts, msg, ClassifyLog(msg), 1 });
     if (m_log.size() > 2000) m_log.erase(m_log.begin(), m_log.begin() + 500);
     m_logScroll = true;
+}
+
+void App::DrawLog()
+{
+    Glass::PrepareWindow(kWinLog);
+    if (!ImGui::Begin(kWinLog, &m_showLog))
+    {
+        ImGui::End();
+        return;
+    }
+    const ImGuiStyle& st = ImGui::GetStyle();
+
+    // Toolbar: search, an errors-only toggle, then copy / clear on the right.
+    int errors = 0, warnings = 0;
+    for (const auto& e : m_log) errors += e.kind == LogError, warnings += e.kind == LogWarn;
+    const float btnW = ImGui::CalcTextSize(ICON_COPY).x + st.FramePadding.x * 2;
+    ImGui::SetNextItemWidth(ImClamp(ImGui::GetContentRegionAvail().x - btnW * 2 - Px(200), Px(100), Px(260)));
+    ImGui::InputTextWithHint("##logfilter", ICON_SEARCH "  Filter", m_logFilter, sizeof(m_logFilter));
+    ImGui::SameLine();
+    {
+        char label[48];
+        snprintf(label, sizeof(label), ICON_ERROR " %d##logerr", errors);
+        const bool on = m_logErrorsOnly;
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        ImGui::PushStyleColor(ImGuiCol_Text, errors ? Syntax::kSystem : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        if (ImGui::Button(label)) m_logErrorsOnly = !m_logErrorsOnly;
+        ImGui::PopStyleColor(on ? 2 : 1);
+        ImGui::SetItemTooltip(on ? "Showing errors and warnings only. Click to show everything."
+                                 : "Show only errors and warnings");
+        if (warnings)
+        {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(Syntax::kCall, ICON_WARNING " %d", warnings);
+            ImGui::SetItemTooltip("%d warning%s", warnings, warnings == 1 ? "" : "s");
+        }
+    }
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - btnW * 2 - st.ItemSpacing.x);
+    if (ImGui::Button(ICON_COPY "##logcopy", ImVec2(btnW, 0)))
+    {
+        std::string all;
+        for (const auto& e : m_log)
+        {
+            all += "[" + e.time + "] " + e.msg;
+            if (e.count > 1) all += " (x" + std::to_string(e.count) + ")";
+            all += "\n";
+        }
+        ImGui::SetClipboardText(all.c_str());
+    }
+    ImGui::SetItemTooltip("Copy the whole log");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_DELETE "##logclear", ImVec2(btnW, 0))) m_log.clear();
+    ImGui::SetItemTooltip("Clear the log");
+
+    ImGui::BeginChild("##logscroll", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    if (m_log.empty())
+    {
+        Glass::EmptyState(ICON_LOG, "Nothing logged yet", "Attaching, scans, patches and errors show up here.");
+        ImGui::EndChild();
+        ImGui::End();
+        return;
+    }
+
+    std::string filter = m_logFilter;
+    for (auto& ch : filter) ch = (char)tolower((unsigned char)ch);
+    const bool wasAtBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - Px(4);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize();
+    const float lineH = ImGui::GetTextLineHeight();
+    const float padY = Px(3);
+    const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const float iconW = Px(22);
+    float timeW = 0.f;
+    if (m_mono) ImGui::PushFont(m_mono);
+    timeW = ImGui::CalcTextSize("00:00:00").x;
+    const float monoFs = ImGui::GetFontSize();
+    ImFont* mono = ImGui::GetFont();
+    if (m_mono) ImGui::PopFont();
+
+    int shown = 0, copyRow = -1;
+    for (int i = 0; i < (int)m_log.size(); i++)
+    {
+        const LogEntry& e = m_log[i];
+        if (m_logErrorsOnly && e.kind != LogError && e.kind != LogWarn) continue;
+        if (!filter.empty())
+        {
+            std::string low = e.msg;
+            for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+            if (low.find(filter) == std::string::npos) continue;
+        }
+        shown++;
+
+        // Lay the message out word by word, wrapping at the right edge.
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const float rowW = ImGui::GetContentRegionAvail().x;
+        const float msgX = origin.x + Px(8) + iconW + timeW + Px(10);
+        const float right = origin.x + rowW - Px(6);
+        char badge[16] = "";
+        if (e.count > 1) snprintf(badge, sizeof(badge), "x%d", e.count);
+        const float badgeW = badge[0] ? ImGui::CalcTextSize(badge).x + Px(10) : 0.f;
+
+        struct Word { size_t a, b; float x, y; };
+        static std::vector<Word> words;
+        words.clear();
+        float x = msgX, y = origin.y + padY;
+        const char* s = e.msg.c_str();
+        const float spaceW = ImGui::CalcTextSize(" ").x;
+        for (size_t p = 0; p < e.msg.size();)
+        {
+            size_t q = e.msg.find(' ', p);
+            if (q == std::string::npos) q = e.msg.size();
+            const float w = font->CalcTextSizeA(fs, FLT_MAX, 0.f, s + p, s + q).x;
+            if (x > msgX && x + w > right - (q == e.msg.size() ? badgeW : 0.f))
+            {
+                x = msgX;
+                y += lineH;
+            }
+            words.push_back({ p, q, x, y });
+            x += w + spaceW;
+            p = q + 1;
+        }
+        const float rowH = (y - origin.y) + lineH + padY * 2;
+
+        ImGui::PushID(i);
+        ImGui::InvisibleButton("##row", ImVec2(rowW, rowH));
+        const bool hovered = ImGui::IsItemHovered();
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) ImGui::OpenPopup("##logctx");
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) copyRow = i;
+        if (ImGui::BeginPopup("##logctx"))
+        {
+            ImGui::TextDisabled("%s  %s", LogKindName(e.kind), e.time.c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem(ICON_COPY "  Copy message")) ImGui::SetClipboardText(e.msg.c_str());
+            if (ImGui::MenuItem(ICON_COPY "  Copy with time")) ImGui::SetClipboardText(("[" + e.time + "] " + e.msg).c_str());
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+
+        const ImVec4 accent = LogAccent(e.kind);
+        const ImVec2 rmin = origin, rmax(origin.x + rowW, origin.y + rowH);
+        // Background: errors and warnings tinted, others banded; hover lifts the row.
+        if (e.kind == LogError || e.kind == LogWarn)
+            dl->AddRectFilled(rmin, rmax, ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z, 0.08f)), Px(4));
+        else if (shown & 1)
+            dl->AddRectFilled(rmin, rmax, IM_COL32(255, 255, 255, 6), Px(4));
+        if (hovered) dl->AddRectFilled(rmin, rmax, IM_COL32(255, 255, 255, 12), Px(4));
+        // Accent bar on the left.
+        dl->AddRectFilled(ImVec2(rmin.x, rmin.y + Px(3)), ImVec2(rmin.x + Px(2), rmax.y - Px(3)),
+                          ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z, 0.85f)), Px(1));
+
+        const float ty = origin.y + padY;
+        dl->AddText(font, fs, ImVec2(origin.x + Px(8), ty), ImGui::GetColorU32(accent), LogIcon(e.kind));
+        dl->AddText(mono, monoFs, ImVec2(origin.x + Px(8) + iconW, ty + (lineH - monoFs) * 0.5f),
+                    ImGui::GetColorU32(Syntax::kDim), e.time.c_str());
+
+        const ImVec4 base = e.kind == LogError ? ImVec4(0.93f, 0.78f, 0.78f, 1.f) : text;
+        for (const Word& w : words)
+        {
+            const ImVec4 c = LogWordColor(std::string_view(s + w.a, w.b - w.a), base);
+            dl->AddText(font, fs, ImVec2(w.x, w.y), ImGui::GetColorU32(c), s + w.a, s + w.b);
+        }
+        if (badge[0])
+        {
+            const ImVec2 bmin(right - badgeW + Px(2), ty + Px(1)), bmax(right, ty + lineH - Px(1));
+            dl->AddRectFilled(bmin, bmax, ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z, 0.22f)), lineH);
+            dl->AddText(ImVec2(bmin.x + Px(4), ty), ImGui::GetColorU32(accent), badge);
+        }
+        if (hovered && e.count > 1) ImGui::SetTooltip("Logged %d times in a row (last at %s)", e.count, e.time.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + rowH + Px(1)));
+    }
+    ImGui::Dummy(ImVec2(0, 0));
+    if (copyRow >= 0) ImGui::SetClipboardText(m_log[copyRow].msg.c_str());
+    if (shown == 0) ImGui::TextDisabled("Nothing matches the filter.");
+
+    // Follow new lines only while already at the bottom, so reading older ones isn't interrupted.
+    if (m_logScroll)
+    {
+        if (wasAtBottom) ImGui::SetScrollHereY(1.0f);
+        m_logScroll = false;
+    }
+    ImGui::EndChild();
+    ImGui::End();
 }
 
 std::string App::AddrText(uint64_t a) const
@@ -558,7 +848,9 @@ void App::DrawSettings()
 
     case 3: // Scanner
     {
-        note("These are the Scanner window's options: changing them here changes them there.");
+        const bool locked = m_scanner.HasResults();
+        if (locked) note("Locked while there are scan results: press New Scan in the Scanner to change them.");
+        ImGui::BeginDisabled(locked);
         ImGui::SeparatorText("Memory to scan");
         ImGui::Checkbox("Writable only", &m_opts.requireWritable);
         ImGui::Checkbox("Include executable", &m_opts.includeExecutable);
@@ -576,6 +868,21 @@ void App::DrawSettings()
         const char* aligns[] = { "1", "2", "4", "8" };
         ImGui::SetNextItemWidth(fieldW);
         if (ImGui::Combo("Alignment", &ai, aligns, 4)) m_opts.alignment = 1 << ai;
+        hint("Picked automatically from the value type; change it for packed data.");
+        ImGui::EndDisabled();
+        ImGui::SeparatorText("Address range");
+        if (m_mono) ImGui::PushFont(m_mono);
+        ImGui::SetNextItemWidth(fieldW);
+        ImGui::InputText("Start##rs", m_rangeStart, sizeof(m_rangeStart), ImGuiInputTextFlags_CharsHexadecimal);
+        ImGui::SetNextItemWidth(fieldW);
+        ImGui::InputText("Stop##re", m_rangeEnd, sizeof(m_rangeEnd), ImGuiInputTextFlags_CharsHexadecimal);
+        if (m_mono) ImGui::PopFont();
+        if (ImGui::Button("Whole address space"))
+        {
+            snprintf(m_rangeStart, sizeof(m_rangeStart), "0");
+            snprintf(m_rangeEnd, sizeof(m_rangeEnd), "%llX",
+                     (unsigned long long)(m_proc.IsOpen() ? m_proc.MaxAddress() : 0x7FFFFFFFFFFFull));
+        }
         ImGui::EndDisabled();
         ImGui::SeparatorText("Memory use");
         bool keepUndo = m_scanner.KeepUndo();
@@ -1112,6 +1419,18 @@ void App::AddWatch(uint64_t address, ValueType type, int length)
     // `length` is in bytes; the watch stores characters for UTF-16 strings.
     e.length = type == ValueType::WString ? std::max(1, length / 2) : length;
     if (type == ValueType::ByteArray && length == 32) e.length = 8;
+    m_watches.push_back(std::move(e));
+}
+
+void App::AddWatchExpr(const std::string& expression, const std::string& description, ValueType type, int length,
+                       bool hex)
+{
+    WatchEntry e;
+    e.expression = expression;
+    if (!description.empty()) e.description = description;
+    e.type = type;
+    e.length = length; // same units as the address list (characters for UTF-16 strings)
+    e.hex = hex;
     m_watches.push_back(std::move(e));
 }
 
@@ -1835,78 +2154,29 @@ void App::DrawScanner()
     if (enter) (hasResults ? doNext : doFirst) = true;
 
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader("Memory scan options", ImGuiTreeNodeFlags_DefaultOpen))
     {
-        ImGui::BeginDisabled(hasResults);
-        // Region checkboxes in a three-column grid sized from the panel, so labels never collide.
-        if (ImGui::BeginTable("##regionkinds", 3, ImGuiTableFlags_SizingStretchSame))
-        {
-            ImGui::TableNextColumn();
-            ImGui::Checkbox("Writable only", &m_opts.requireWritable);
-            ImGui::TableNextColumn();
-            ImGui::Checkbox("Include executable", &m_opts.includeExecutable);
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::Checkbox("Image", &m_opts.includeImage);
-            ImGui::SetItemTooltip("Memory backed by loaded modules (.exe/.dll sections)");
-            ImGui::TableNextColumn();
-            ImGui::Checkbox("Private", &m_opts.includePrivate);
-            ImGui::SetItemTooltip("Heap / stack / VirtualAlloc memory");
-            ImGui::TableNextColumn();
-            ImGui::Checkbox("Mapped", &m_opts.includeMapped);
-            ImGui::SetItemTooltip("File mappings and shared sections");
-            ImGui::EndTable();
-        }
-
-        if (IsNumeric(m_opts.type))
-        {
-            ImGui::Checkbox("Fast scan, alignment", &m_opts.fastScan);
-            ImGui::SameLine();
-            ImGui::BeginDisabled(!m_opts.fastScan);
-            ImGui::SetNextItemWidth(StepperWidth(40));
-            ImGui::InputInt("##align", &m_opts.alignment, 1, 4);
-            m_opts.alignment = std::clamp(m_opts.alignment, 1, 64);
-            ImGui::EndDisabled();
-        }
-
-        // Start [....] Stop [....] [All]: the two address fields share whatever width is left.
-        const ImGuiStyle& st = ImGui::GetStyle();
-        float allW = ImGui::CalcTextSize("All").x + st.FramePadding.x * 2;
-        float fieldW = (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("Start").x - ImGui::CalcTextSize("Stop").x -
-                        allW - st.ItemSpacing.x * 4) / 2.f;
-        fieldW = std::max(fieldW, Px(90));
+        // The memory options live in Settings > Scanner; say what's in effect and link there.
+        std::string what;
+        auto add = [&](bool on, const char* name) { if (on) what += what.empty() ? name : std::string(", ") + name; };
+        add(m_opts.includeImage, "image");
+        add(m_opts.includePrivate, "private");
+        add(m_opts.includeMapped, "mapped");
+        if (what.empty()) what = "no memory types";
+        if (m_opts.requireWritable) what += ", writable only";
+        if (!m_opts.includeExecutable) what += ", no executable";
+        if (m_opts.fastScan && IsNumeric(m_opts.type)) what += ", aligned " + std::to_string(m_opts.alignment);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Start");
+        ImGui::TextDisabled("Scanning %s", what.c_str());
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Range %s - %s%s", m_rangeStart, m_rangeEnd,
+                              m_scanner.KeepUndo() ? "" : "\nUndo is off (Settings > Scanner)");
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(fieldW);
-        if (m_mono) ImGui::PushFont(m_mono);
-        ImGui::InputText("##rs", m_rangeStart, sizeof(m_rangeStart), ImGuiInputTextFlags_CharsHexadecimal);
-        if (m_mono) ImGui::PopFont();
-        ImGui::SameLine();
-        ImGui::TextUnformatted("Stop");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(fieldW);
-        if (m_mono) ImGui::PushFont(m_mono);
-        ImGui::InputText("##re", m_rangeEnd, sizeof(m_rangeEnd), ImGuiInputTextFlags_CharsHexadecimal);
-        if (m_mono) ImGui::PopFont();
-        ImGui::SameLine();
-        if (ImGui::Button("All", ImVec2(allW, 0)))
+        if (ImGui::SmallButton(ICON_SETTINGS "##scanopts"))
         {
-            snprintf(m_rangeStart, sizeof(m_rangeStart), "0");
-            snprintf(m_rangeEnd, sizeof(m_rangeEnd), "%llX", (unsigned long long)m_proc.MaxAddress());
+            m_settingsPage = 3;
+            m_showSettings = true;
         }
-        ImGui::EndDisabled();
-
-        bool keepUndo = m_scanner.KeepUndo();
-        if (ImGui::Checkbox("Keep previous scan for Undo", &keepUndo)) m_scanner.SetKeepUndo(keepUndo);
-        ImGui::SetItemTooltip("Off: Next Scan frees the old results right away, roughly halving the memory a\n"
-                              "big scan holds, but Undo Scan is unavailable.");
-        bool tempFile = m_scanner.UseTempFile();
-        if (ImGui::Checkbox("Keep results in a temp file", &tempFile)) m_scanner.SetUseTempFile(tempFile);
-        ImGui::SetItemTooltip("On: result values and snapshots go to a temporary file (deleted automatically)\n"
-                              "instead of RAM. Windows caches it while memory is free and pages it out when\n"
-                              "it isn't, so even a multi-GB 'unknown initial value' scan stays light.\n"
-                              "Applies from the next scan.");
+        ImGui::SetItemTooltip("Memory scan options (Settings > Scanner)");
     }
     ImGui::EndDisabled(); // !attached || busy
 
@@ -2002,7 +2272,7 @@ void App::DrawResults()
         std::string text;
         size_t n = 0;
         m_resSel.ForEach([&](size_t k) {
-            if (n++ < 100000) text += ToHex(st.Address(k)) + "\n";
+            if (n++ < 100000) text += m_proc.Symbolize(st.Address(k)) + "\n"; // module+offset when static
         });
         ImGui::SetClipboardText(text.c_str());
     };
@@ -2232,8 +2502,99 @@ void App::DrawEditValuePopup()
     ImGui::EndPopup();
 }
 
+void App::WatchResolvePointer(int idx, bool toTable)
+{
+    if (!m_proc.IsOpen() || m_watchPtrScan.Busy()) return;
+    if (idx < 0 || idx >= (int)m_watches.size()) return;
+    WatchEntry& w = m_watches[idx];
+    if (!w.resolved) return;
+    PointerScanOptions opts;
+    opts.target = w.address;
+    opts.maxDepth = 4;
+    opts.maxOffset = 0x800;
+    opts.staticOnly = true;
+    opts.maxResults = 500;
+    std::string err;
+    if (m_watchPtrScan.Start(m_proc, opts, err))
+    {
+        m_watchResolveIdx = idx;
+        m_watchResolveToTable = toTable;
+        Log("Scanning for pointer paths to " + ToHex(w.address) + "...");
+    }
+    else Log("Pointer scan failed: " + err);
+}
+
+void App::WatchPollResolve()
+{
+    if (m_watchResolveIdx < 0) return;
+    m_watchPtrScan.Update();
+    if (m_watchPtrScan.Busy()) return;
+
+    const auto& results = m_watchPtrScan.Results();
+    const std::string& err = m_watchPtrScan.LastError();
+    if (!err.empty() && results.empty())
+    {
+        Log("Pointer resolve: " + err);
+        m_watchResolveIdx = -1;
+        return;
+    }
+
+    // Pick the best chain: shortest static path.
+    const PointerChain* best = nullptr;
+    for (const auto& ch : results)
+    {
+        if (!ch.staticBase) continue;
+        if (!best || ch.offsets.size() < best->offsets.size()) best = &ch;
+    }
+
+    if (!best)
+    {
+        Log("No static pointer path found (" + std::to_string(results.size()) + " non-static paths)");
+        m_watchResolveIdx = -1;
+        return;
+    }
+
+    const std::string expr = best->Expression();
+
+    if (m_watchResolveToTable)
+    {
+        // Create a cheat table entry directly with the pointer path.
+        if (m_watchResolveIdx < (int)m_watches.size())
+        {
+            const WatchEntry& w = m_watches[m_watchResolveIdx];
+            CtEntry e;
+            e.id = m_table.nextId++;
+            e.kind = CtKind::Value;
+            e.name = w.description;
+            e.address = expr;
+            e.type = w.type;
+            e.length = w.length;
+            e.hex = w.hex;
+            m_table.entries.push_back(std::move(e));
+            if (m_table.game.empty()) m_table.game = m_proc.Name();
+            m_table.dirty = true;
+            OpenWindow(m_showTable, kWinTable);
+            Log("Added \"" + w.description + "\" to cheat table with path " + expr);
+        }
+    }
+    else
+    {
+        // Update the watch entry's expression in place.
+        if (m_watchResolveIdx < (int)m_watches.size())
+        {
+            WatchEntry& w = m_watches[m_watchResolveIdx];
+            w.expression = expr;
+            Log("Resolved pointer path: " + expr);
+        }
+    }
+
+    m_watchResolveIdx = -1;
+    m_watchPtrScan.Reset();
+}
+
 void App::DrawAddressList()
 {
+    WatchPollResolve();
     Glass::PrepareWindow(kWinWatch);
     if (!ImGui::Begin(kWinWatch, &m_showWatch))
     {
@@ -2467,7 +2828,13 @@ void App::DrawAddressList()
 
             ImGui::TableNextColumn();
             if (m_mono) ImGui::PushFont(m_mono);
-            if (w.resolved) ImGui::TextDisabled("%s", AddrText(w.address).c_str());
+            if (m_watchResolveIdx == i)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(100, 200, 255, 255));
+                ImGui::TextUnformatted(ICON_SEARCH " Scanning...");
+                ImGui::PopStyleColor();
+            }
+            else if (w.resolved) ImGui::TextDisabled("%s", AddrText(w.address).c_str());
             else ImGui::TextDisabled("-");
             if (m_mono) ImGui::PopFont();
 
@@ -2562,13 +2929,21 @@ void App::DrawAddressList()
                     }
                     ImGui::EndDisabled();
                     ImGui::Separator();
-                    if (ImGui::MenuItem(ICON_COPY "  Copy address", nullptr, false, w.resolved))
+                    if (ImGui::MenuItem(ICON_COPY "  Copy address", nullptr, false, !w.expression.empty()))
+                        ImGui::SetClipboardText(w.expression.c_str());
+                    ImGui::SetItemTooltip("%s", w.expression.c_str());
+                    if (ImGui::MenuItem(ICON_COPY "  Copy resolved address", nullptr, false, w.resolved))
                         ImGui::SetClipboardText(ToHex(w.address).c_str());
+                    if (w.resolved) ImGui::SetItemTooltip("%s (where it points right now)", ToHex(w.address).c_str());
                     if (ImGui::MenuItem(ICON_COPY "  Copy value")) ImGui::SetClipboardText(val.c_str());
                     ImGui::MenuItem("Show as hex", nullptr, &w.hex);
                     if (ImGui::MenuItem("Dereference (wrap in [ ])")) w.expression = "[" + w.expression + "]";
                     if (ImGui::MenuItem(ICON_ADD "  Duplicate", "Ctrl+D")) dupIdx = i;
                     if (ImGui::MenuItem(ICON_PIN "  Add to cheat table")) TableAddWatches(true);
+                    if (ImGui::MenuItem(ICON_SEARCH "  Find pointer path", nullptr, false, w.resolved && m_watchResolveIdx < 0))
+                        WatchResolvePointer(i, false);
+                    if (ImGui::MenuItem(ICON_PIN "  Add to table (find pointer)", nullptr, false, w.resolved && m_watchResolveIdx < 0))
+                        WatchResolvePointer(i, true);
                     ImGui::Separator();
                     if (ImGui::MenuItem("Move up", nullptr, false, i > 0)) { moveFrom = i; moveTo = i - 1; }
                     if (ImGui::MenuItem("Move down", nullptr, false, i + 1 < (int)m_watches.size())) { moveFrom = i; moveTo = i + 1; }
@@ -2846,34 +3221,6 @@ void App::DrawModules()
         }
         ImGui::EndTable();
     }
-    ImGui::End();
-}
-
-void App::DrawLog()
-{
-    Glass::PrepareWindow(kWinLog);
-    if (!ImGui::Begin(kWinLog, &m_showLog))
-    {
-        ImGui::End();
-        return;
-    }
-    if (ImGui::SmallButton("Clear")) m_log.clear();
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Copy all"))
-    {
-        std::string all;
-        for (const auto& l : m_log) all += l + "\n";
-        ImGui::SetClipboardText(all.c_str());
-    }
-    ImGui::Separator();
-    ImGui::BeginChild("##logscroll");
-    for (const auto& l : m_log) Syntax::LogLine(l);
-    if (m_logScroll)
-    {
-        ImGui::SetScrollHereY(1.0f);
-        m_logScroll = false;
-    }
-    ImGui::EndChild();
     ImGui::End();
 }
 
@@ -5228,6 +5575,21 @@ void App::DrawPointerScan()
                         if (sc > 1) { for (size_t k = 0; k < results.size(); k++) if (m_ptrSelected[k]) addWatchFor(results[k]); }
                         else addWatchFor(ch);
                     }
+                    if (ImGui::MenuItem(ICON_PIN "  Add to cheat table"))
+                    {
+                        auto addCtFor = [&](const PointerChain& c) {
+                            CtEntry e;
+                            e.id = m_table.nextId++;
+                            e.kind = CtKind::Value;
+                            e.name = c.module.empty() ? "Pointer" : c.module;
+                            e.address = c.Expression();
+                            e.type = ValueType::Int32;
+                            m_table.entries.push_back(std::move(e));
+                            m_table.dirty = true;
+                        };
+                        if (sc > 1) { for (size_t k = 0; k < results.size(); k++) if (m_ptrSelected[k]) addCtFor(results[k]); }
+                        else addCtFor(ch);
+                    }
                     if (ImGui::MenuItem(ICON_COPY "  Copy path")) ImGui::SetClipboardText(expr.c_str());
                     ImGui::Separator();
                     DrawAddressTools(ch.resolved, ValueType::Int32, 4);
@@ -5726,7 +6088,7 @@ void App::DrawAobScanTab()
     {
         const bool ctrl = ImGui::GetIO().KeyCtrl;
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_A, false)) m_aobSel.SelectAll();
-        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_C, false) && m_aobSel.Count()) copySelected(false);
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_C, false) && m_aobSel.Count()) copySelected(true);
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) m_aobSel.Clear();
     }
 
@@ -5782,8 +6144,8 @@ void App::DrawAobScanTab()
                                               : ICON_ADD "  Add to address list"))
                         addSelected();
                     if (ImGui::MenuItem(n > 1 ? ICON_COPY "  Copy selected addresses" : ICON_COPY "  Copy address", "Ctrl+C"))
-                        copySelected(false);
-                    if (ImGui::MenuItem(ICON_COPY "  Copy as module+offset")) copySelected(true);
+                        copySelected(true);
+                    if (ImGui::MenuItem(ICON_COPY "  Copy as raw address")) copySelected(false);
                     if (ImGui::MenuItem(ICON_COPY "  Copy target", nullptr, false, insn.hasTarget))
                         ImGui::SetClipboardText(ToHex(insn.target).c_str());
                     ImGui::Separator();
