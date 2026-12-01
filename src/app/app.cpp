@@ -433,6 +433,8 @@ void App::Attach(DWORD pid)
     snprintf(m_rangeEnd, sizeof(m_rangeEnd), "%llX", (unsigned long long)m_opts.endAddress);
     Log("Attached to " + m_proc.Name() + " (PID " + std::to_string(pid) + ", " + (m_proc.Is64() ? "x64" : "x86") +
         "), " + std::to_string(m_proc.Modules().size()) + " modules");
+    m_lastProcName = m_proc.Name();
+    m_reattachOldPid = 0;
     auto mods = m_proc.Modules();
     if (!mods.empty()) m_hex.GoTo(mods.front().base, false);
     m_regionsRefreshed = -100;
@@ -654,6 +656,7 @@ void App::RegisterSettings()
         }
         else if (sscanf(line, "KeepUndo=%d", &v) == 1) app->m_scanner.SetKeepUndo(v != 0);
         else if (sscanf(line, "TempFile=%d", &v) == 1) app->m_scanner.SetUseTempFile(v != 0);
+        else if (strncmp(line, "LastProcess=", 12) == 0) app->m_lastProcName = line + 12;
         else if (strncmp(line, "PtrMaxOffset=", 13) == 0)
             snprintf(app->m_ptrMaxOffset, sizeof(app->m_ptrMaxOffset), "%s", line + 13);
         else if (const char* eq = strchr(line, '='))
@@ -687,6 +690,7 @@ void App::RegisterSettings()
         out->appendf("KeepUndo=%d\n", app->m_scanner.KeepUndo() ? 1 : 0);
         out->appendf("TempFile=%d\n", app->m_scanner.UseTempFile() ? 1 : 0);
         out->appendf("PtrMaxOffset=%s\n", app->m_ptrMaxOffset);
+        if (!app->m_lastProcName.empty()) out->appendf("LastProcess=%s\n", app->m_lastProcName.c_str());
         for (const SavedSetting& s : const_cast<App*>(app)->SettingsTable())
             out->appendf("%s=%d\n", s.key, s.b ? (*s.b ? 1 : 0) : *s.i);
         out->append("\n");
@@ -740,6 +744,7 @@ uint64_t App::SettingsHash()
     mix(m_scanner.KeepUndo());
     mix(m_scanner.UseTempFile());
     for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
+    for (char c : m_lastProcName) mix((uint8_t)c);
     return h;
 }
 
@@ -806,7 +811,8 @@ void App::DrawSettings()
         ImGui::SeparatorText("Process");
         if (ImGui::Checkbox("Re-attach when the game restarts", &m_autoReattach) && !m_autoReattach)
             m_reattachName.clear();
-        hint("If the attached process closes, attach again when an exe of the same name starts.");
+        hint("Finds the game by its exe name (a restart gives it a new PID). Also attaches when x90 starts\n"
+             "if the game you were last attached to is running, or as soon as it starts.");
         ImGui::BeginDisabled(!m_autoReattach);
         sliderInt("Wait before re-attaching", &m_reattachDelayMs, 0, 10000, "%d ms");
         hint("Time to let the game start before attaching. Too soon and few of its modules are loaded.");
@@ -993,23 +999,57 @@ void App::PollReattach()
     if (m_reattachSeenPid)
     {
         if (now - m_reattachSeenAt < (uint64_t)m_reattachDelayMs) return;
-        const DWORD pid = m_reattachSeenPid;
-        const std::string name = m_reattachName;
+        // Look again by name: the one found may have been a launcher stub that has since gone.
+        const DWORD pid = FindReattachTarget();
         m_reattachSeenPid = 0;
+        if (!pid) return;
+        const std::string name = m_reattachName;
+        const DWORD oldPid = m_reattachOldPid;
         Attach(pid);
-        if (m_proc.IsOpen()) Log("Re-attached to " + name + " after it restarted");
-        else m_reattachName = name; // couldn't open it yet: keep waiting
+        if (m_proc.IsOpen()) Log("Re-attached to " + name + " (PID " + std::to_string(pid) + ")");
+        else
+        {
+            m_reattachName = name; // couldn't open it yet: keep waiting
+            m_reattachOldPid = oldPid;
+        }
         return;
     }
     if (now - m_reattachPoll < 1000) return;
     m_reattachPoll = now;
+    if (const DWORD pid = FindReattachTarget())
+    {
+        m_reattachSeenPid = pid;
+        m_reattachSeenAt = now;
+    }
+}
+
+// Matched by exe name only (a restarted game always has a new PID). Skips the copy that just exited,
+// which can stay in the process list for a moment, and anything not running; with several copies,
+// the most recently started one.
+DWORD App::FindReattachTarget()
+{
+    DWORD best = 0;
+    ULONGLONG bestStart = 0;
     for (const ProcessInfo& p : Process::Enumerate())
-        if (p.accessible && _stricmp(p.name.c_str(), m_reattachName.c_str()) == 0)
+    {
+        if (!p.accessible || p.pid == m_reattachOldPid || _stricmp(p.name.c_str(), m_reattachName.c_str()) != 0)
+            continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid);
+        if (!h) continue;
+        DWORD code = 0;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+        const bool timed = GetProcessTimes(h, &created, &exited, &kernel, &user) != 0;
+        CloseHandle(h);
+        if (!alive) continue;
+        const ULONGLONG start = timed ? ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime : 0;
+        if (!best || start > bestStart)
         {
-            m_reattachSeenPid = p.pid;
-            m_reattachSeenAt = now;
-            break;
+            best = p.pid;
+            bestStart = start;
         }
+    }
+    return best;
 }
 
 void App::DrawSettingsMenu()
@@ -1510,16 +1550,30 @@ void App::Frame()
         {
             Log("Target process exited");
             const std::string name = m_proc.Name();
+            const DWORD oldPid = m_proc.Pid();
             Detach();
             if (m_autoReattach)
             {
                 m_reattachName = name;
                 m_reattachSeenPid = 0;
+                m_reattachOldPid = oldPid;
                 Log("Waiting for " + name + " to start again (Settings: re-attach)");
             }
         }
     }
 
+    if (!m_startupReattach)
+    {
+        // Settings are loaded by now: with re-attach on, pick up the game x90 was last attached to,
+        // whether it's already running or starts later.
+        m_startupReattach = true;
+        if (m_autoReattach && !m_lastProcName.empty() && !m_proc.IsOpen())
+        {
+            m_reattachName = m_lastProcName;
+            m_reattachPoll = 0;
+            Log("Waiting for " + m_lastProcName + " (Settings: re-attach)");
+        }
+    }
     PollReattach();
     CheckSettingsChanged();
     Glass::SetUserZoom(m_uiZoom / 100.f);

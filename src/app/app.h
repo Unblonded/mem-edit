@@ -573,6 +573,10 @@ private:
     std::string m_reattachName;    // exe waiting to come back ("" = not waiting)
     uint64_t m_reattachPoll = 0;   // last time the process list was checked
     DWORD m_reattachSeenPid = 0;   // the new process, once found
+    DWORD m_reattachOldPid = 0;    // the copy that exited (may linger in the process list briefly)
+    std::string m_lastProcName;    // exe last attached to (saved): x90 waits for it at startup too
+    bool m_startupReattach = false; // that startup check has run
+    DWORD FindReattachTarget();    // newest live process named m_reattachName, 0 if none
     uint64_t m_reattachSeenAt = 0; // when it was found (attach after it has had time to start)
     void PollReattach();
     void DrawSettingsMenu();
