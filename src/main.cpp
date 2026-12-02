@@ -20,10 +20,12 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <vector>
 
 static ID3D11Device* g_device = nullptr;
 static ID3D11DeviceContext* g_context = nullptr;
 static IDXGISwapChain1* g_swapChain = nullptr;
+static std::vector<HWND> g_uncloakAfterPresent; // popped-out panels hidden until their first frame
 static bool g_swapChainOccluded = false;
 static UINT g_resizeWidth = 0, g_resizeHeight = 0;
 static ID3D11RenderTargetView* g_rtv = nullptr;
@@ -700,6 +702,36 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         DWM_WINDOW_CORNER_PREFERENCE round = DWMWCP_ROUND;
         DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round, sizeof(round));
+        // ImGui shows the window before its first frame is drawn, which flashed black when a panel
+        // was dragged out. Keep it invisible until that frame is presented.
+        BOOL cloak = TRUE;
+        DwmSetWindowAttribute(h, DWMWA_CLOAK, &cloak, sizeof(cloak));
+        g_uncloakAfterPresent.push_back(h);
+    };
+    static void (*swapBuffers)(ImGuiViewport*, void*) = nullptr;
+    swapBuffers = pio.Renderer_SwapBuffers;
+    pio.Renderer_SwapBuffers = [](ImGuiViewport* vp, void* arg) {
+        swapBuffers(vp, arg);
+        auto it = std::find(g_uncloakAfterPresent.begin(), g_uncloakAfterPresent.end(), (HWND)vp->PlatformHandleRaw);
+        if (it != g_uncloakAfterPresent.end())
+        {
+            BOOL cloak = FALSE;
+            DwmSetWindowAttribute(*it, DWMWA_CLOAK, &cloak, sizeof(cloak));
+            g_uncloakAfterPresent.erase(it);
+        }
+    };
+    // Docking a panel back released its swap chain while the window was still on screen (black for a
+    // frame before it closed): hide it first.
+    static void (*destroyRendererWindow)(ImGuiViewport*) = nullptr;
+    destroyRendererWindow = pio.Renderer_DestroyWindow;
+    pio.Renderer_DestroyWindow = [](ImGuiViewport* vp) {
+        if (vp->PlatformHandleRaw && vp != ImGui::GetMainViewport())
+        {
+            BOOL cloak = TRUE;
+            DwmSetWindowAttribute((HWND)vp->PlatformHandleRaw, DWMWA_CLOAK, &cloak, sizeof(cloak));
+            std::erase(g_uncloakAfterPresent, (HWND)vp->PlatformHandleRaw);
+        }
+        destroyRendererWindow(vp);
     };
 
     App app;
