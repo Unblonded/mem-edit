@@ -3,7 +3,12 @@
 #include "ui/syntax.h"
 #include "imgui_internal.h"
 #include "misc/cpp/imgui_stdlib.h"
+namespace ImStb
+{
+#include "imstb_textedit.h" // STB_TexteditState, for the double-click selection fix in CodeEditor
+}
 
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
@@ -387,6 +392,34 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         changed = true;
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
+
+    // ImGui's double-click selects up to the next space, so `500;` or `(200)` came with their punctuation.
+    // Select just the name or number under the mouse instead, like other editors.
+    if (ImGui::IsItemActive() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        if (ImGuiInputTextState* st = ImGui::GetInputTextState(ImGui::GetItemID()))
+        {
+            const ImVec2 m = ImGui::GetIO().MousePos;
+            const int row = (int)((m.y - origin.y) / ImGui::GetTextLineHeight());
+            int at = 0;
+            for (int r = 0; r < row && at < (int)text.size(); at++)
+                if (text[at] == '\n') r++;
+            float x = origin.x;
+            while (at < (int)text.size() && text[at] != '\n')
+            {
+                x += ImGui::CalcTextSize(text.c_str() + at, text.c_str() + at + 1).x;
+                if (m.x < x) break;
+                at++;
+            }
+            auto word = [&](int i) { return i >= 0 && i < (int)text.size() && (isalnum((unsigned char)text[i]) || text[i] == '_'); };
+            if (word(at))
+            {
+                int a = at, b = at;
+                while (word(a - 1)) a--;
+                while (word(b)) b++;
+                st->Stb->select_start = a;
+                st->Stb->select_end = st->Stb->cursor = b;
+            }
+        }
 
     // Draw our own caret where the cursor is (the transparent text hides ImGui's).
     if (ImGuiInputTextState* st = ImGui::GetInputTextState(ImGui::GetItemID()))
