@@ -312,6 +312,10 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     WriteFile(m_buildDir + "\\memhook.h", ResourceText(105 /*res/app.rc*/));
 
     int n = ++m_build;
+    // A DLL from an earlier x90 session can still be loaded in the target, so locked: skip its name.
+    for (std::string old; GetFileAttributesA((old = m_buildDir + "\\user_" + std::to_string(n) + ".dll").c_str()) !=
+                              INVALID_FILE_ATTRIBUTES && !DeleteFileA(old.c_str());)
+        n = ++m_build;
     std::string stem = m_buildDir + "\\user_" + std::to_string(n);
     std::string cpp = "user_" + std::to_string(n) + ".cpp";
     std::string dll = "user_" + std::to_string(n) + ".dll";
