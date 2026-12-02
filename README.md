@@ -54,12 +54,21 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
     grow the instruction.
   - **Patches** – every change is tracked here with the original bytes kept, so each can be toggled off/on or
     removed, individually or all at once. Patches live only in the target's memory.
-- **C++ hooks** – hook a function and write C++ that runs inside the target, recompiled live (Tools → C++ hooks,
-  or right-click a function → *Hook with C++*). x90 compiles your code with the Visual C++ toolchain, injects
-  it, and hot-swaps it on each rebuild. Two entry points, both optional: `OnCall(Regs*)` runs on every call (edit
-  `rcx`/`rdx`/`r8`/`r9` to change the arguments, or set `skipOriginal` to suppress the original), and `OnRun(args)`
-  runs on demand from the window with custom parameters. `Original` calls the un-hooked function, and `Print` /
-  `Read<T>` / `Write<T>` talk to the target. 64-bit targets.
+- **C++ hooks** – write C++ that runs inside the target at any instruction, recompiled live (Tools → C++ hooks,
+  or right-click an instruction → *Hook with C++ here*). x90 compiles your code with the Visual C++ toolchain,
+  hooks every address it names, injects it, and hot-swaps it on each rebuild:
+
+  ```cpp
+  HOOK("game.exe+1A2B30") {        // the game runs `add dword ptr [rax], 0x19` here
+      Mem<int>(ctx.rax) -= 20;     // subtract 20 instead...
+      ctx.Skip();                  // ...and don't run the original add
+  }
+  ```
+
+  `ctx` holds the registers (`ctx.rax`…`ctx.r15`, `ctx.xmm[0].f`); `ctx.Skip()` leaves out just the hooked
+  instruction, `ctx.Return(v)` returns from a function at its first instruction. `Mem<T>(addr)` reads and writes
+  game memory like a variable, `Ptr(base, 0x10, 0x8)` follows pointer chains, `Print` / `Watch` show output and
+  live values, and `OnRun(args)` runs on demand from the window. 64-bit targets.
 
 ## Practice target
 

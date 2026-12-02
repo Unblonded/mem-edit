@@ -382,7 +382,7 @@ void App::DrawStructures()
                 ImGui::SameLine();
                 if (ImGui::Button(ICON_CODE "  Send to C++ Hooks"))
                 {
-                    if (!m_cppInit) { m_cppSource = CppStarter(); m_cppInit = true; }
+                    CppLoadSource();
                     std::string code = ExportStruct(s, is64);
                     // Replace an earlier export of the same struct, otherwise insert after the using line.
                     const std::string head = "#pragma pack(push, 1)\nstruct " + code.substr(code.find("struct ") + 7, code.find(" {") - code.find("struct ") - 7) + " {";

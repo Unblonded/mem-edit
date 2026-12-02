@@ -10,13 +10,22 @@
 #include <vector>
 
 // Compiles the C++ you type in the "C++ Hooks" window into a DLL, injects it into the target, and
-// bridges to it through a shared-memory block (cpphook_ipc.h). The DLL's OnCall runs on every hit of
-// a hook site; its OnRun runs when you press Run. Recompiling hot-swaps the callbacks.
+// bridges to it through a shared-memory block (cpphook_ipc.h). Each HOOK("address") { ... } in the
+// source runs on every hit of that address; OnRun runs when you press Run. Recompiling hot-swaps them.
 //
 // Building and injecting run on a background thread, so the UI never waits on the compiler.
 class CppHook
 {
 public:
+    // A HOOK("expr") found in a source file.
+    struct HookDecl { std::string expr; int line = 0; };
+    // Every HOOK("...") in `source`, in order, skipping comments and other string literals. False
+    // (with "line N: ...") when one is malformed or two name the same text.
+    static bool ParseHooks(const std::string& source, std::vector<HookDecl>& out, std::string& error);
+
+    // A hooked address handed to a build: the detour's code-cave entry points for that HOOK.
+    struct Site { std::string expr; uint64_t address = 0, trampoline = 0, skipTo = 0; };
+
     // Channel 0 is the C++ Hooks window; each cheat-table script uses its own (see MappingName).
     explicit CppHook(uint32_t channel = 0) : m_channel(channel) {}
     ~CppHook() { Detach(); }
@@ -34,14 +43,14 @@ public:
     bool Attached() const { return m_block != nullptr; }
     DWORD Pid() const { return m_pid; }
 
-    // Starts compile + inject in the background. trampolines[i] is slot i's call-original address
-    // (0 = empty slot). Poll with FinishApply each frame.
-    bool StartApply(const Process& proc, const std::vector<uint64_t>& trampolines, const std::string& source,
+    // Starts compile + inject in the background, with one site per HOOK (already detoured, in the
+    // order ParseHooks returned them). Poll with FinishApply each frame.
+    bool StartApply(const Process& proc, const std::vector<Site>& sites, const std::string& source,
                     std::string& error);
     bool Busy() const { return m_busy.load(); }
     const char* Stage() const { return m_stage.load(); } // what the background build is doing
-    // Once a build finishes: returns true (once) with its result. thunks[i] is where slot i should
-    // now jump (0 = no OnCall: leave it on its trampoline). `log` is tidy compiler output on failure.
+    // Once a build finishes: returns true (once) with its result. thunks[i] is where site i's detour
+    // should now jump (0 = leave it on its trampoline). `log` is tidy compiler output on failure.
     bool FinishApply(bool& ok, std::string& log, std::vector<uint64_t>& thunks);
 
     // Asks the loaded build to run OnRun(args). Output arrives through DrainOutput.
@@ -62,7 +71,7 @@ public:
     static int FirstErrorLine(const std::string& log);
 
 private:
-    void ApplyWorker(std::vector<uint64_t> trampolines, std::string source);
+    void ApplyWorker(std::vector<Site> sites, std::string source);
     bool Compile(const std::string& source, std::string& dllPath, std::string& log);
     bool FindCompiler(std::string& vcvars, bool wait = false) const; // wait: worker threads only
     bool EnsureEnv(std::string& error) const; // cache the toolchain env + cl.exe path (once)

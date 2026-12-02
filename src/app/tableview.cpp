@@ -62,16 +62,17 @@ const char* kCppTemplate =
     "// Runs inside the game when this script is switched on / off.\n"
     "void OnEnable() {\n"
     "    Print(\"enabled\\n\");\n"
-    "    // Write<int>(0x7FF6A0001234, 999);\n"
+    "    // Mem<int>(Module(\"game.exe\") + 0x1234) = 999;\n"
     "}\n"
     "\n"
     "void OnDisable() {\n"
     "    Print(\"disabled\\n\");\n"
     "}\n"
     "\n"
-    "// With addresses in Hooks, this runs every time one is reached (site = its position in the list).\n"
-    "// void OnCall(int site, Regs* r) {\n"
-    "//     r->rax = 1; r->skipOriginal = 1;   // make the function return 1\n"
+    "// While the script is on, a HOOK runs every time the game reaches its address (just before it):\n"
+    "// HOOK(\"game.exe+1A2B30\") {\n"
+    "//     Mem<int>(ctx.rax) -= 20;   // change the value the instruction works on\n"
+    "//     ctx.Skip();                // and don't run the instruction itself\n"
     "// }\n";
 
 // The vector holding entry `id` and its index there.
@@ -160,37 +161,28 @@ void App::TableSetActive(CtEntry& e, bool on)
         if (!e.cpp->Available(err)) { e.status = err; return; }
         if (!e.cpp->Attach(m_proc, err)) { e.status = err; return; }
 
-        // Hook sites. A rebuild is needed whenever there are hooks (their thunks point into caves
-        // that were freed when the script was last switched off) or the code changed.
-        std::vector<uint64_t> tramps;
-        std::stringstream ss(e.hooks);
-        std::string item;
-        while (std::getline(ss, item, ','))
+        // Hook every HOOK("...") in the code. A rebuild is needed whenever there are hooks (their thunks
+        // point into caves that were freed when the script was last switched off) or the code changed.
+        std::vector<CppHook::Site> sites;
+        if (!CppPrepareSites(e.script, "Cheat table", e.hookEntries, sites, err))
         {
-            item.erase(0, item.find_first_not_of(" \t"));
-            item.erase(item.find_last_not_of(" \t") + 1);
-            if (item.empty()) continue;
-            uint64_t a = 0, tramp = 0;
-            if (!EvaluateAddress(m_proc, item, a, &err) ||
-                !m_detours.InstallHook(m_proc, a, 0, tramp, err, "Cheat table"))
-            {
-                for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
-                e.hookEntries.clear();
-                e.status = "hook " + item + ": " + err;
-                return;
-            }
-            e.hookEntries.push_back(a);
-            const Detour* d = m_detours.Find(a);
-            tramps.push_back(d && d->cave ? d->cave + 16 : 0);
+            e.status = err;
+            return;
         }
-        if (tramps.empty() && e.cpp->Loaded() && e.builtSource == e.script)
+        // TablePoll pairs hookEntries[i] with the build's thunk i: keep exactly the sites, in order.
+        for (uint64_t h : e.hookEntries)
+            if (std::none_of(sites.begin(), sites.end(), [&](const CppHook::Site& s) { return s.address == h; }))
+                m_detours.Remove(m_proc, h);
+        e.hookEntries.clear();
+        for (const auto& s : sites) e.hookEntries.push_back(s.address);
+        if (sites.empty() && e.cpp->Loaded() && e.builtSource == e.script)
         {
             if (!e.cpp->StartRun("@x90:enable", err)) { e.status = err; return; }
             e.active = true;
             e.busy = 3;
             return;
         }
-        if (!e.cpp->StartApply(m_proc, tramps, e.script, err))
+        if (!e.cpp->StartApply(m_proc, sites, e.script, err))
         {
             for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
             e.hookEntries.clear();
@@ -275,7 +267,7 @@ void App::TablePoll()
                         const Detour* d = m_detours.Find(e.hookEntries[i]);
                         if (!d) continue;
                         const uint64_t t = i < thunks.size() ? thunks[i] : 0;
-                        m_detours.SetHookTarget(m_proc, e.hookEntries[i], t ? t : d->cave + 16);
+                        m_detours.SetHookTarget(m_proc, e.hookEntries[i], t ? t : d->trampoline);
                     }
                     e.builtSource = e.script;
                     if (e.cpp->StartRun("@x90:enable", err)) { e.busy = 3; e.active = true; e.status.clear(); }
@@ -1333,11 +1325,16 @@ void App::TableEditor(CtEntry& e)
     if (e.kind == CtKind::Cpp)
     {
         label("Hooks");
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        ImGui::BeginDisabled(e.active || e.busy);
-        if (ImGui::InputTextWithHint("##hooks", "optional: game.exe+1A2B30, game.exe+1A2C00  (OnCall's site 0, 1, ...)", &e.hooks))
-            m_table.dirty = true;
-        ImGui::EndDisabled();
+        std::vector<CppHook::HookDecl> decls;
+        std::string perr;
+        if (!CppHook::ParseHooks(e.script, decls, perr)) ImGui::TextColored(kColErr, ICON_WARNING "  %s", perr.c_str());
+        else if (decls.empty()) ImGui::TextDisabled("none - write HOOK(\"game.exe+1A2B30\") { ... } in the code to run it at an address");
+        else
+        {
+            std::string list;
+            for (const auto& d : decls) list += (list.empty() ? "" : ",  ") + d.expr;
+            ImGui::TextDisabled("%s", list.c_str());
+        }
     }
 
     // Toolbar for the source.

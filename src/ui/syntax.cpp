@@ -278,7 +278,7 @@ bool IsKeyword(const std::string& w)
         "namespace","new","noexcept","not","nullptr","operator","or","private","protected","public",
         "register","reinterpret_cast","return","sizeof","static","static_assert","static_cast","struct",
         "switch","template","this","thread_local","throw","true","try","typedef","typaname","typename",
-        "union","using","virtual","volatile","while","__try","__except","__declspec","__forceinline"
+        "union","using","virtual","volatile","while","__try","__except","__declspec","__forceinline","HOOK"
     };
     return k.count(w) != 0;
 }
@@ -287,7 +287,7 @@ bool IsType(const std::string& w)
     static const std::unordered_set<std::string> t = {
         "void","bool","char","short","int","long","float","double","signed","unsigned","wchar_t","size_t",
         "int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t","uint32_t","uint64_t","intptr_t","uintptr_t",
-        "DWORD","WORD","BYTE","QWORD","HANDLE","HMODULE","LPVOID","BOOL","UINT","ULONG","Regs","std"
+        "DWORD","WORD","BYTE","QWORD","HANDLE","HMODULE","LPVOID","BOOL","UINT","ULONG","Context","Mem","std"
     };
     return t.count(w) != 0;
 }

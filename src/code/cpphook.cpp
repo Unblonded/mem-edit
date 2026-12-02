@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <cctype>
 #include <cstdio>
 #include <algorithm>
 #include <fstream>
@@ -336,10 +337,84 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     return true;
 }
 
-bool CppHook::StartApply(const Process& proc, const std::vector<uint64_t>& trampolines, const std::string& source,
+bool CppHook::ParseHooks(const std::string& src, std::vector<HookDecl>& out, std::string& error)
+{
+    out.clear();
+    auto ident = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+    auto fail = [&](int line, const std::string& what) {
+        error = "line " + std::to_string(line) + ": " + what;
+        return false;
+    };
+    int line = 1;
+    size_t i = 0;
+    const size_t n = src.size();
+    while (i < n)
+    {
+        const char c = src[i];
+        if (c == '\n') { line++; i++; continue; }
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') { while (i < n && src[i] != '\n') i++; continue; }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*')
+        {
+            for (i += 2; i < n && !(src[i] == '*' && i + 1 < n && src[i + 1] == '/'); i++)
+                if (src[i] == '\n') line++;
+            i += 2;
+            continue;
+        }
+        if (c == '"' || c == '\'')
+        {
+            for (i++; i < n && src[i] != c && src[i] != '\n'; i++)
+                if (src[i] == '\\') i++;
+            i++;
+            continue;
+        }
+        if (!ident(c)) { i++; continue; }
+        const size_t start = i;
+        while (i < n && ident(src[i])) i++;
+        if (src.compare(start, i - start, "HOOK") != 0) continue;
+
+        const int at = line;
+        size_t p = i;
+        while (p < n && (src[p] == ' ' || src[p] == '\t')) p++;
+        if (p >= n || src[p] != '(') continue; // the word on its own, not a HOOK(...)
+        p++;
+        while (p < n && (src[p] == ' ' || src[p] == '\t')) p++;
+        const char* usage = "write the address in quotes: HOOK(\"game.exe+1A2B30\") { ... }";
+        if (p >= n || src[p] != '"') return fail(at, usage);
+        // The literal's value, as the compiler sees it (only \" and \\ escapes make sense in an address).
+        std::string expr;
+        bool closed = false;
+        for (p++; p < n && src[p] != '\n'; p++)
+        {
+            if (src[p] == '"') { closed = true; break; }
+            if (src[p] == '\\')
+            {
+                if (p + 1 >= n || (src[p + 1] != '"' && src[p + 1] != '\\')) return fail(at, usage);
+                p++;
+            }
+            expr += src[p];
+        }
+        if (!closed) return fail(at, usage);
+        p++;
+        while (p < n && (src[p] == ' ' || src[p] == '\t')) p++;
+        if (p >= n || src[p] != ')') return fail(at, usage);
+        if (expr.find_first_not_of(" \t") == std::string::npos) return fail(at, "HOOK(\"\") needs an address");
+        if (expr.size() >= cpphookipc::kExprMax)
+            return fail(at, "the HOOK address is longer than " + std::to_string(cpphookipc::kExprMax - 1) + " characters");
+        for (const HookDecl& d : out)
+            if (d.expr == expr) return fail(at, "HOOK(\"" + expr + "\") is already on line " + std::to_string(d.line));
+        if (out.size() >= cpphookipc::kMaxSites)
+            return fail(at, "at most " + std::to_string(cpphookipc::kMaxSites) + " HOOKs per script");
+        out.push_back({ std::move(expr), at });
+        i = p + 1;
+    }
+    return true;
+}
+
+bool CppHook::StartApply(const Process& proc, const std::vector<Site>& sites, const std::string& source,
                          std::string& error)
 {
     if (m_busy) { error = "A build is already running."; return false; }
+    if (sites.size() > cpphookipc::kMaxSites) { error = "Too many HOOKs."; return false; }
     if (!Attach(proc, error)) return false;
     if (m_thread.joinable()) m_thread.join();
     {
@@ -348,11 +423,11 @@ bool CppHook::StartApply(const Process& proc, const std::vector<uint64_t>& tramp
     }
     m_busy = true;
     m_stage = "Compiling";
-    m_thread = std::thread(&CppHook::ApplyWorker, this, trampolines, source);
+    m_thread = std::thread(&CppHook::ApplyWorker, this, sites, source);
     return true;
 }
 
-void CppHook::ApplyWorker(std::vector<uint64_t> trampolines, std::string source)
+void CppHook::ApplyWorker(std::vector<Site> sites, std::string source)
 {
     std::string log;
     std::vector<uint64_t> thunks;
@@ -368,12 +443,28 @@ void CppHook::ApplyWorker(std::vector<uint64_t> trampolines, std::string source)
     };
 
     std::string dll;
-    if (!Compile(source, dll, log)) { finish(); return; }
+    if (!Compile(source, dll, log))
+    {
+        if (source.find("OnCall") != std::string::npos && source.find("Regs") != std::string::npos)
+            log += "\nOnCall(int site, Regs* r) was replaced by HOOK(\"address\") { ... }: put the address in the\n"
+                   "code and use `ctx` instead of `r` - e.g.  HOOK(\"game.exe+1A2B30\") { Mem<int>(ctx.rax) -= 20; ctx.Skip(); }\n"
+                   "Press New to see a fresh example.\n";
+        finish();
+        return;
+    }
 
-    // Publish each slot's trampoline (and the count) before the DLL arms itself.
-    uint32_t n = (uint32_t)std::min<size_t>(trampolines.size(), cpphookipc::kMaxSites);
-    while (n && !trampolines[n - 1]) n--;
-    for (uint32_t i = 0; i < cpphookipc::kMaxSites; i++) m_block->trampolines[i] = i < n ? trampolines[i] : 0;
+    // Publish the sites before the DLL arms itself.
+    const uint32_t n = (uint32_t)std::min<size_t>(sites.size(), cpphookipc::kMaxSites);
+    for (uint32_t i = 0; i < cpphookipc::kMaxSites; i++)
+    {
+        cpphookipc::Site& s = m_block->sites[i];
+        memset(&s, 0, sizeof(s));
+        if (i >= n) continue;
+        strncpy_s(s.expr, sites[i].expr.c_str(), _TRUNCATE);
+        s.address = sites[i].address;
+        s.trampoline = sites[i].trampoline;
+        s.skipTo = sites[i].skipTo;
+    }
     m_block->siteCount = n;
 
     m_stage = "Injecting";
@@ -392,7 +483,7 @@ void CppHook::ApplyWorker(std::vector<uint64_t> trampolines, std::string source)
     }
     for (int i = 0; i < 200 && !m_block->ready; i++) Sleep(10);
     thunks.assign(n, 0);
-    for (uint32_t i = 0; i < n; i++) thunks[i] = m_block->onCallThunks[i];
+    for (uint32_t i = 0; i < n; i++) thunks[i] = m_block->thunks[i];
     ok = true;
     finish();
 }

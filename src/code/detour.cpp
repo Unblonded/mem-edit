@@ -631,6 +631,7 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
 
     // Does the stolen block end in a jmp/ret? Then it never falls through and needs no jump back.
     bool fallsThrough = true;
+    size_t firstLen = 0; // the hooked instruction itself
     {
         ZydisDecoder ddec = MakeDecoder(true);
         size_t off = 0;
@@ -641,11 +642,13 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&ddec, nullptr, original.data() + off,
                                                             original.size() - off, &ins)))
                 break;
+            if (!firstLen) firstLen = ins.length;
             lastM = ins.mnemonic;
             off += ins.length;
         }
         fallsThrough = !(lastM == ZYDIS_MNEMONIC_JMP || lastM == ZYDIS_MNEMONIC_RET);
     }
+    if (!firstLen) firstLen = stolen;
 
     const size_t caveSize = kDispatch + stolen + (fallsThrough ? jsz : 0);
     const uint64_t caveAddr = (uint64_t)cave;
@@ -662,7 +665,7 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
     const uint8_t dispatch[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0xCC, 0xCC };
     memcpy(caveBytes.data(), dispatch, sizeof(dispatch));
     // hookFn == 0 means "passthrough": point the slot at the trampoline so the hook runs the
-    // original unchanged until a build with an OnCall publishes a real callback to swap in.
+    // original unchanged until a build with a HOOK for this address publishes a thunk to swap in.
     uint64_t slot = hookFn ? hookFn : tramp;
     memcpy(caveBytes.data() + 8, &slot, 8);
     memcpy(caveBytes.data() + kDispatch, relocated.data(), stolen);
@@ -697,6 +700,10 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
     d.stolenLen = stolen;
     d.kind = kind;
     d.slotHook = true;
+    d.trampoline = tramp;
+    // Leaving out the hooked instruction: carry on with the stolen code after it, or, when it was the
+    // only one stolen, with the untouched original code right after the patch.
+    d.skipTo = firstLen < stolen ? tramp + firstLen : entry + stolen;
     d.location = proc.Symbolize(entry);
     m_detours.push_back(std::move(d));
     trampoline = tramp;

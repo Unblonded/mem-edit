@@ -22,6 +22,8 @@ struct Detour
     size_t stolenLen = 0;
     std::string kind;                // "redirect", "trampoline", "C++ hook", "Speedhack"
     bool slotHook = false;           // InstallHook: the cave dispatches through a rewritable slot
+    uint64_t trampoline = 0;         // InstallHook: runs the stolen code (from the hooked instruction on), then back
+    uint64_t skipTo = 0;             // InstallHook: the same, minus the hooked instruction itself
     std::string location;
     bool enabled = true;
 };
@@ -64,9 +66,10 @@ public:
 
     // Routes `entry` to native code at `hookFn` (a C++ function in an injected DLL, say). The cave is
     //   [jmp [slot]][slot: hookFn][relocated stolen instructions][jump back]
-    // and `trampoline` receives the address of the stolen part, which runs the original function.
+    // and `trampoline` receives the address of the stolen part, which runs the original code. The
+    // Detour's skipTo is where to go instead to leave out just the instruction at `entry`.
     // SetHookTarget rewrites the slot, so a recompiled hook takes over without touching the entry.
-    // x64 only.
+    // hookFn 0 points the slot at the trampoline (runs the original unchanged). x64 only.
     bool InstallHook(const Process& proc, uint64_t entry, uint64_t hookFn, uint64_t& trampoline,
                      std::string& error, const char* kind = "C++ hook");
     bool SetHookTarget(const Process& proc, uint64_t entry, uint64_t hookFn);

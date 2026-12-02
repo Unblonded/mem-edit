@@ -23,9 +23,8 @@
 //       | INJECT:
 //       |   nop 3
 //     cpp God mode
-//       hooks = game.exe+1A2B30
 //       code
-//       | void OnCall(int site, Regs* r) { r->skipOriginal = 1; }
+//       | HOOK("game.exe+1A2B30") { ctx.Skip(); }
 //   end
 //
 // `group` / `end` nest; `value`, `asm` and `cpp` start an entry; `key = value` lines set the current
@@ -93,8 +92,7 @@ struct CtEntry
     std::vector<uint8_t> frozenBytes; // runtime
 
     // Asm / C++
-    std::string script;       // asm source, or C++ source
-    std::string hooks;        // C++: comma-separated hook site expressions (OnCall's `site` = index)
+    std::string script;       // asm source, or C++ source (its HOOK("...")s say where it hooks)
 
     // Runtime (not saved)
     bool active = false;      // value: frozen; script: enabled
@@ -104,7 +102,7 @@ struct CtEntry
     AsmState asmState;
     std::shared_ptr<CtJob> job; // asm: running enable / disable / check
     std::shared_ptr<CppHook> cpp;
-    std::vector<uint64_t> hookEntries; // C++: installed detour entries, in site order
+    std::vector<uint64_t> hookEntries; // C++: installed detour entries, in HOOK order
     std::string log;          // C++ Print() output / build log
     std::string builtSource;  // C++: source of the build now loaded (re-enable skips the compile)
 };

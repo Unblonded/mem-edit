@@ -117,7 +117,7 @@ private:
     void OpenDetours(uint64_t entry);        // Decompile window, Detours tab, entry selected
     void InstallCaveAt(uint64_t entry);      // one-click trampoline with the recommended size
     void DrawCppHooks();                     // the "C++ Hooks" window: compile, inject, run live C++
-    void OpenCppHooks(uint64_t entry);       // open it targeting `entry`
+    void OpenCppHooks(uint64_t entry);       // open it with a HOOK at `entry` added to the code
     void DrawAobScan();
     void DrawAobScanTab();
     void DrawSigMakerTab();
@@ -254,12 +254,12 @@ private:
     int m_decompileTabRequest = -1;  // select this Decompile tab on the next frame (3 = Detours)
     bool m_focusDetourTarget = false; // put the cursor in "redirect to" when the Detours tab opens
 
-    // C++ Hooks: compile typed C++ to a DLL, inject it, and run it live against a hooked function.
+    // C++ Hooks: compile typed C++ to a DLL, inject it, and run it live at the HOOK()s it declares.
     CppHook m_cpp;
     bool m_showCppHook = false;
-    char m_cppEntry[256] = "";            // address/expression to add as a hook site
-    std::vector<uint64_t> m_cppSites;     // slot i = the entry hooked as `site` i (0 = free slot); slots never shift
-    std::vector<uint64_t> m_cppAppliedSites; // m_cppSites as of the build that is running
+    char m_cppEntry[256] = "";            // address/expression for Insert HOOK
+    std::vector<uint64_t> m_cppHooked;     // detours this window installed (one per HOOK it has applied)
+    std::vector<CppHook::Site> m_cppAppliedSites; // the HOOKs of the build that is running
     std::string m_cppAppliedSource;        // the source of the build that is running
     int m_cppErrorLine = 0;               // first compile error's line, marked in the editor
     bool m_cppScrollToError = false;
@@ -270,16 +270,25 @@ private:
     void CppRun();
     void CppSaveSource();
     void CppPoll();                        // every frame: collect build results and live output
-    std::vector<uint64_t> m_cppBuildSites; // what the in-flight build was started with
+    std::vector<CppHook::Site> m_cppBuildSites; // what the in-flight build was started with
     std::string m_cppBuildSource;
     std::string m_cppSource;              // the code editor contents
     std::string m_cppLog;             // build + run output
     char m_cppRunArgs[512] = "";      // params passed to OnRun
     bool m_cppInit = false;           // seeded the editor with the starter template yet?
     bool m_cppHighlight = true;       // colour the editor
-    std::string CppStarter() const;
-    void DrawCppWatches(const CppHook& hook); // the build's Watch() values, if it set any                   // the blank OnCall/OnRun template
-    std::string CppTemplateFor(uint64_t entry) const; // starter + the original function decompiled
+    std::string CppStarter() const;   // the example shown in a fresh editor
+    void CppLoadSource();             // load the saved editor contents once (or the starter)
+    void DrawCppWatches(const CppHook& hook); // the build's Watch() values, if it set any
+    // A ready-to-edit HOOK("expr") { ... } block for the instruction at `address`.
+    std::string CppHookSnippet(uint64_t address, const std::string& expr) const;
+    void CppInsertHook(uint64_t address, const std::string& expr); // append a snippet unless that HOOK exists
+    // Detours every HOOK("...") in `source` (reusing the ones in `owned`, adding new ones to it) and
+    // returns them as build sites, in order. On failure nothing new stays installed.
+    bool CppPrepareSites(const std::string& source, const char* kind, std::vector<uint64_t>& owned,
+                         std::vector<CppHook::Site>& sites, std::string& error);
+    // The instruction at `address` as text, read from before any detour patched it.
+    std::string CppInsnText(uint64_t address) const;
 
     // Structure dissector (structview.cpp)
     void DrawStructures();

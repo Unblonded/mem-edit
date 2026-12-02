@@ -3,6 +3,7 @@
 #include "app/app_ui.h"
 
 #include "code/decompiler.h"
+#include "code/disasm.h"
 #include "code/embedded.h"
 #include "core/paths.h"
 #include <shellapi.h>
@@ -456,7 +457,7 @@ void App::Detach()
     m_veh.Shutdown();
     m_codeFilter.Stop();
     m_cpp.Detach();
-    m_cppSites.clear();
+    m_cppHooked.clear();
     m_cppAppliedSites.clear();
     m_graphs.clear();
     m_speed.Reset();
@@ -4223,7 +4224,10 @@ void App::DrawDetourMenu(uint64_t a)
 void App::OpenCppHooks(uint64_t entry)
 {
     OpenWindow(m_showCppHook, kWinCppHook);
-    if (entry) snprintf(m_cppEntry, sizeof(m_cppEntry), "%llX", (unsigned long long)entry);
+    if (!entry) return;
+    const std::string expr = m_proc.Symbolize(entry);
+    snprintf(m_cppEntry, sizeof(m_cppEntry), "%s", expr.c_str());
+    CppInsertHook(entry, expr);
 }
 
 std::string App::CppStarter() const
@@ -4232,75 +4236,197 @@ std::string App::CppStarter() const
         "#include \"memhook.h\"\n"
         "using namespace memhook;\n"
         "\n"
-        "// F5 = compile & hot-swap into the target, F6 = Run. Print() output appears below, live.\n"
-        "\n"
-        "// Runs every time a hook site is hit, inside the target, on the thread that hit it.\n"
-        "// `site` is the number shown next to it in the list above (numbers never shift).\n"
-        "// At a function entry: r->rcx/rdx/r8/r9 = integer args 1-4, r->xmm[0..3].f/.d = float args.\n"
-        "void OnCall(int site, Regs* r) {\n"
-        "    switch (site) {\n"
-        "    case 0:\n"
-        "        Print(\"site 0: arg1=%lld arg2=%lld\\n\", r->rcx, r->rdx);\n"
-        "        Watch(\"last arg1\", (long long)r->rcx);    // live in the Watch table below\n"
-        "        // r->rcx = 999;                         // change an argument\n"
-        "        // r->rax = 1; r->skipOriginal = 1;      // don't run the function; return 1\n"
-        "        break;\n"
-        "    }\n"
-        "}\n"
+        "// F5 = compile & apply, F6 = Run. Print() and Watch() show up below.\n"
+        "//\n"
+        "// HOOK(\"address\") { ... } runs your code every time the game reaches that instruction,\n"
+        "// just before it runs. `ctx` holds the registers there:\n"
+        "//\n"
+        "//   Mem<int>(ctx.rax) -= 20;    read / write game memory (int, float, double, uint8_t, ...)\n"
+        "//   ctx.rcx = 5;                change a register\n"
+        "//   ctx.Skip();                 don't run the hooked instruction (the rest still runs)\n"
+        "//   ctx.Return(1);              on a function's first instruction: return 1 without running it\n"
+        "//   Watch(\"hp\", Mem<int>(ctx.rbx + 0x10));   show a value live in the Watch table\n"
+        "//\n"
+        "// Example: the game runs `add dword ptr [rax], 0x19` (+25) and you want -20 instead:\n"
+        "//\n"
+        "//   HOOK(\"game.exe+1A2B30\") {\n"
+        "//       Mem<int>(ctx.rax) -= 20;\n"
+        "//       ctx.Skip();\n"
+        "//   }\n"
+        "//\n"
+        "// To start one: right-click an instruction > Hook with C++ here, or type its address\n"
+        "// above and press Insert HOOK.\n"
         "\n"
         "// Runs when you press Run (F6), with the params box as `args`.\n"
         "void OnRun(const char* args) {\n"
         "    Print(\"Run with: %s\\n\", args);\n"
-        "    // Call the real function yourself:\n"
-        "    // auto fn = Fn<long long(long long, long long)>(Original);\n"
-        "    // Print(\"result = %lld\\n\", fn(2, 3));\n"
         "}\n";
 }
 
-std::string App::CppTemplateFor(uint64_t entry) const
+std::string App::CppInsnText(uint64_t address) const
 {
-    std::string sym = m_proc.Symbolize(entry);
-    std::string err;
+    uint8_t buf[16] = {};
+    if (!m_proc.Read(address, buf, sizeof(buf))) return {};
+    if (const Detour* d = m_detours.Find(address)) // show what was there before we patched it
+        memcpy(buf, d->original.data(), std::min(d->original.size(), sizeof(buf)));
+    ZydisDecoder dec = MakeDecoder(m_proc.Is64());
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, buf, sizeof(buf), &ins, ops))) return {};
+    return FormatInsn(MakeFormatter(), ins, ops, address);
+}
 
-    // Decompiled pseudo-C of the original, as a reference above the hook body.
-    std::string decomp;
-    bool ok = entry && DecompileFunction(m_proc, entry, decomp, err);
-    std::string ref = "// ---- Original function at " + sym + " (decompiled, for reference) ----\n";
-    if (ok)
+namespace
+{
+// `s` as the inside of a C string literal.
+std::string CEscape(const std::string& s)
+{
+    std::string o;
+    for (char c : s)
     {
-        size_t start = 0;
-        while (start < decomp.size())
+        if (c == '"' || c == '\\') o += '\\';
+        o += c;
+    }
+    return o;
+}
+} // namespace
+
+std::string App::CppHookSnippet(uint64_t address, const std::string& expr) const
+{
+    uint8_t buf[16] = {};
+    m_proc.Read(address, buf, sizeof(buf));
+    if (const Detour* d = m_detours.Find(address))
+        memcpy(buf, d->original.data(), std::min(d->original.size(), sizeof(buf)));
+    ZydisDecoder dec = MakeDecoder(true);
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    const bool decoded = ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, buf, sizeof(buf), &ins, ops));
+
+    // The memory the instruction works on, as code: `Mem<int>(ctx.rsi + 0x8)`.
+    std::string addr, type;
+    for (int i = 0; decoded && i < ins.operand_count_visible && addr.empty(); i++)
+    {
+        const ZydisDecodedOperand& op = ops[i];
+        if (op.type != ZYDIS_OPERAND_TYPE_MEMORY || op.mem.type != ZYDIS_MEMOP_TYPE_MEM) continue;
+        if (op.mem.segment == ZYDIS_REGISTER_FS || op.mem.segment == ZYDIS_REGISTER_GS) continue;
+        if (op.element_type == ZYDIS_ELEMENT_TYPE_FLOAT32) type = "float";
+        else if (op.element_type == ZYDIS_ELEMENT_TYPE_FLOAT64) type = "double";
+        else if (op.size == 8) type = "uint8_t";
+        else if (op.size == 16) type = "int16_t";
+        else if (op.size == 32) type = "int";
+        else if (op.size == 64) type = "int64_t";
+        else continue;
+        auto regName = [](ZydisRegister r) {
+            return std::string("ctx.") + ZydisRegisterGetString(ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r));
+        };
+        if (op.mem.base == ZYDIS_REGISTER_RIP)
         {
-            size_t nl = decomp.find('\n', start);
-            std::string line = decomp.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
-            while (!line.empty() && (line.back() == '\r')) line.pop_back();
-            ref += "//   " + line + "\n";
-            if (nl == std::string::npos) break;
-            start = nl + 1;
+            const uint64_t abs = address + ins.length + (uint64_t)op.mem.disp.value;
+            ModuleInfo m;
+            addr = m_proc.ModuleFromAddress(abs, m) ? "Module(\"" + CEscape(m.name) + "\") + " + Hex(abs - m.base) : Hex(abs);
+            continue;
         }
+        if (op.mem.base != ZYDIS_REGISTER_NONE) addr = regName(op.mem.base);
+        if (op.mem.index != ZYDIS_REGISTER_NONE)
+        {
+            if (!addr.empty()) addr += " + ";
+            addr += regName(op.mem.index);
+            if (op.mem.scale > 1) addr += " * " + std::to_string(op.mem.scale);
+        }
+        const int64_t disp = op.mem.disp.value;
+        if (addr.empty()) addr = Hex((uint64_t)disp);
+        else if (disp > 0) addr += " + " + Hex((uint64_t)disp);
+        else if (disp < 0) addr += " - " + Hex((uint64_t)-disp);
+    }
+
+    const std::string lit = "\"" + CEscape(expr) + "\"";
+    std::string s = "// " + expr + ":  " + (decoded ? FormatInsn(MakeFormatter(), ins, ops, address) : "?") + "\n";
+    s += "HOOK(" + lit + ") {\n";
+    if (!addr.empty())
+    {
+        const std::string mem = "Mem<" + type + ">(" + addr + ")";
+        s += "    Watch(" + lit + ", " + mem + ");   // the " + type + " it uses, live in the Watch table\n";
+        s += "    // " + mem + " = 0;   // change it\n";
     }
     else
     {
-        ref += "//   (could not decompile: " + (err.empty() ? std::string("unknown") : err) + ")\n";
+        s += "    Watch(" + lit + ", ctx.rcx);   // a register, live in the Watch table\n";
+        s += "    // ctx.Return(0);   // on a function's first instruction: return 0 without running it\n";
     }
-    ref += "// ------------------------------------------------------------------\n\n";
+    s += "    // ctx.Skip();   // don't run the instruction above\n";
+    s += "}\n";
+    return s;
+}
 
-    return "#include \"memhook.h\"\n"
-           "using namespace memhook;\n\n" +
-           ref +
-           "// F5 = compile & hot-swap, F6 = Run. `site` = the number in the hook site list.\n"
-           "// rcx/rdx/r8/r9 = integer args 1-4, xmm[0..3].f/.d = float args 1-4.\n"
-           "void OnCall(int site, Regs* r) {\n"
-           "    switch (site) {\n"
-           "    case 0:\n"
-           "        Print(\"hit: rcx=%llx rdx=%llx\\n\", r->rcx, r->rdx);\n"
-           "        // r->rcx = 0;                        // change an argument\n"
-           "        // r->rax = 0; r->skipOriginal = 1;   // skip the function, return 0\n"
-           "        break;\n"
-           "    }\n"
-           "}\n\n"
-           "void OnRun(const char* args) {\n"
-           "}\n";
+void App::CppInsertHook(uint64_t address, const std::string& expr)
+{
+    CppLoadSource();
+    std::vector<CppHook::HookDecl> decls;
+    std::string err;
+    CppHook::ParseHooks(m_cppSource, decls, err);
+    for (const auto& d : decls)
+    {
+        uint64_t a = 0;
+        if (d.expr == expr || (EvaluateAddress(m_proc, d.expr, a) && a == address))
+        {
+            m_cppLog += "[HOOK(\"" + d.expr + "\") is already in the code, on line " + std::to_string(d.line) + "]\n";
+            m_cppScrollLog = true;
+            return;
+        }
+    }
+    if (!m_cppSource.empty() && m_cppSource.back() != '\n') m_cppSource += '\n';
+    m_cppSource += "\n" + CppHookSnippet(address, expr);
+    m_cppSaveAt = ImGui::GetTime() + 0.5;
+    m_cppLog += "[added HOOK(\"" + expr + "\") at the end of the code - edit it, then F5]\n";
+    m_cppScrollLog = true;
+}
+
+bool App::CppPrepareSites(const std::string& source, const char* kind, std::vector<uint64_t>& owned,
+                          std::vector<CppHook::Site>& sites, std::string& error)
+{
+    sites.clear();
+    std::vector<CppHook::HookDecl> decls;
+    if (!CppHook::ParseHooks(source, decls, error)) return false;
+    if (!decls.empty() && !m_proc.Is64()) { error = "C++ hooks need a 64-bit target."; return false; }
+
+    std::vector<uint64_t> fresh; // installed by this call: taken back out if a later HOOK fails
+    auto fail = [&](const CppHook::HookDecl& d, const std::string& what) {
+        error = "line " + std::to_string(d.line) + ": " + what;
+        for (uint64_t a : fresh)
+        {
+            m_detours.Remove(m_proc, a);
+            owned.erase(std::remove(owned.begin(), owned.end(), a), owned.end());
+        }
+        sites.clear();
+        return false;
+    };
+    for (const auto& d : decls)
+    {
+        uint64_t a = 0;
+        std::string err;
+        if (!EvaluateAddress(m_proc, d.expr, a, &err))
+            return fail(d, "can't find \"" + d.expr + "\"" + (err.empty() ? std::string() : ": " + err));
+        for (const auto& s : sites)
+            if (s.address == a) return fail(d, "\"" + d.expr + "\" is the same address as \"" + s.expr + "\"");
+        const Detour* det = m_detours.Find(a);
+        const bool mine = std::find(owned.begin(), owned.end(), a) != owned.end();
+        if (det && !(mine && det->slotHook))
+            return fail(d, m_proc.Symbolize(a) + " already has a " + det->kind + " detour. Remove it first (Detours tab).");
+        for (const auto& other : m_detours.All())
+            if (a > other.entry && a < other.entry + other.stolenLen)
+                return fail(d, "\"" + d.expr + "\" is inside the bytes patched by the detour at " +
+                                   m_proc.Symbolize(other.entry) + ". Hook a different instruction.");
+        if (!det)
+        {
+            uint64_t tramp = 0;
+            if (!m_detours.InstallHook(m_proc, a, 0, tramp, err, kind)) return fail(d, "can't hook \"" + d.expr + "\": " + err);
+            fresh.push_back(a);
+            if (!mine) owned.push_back(a);
+            det = m_detours.Find(a);
+        }
+        sites.push_back({ d.expr, a, det->trampoline, det->skipTo });
+    }
+    return true;
 }
 
 namespace
@@ -4313,6 +4439,15 @@ const std::wstring& CppSourceFile()
 }
 }
 
+void App::CppLoadSource()
+{
+    if (m_cppInit) return;
+    std::ifstream f(CppSourceFile(), std::ios::binary);
+    if (f) m_cppSource.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    if (m_cppSource.empty()) m_cppSource = CppStarter();
+    m_cppInit = true;
+}
+
 void App::CppSaveSource()
 {
     std::ofstream f(CppSourceFile(), std::ios::binary | std::ios::trunc);
@@ -4323,23 +4458,21 @@ void App::CppSaveSource()
 void App::CppApply()
 {
     if (m_cpp.Busy() || !m_proc.IsOpen()) return;
-    std::vector<uint64_t> tramps(m_cppSites.size(), 0);
-    for (size_t i = 0; i < m_cppSites.size(); i++)
-    {
-        const Detour* d = m_cppSites[i] ? m_detours.Find(m_cppSites[i]) : nullptr;
-        if (d && d->cave) tramps[i] = d->cave + 16; // 16-byte dispatch; the trampoline follows
-    }
+    CppSaveSource();
+    std::vector<CppHook::Site> sites;
     std::string err;
-    if (!m_cpp.StartApply(m_proc, tramps, m_cppSource, err))
+    if (!CppPrepareSites(m_cppSource, "C++ hook", m_cppHooked, sites, err) ||
+        !m_cpp.StartApply(m_proc, sites, m_cppSource, err))
     {
-        m_cppLog += "[" + err + "]\n";
+        m_cppErrorLine = err.rfind("line ", 0) == 0 ? atoi(err.c_str() + 5) : 0;
+        m_cppScrollToError = m_cppErrorLine > 0;
+        m_cppLog += "error: " + err + "\n";
         m_cppScrollLog = true;
         return;
     }
-    m_cppBuildSites = m_cppSites;
+    m_cppBuildSites = sites;
     m_cppBuildSource = m_cppSource;
     m_cppErrorLine = 0;
-    CppSaveSource();
 }
 
 void App::CppRun()
@@ -4362,22 +4495,30 @@ void App::CppPoll()
     {
         if (ok)
         {
-            // Point each site at its new OnCall thunk; a slot without one runs the original unchanged.
+            // Point each HOOK's detour at its new thunk.
             int armed = 0;
             for (size_t i = 0; i < m_cppBuildSites.size(); i++)
             {
-                const uint64_t e = m_cppBuildSites[i];
-                const Detour* d = e ? m_detours.Find(e) : nullptr;
-                if (!d) continue;
+                const CppHook::Site& s = m_cppBuildSites[i];
+                if (!m_detours.Find(s.address)) continue;
                 const uint64_t thunk = i < thunks.size() ? thunks[i] : 0;
-                m_detours.SetHookTarget(m_proc, e, thunk ? thunk : d->cave + 16);
+                m_detours.SetHookTarget(m_proc, s.address, thunk ? thunk : s.trampoline);
                 if (thunk) armed++;
+            }
+            // Unhook the addresses whose HOOK was taken out of the code.
+            for (auto it = m_cppHooked.begin(); it != m_cppHooked.end();)
+            {
+                bool used = false;
+                for (const auto& s : m_cppBuildSites) used |= s.address == *it;
+                if (used) { ++it; continue; }
+                m_detours.Remove(m_proc, *it);
+                it = m_cppHooked.erase(it);
             }
             m_cppAppliedSites = m_cppBuildSites;
             m_cppAppliedSource = m_cppBuildSource;
             if (!log.empty()) m_cppLog += log; // warnings
             m_cppLog += "[build " + std::to_string(m_cpp.LoadGen()) + " is live" +
-                        (armed ? ", OnCall on " + std::to_string(armed) + (armed == 1 ? " site" : " sites") : std::string()) +
+                        (armed ? ", " + std::to_string(armed) + (armed == 1 ? " HOOK active" : " HOOKs active") : std::string()) +
                         "]\n";
             Log("C++ hook build " + std::to_string(m_cpp.LoadGen()) + " applied.");
         }
@@ -4397,7 +4538,7 @@ void App::CppPoll()
         if (m_cppLog.size() != before) m_cppScrollLog = true;
     }
     if (m_cppRunPending && !m_cpp.Running()) m_cppRunPending = false;
-    // Keep the output bounded: a chatty OnCall can print thousands of lines a second.
+    // Keep the output bounded: a chatty HOOK can print thousands of lines a second.
     if (m_cppLog.size() > (512u << 10))
     {
         size_t cut = m_cppLog.find('\n', m_cppLog.size() - (384u << 10));
@@ -4408,13 +4549,7 @@ void App::CppPoll()
 
 void App::DrawCppHooks()
 {
-    if (!m_cppInit)
-    {
-        std::ifstream f(CppSourceFile(), std::ios::binary);
-        if (f) m_cppSource.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        if (m_cppSource.empty()) m_cppSource = CppStarter();
-        m_cppInit = true;
-    }
+    CppLoadSource();
 
     Glass::PrepareWindow(kWinCppHook);
     ImGui::SetNextWindowSize(ImVec2(Px(720), Px(680)), ImGuiCond_FirstUseEver);
@@ -4438,14 +4573,14 @@ void App::DrawCppHooks()
         ImGui::TextLinkOpenURL("Download Visual Studio Build Tools", CppHook::kBuildToolsUrl);
     }
 
-    // A site whose detour was removed elsewhere frees its slot (other slots keep their numbers).
-    for (auto& e : m_cppSites)
-        if (e && !m_detours.Find(e)) e = 0;
-    while (!m_cppSites.empty() && !m_cppSites.back()) m_cppSites.pop_back();
+    // A HOOK whose detour was removed elsewhere (Detours tab) is re-hooked by the next apply.
+    m_cppHooked.erase(std::remove_if(m_cppHooked.begin(), m_cppHooked.end(),
+                                     [&](uint64_t e) { return !m_detours.Find(e); }),
+                      m_cppHooked.end());
 
     const bool busy = m_cpp.Busy();
     const bool loaded = m_cpp.Loaded() && m_cpp.LoadGen() > 0;
-    const bool dirty = loaded && (m_cppSource != m_cppAppliedSource || m_cppSites != m_cppAppliedSites);
+    const bool dirty = loaded && m_cppSource != m_cppAppliedSource;
 
     // Shortcuts while this window (or the editor in it) has focus.
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
@@ -4458,7 +4593,8 @@ void App::DrawCppHooks()
     ImGui::BeginDisabled(busy);
     if (Glass::AccentButton(ICON_REFRESH "  Compile & Apply")) CppApply();
     ImGui::EndDisabled();
-    ImGui::SetItemTooltip("Compile the code and hot-swap it into the target (F5 or Ctrl+S).");
+    ImGui::SetItemTooltip("Compile the code, hook every HOOK(\"...\") address in it, and hot-swap it into the\n"
+                          "target (F5 or Ctrl+S). HOOKs you delete from the code are unhooked.");
     ImGui::SameLine();
     ImGui::BeginDisabled(!loaded || busy || m_cppRunPending);
     if (ImGui::Button(ICON_PLAY "  Run")) CppRun();
@@ -4480,94 +4616,88 @@ void App::DrawCppHooks()
     else if (loaded) ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  Build %u live", m_cpp.LoadGen());
     else ImGui::TextDisabled("Not built yet");
 
-    // --- Hook sites ---
+    // --- Insert a HOOK for an address ---
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Hook site");
+    ImGui::TextUnformatted("Hook address");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(Px(240));
-    bool addEnter = ImGui::InputTextWithHint("##cppentry", "address or module.exe+1F0", m_cppEntry, sizeof(m_cppEntry),
-                                             ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool insertEnter = ImGui::InputTextWithHint("##cppentry", "game.exe+1A2B30", m_cppEntry, sizeof(m_cppEntry),
+                                                      ImGuiInputTextFlags_EnterReturnsTrue);
     uint64_t entry = 0;
-    bool haveEntry = EvaluateAddress(m_proc, m_cppEntry, entry);
-    size_t freeSlot = 0;
-    while (freeSlot < m_cppSites.size() && m_cppSites[freeSlot]) freeSlot++;
-    const bool roomForSite = freeSlot < cpphookipc::kMaxSites;
+    const bool haveEntry = EvaluateAddress(m_proc, m_cppEntry, entry);
     ImGui::SameLine();
-    ImGui::BeginDisabled(!haveEntry || !roomForSite);
-    bool addSite = ImGui::Button(ICON_ADD "  Add site") || (addEnter && haveEntry);
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    uint64_t templateFrom = 0;
-    for (uint64_t e : m_cppSites) if (e) { templateFrom = e; break; }
-    if (!templateFrom && haveEntry) templateFrom = entry;
-    ImGui::BeginDisabled(templateFrom == 0);
-    if (ImGui::Button(ICON_CODE "  Template"))
+    ImGui::BeginDisabled(!haveEntry);
+    if ((ImGui::Button(ICON_ADD "  Insert HOOK") || insertEnter) && haveEntry)
     {
-        m_cppSource = CppTemplateFor(templateFrom);
-        m_cppSaveAt = ImGui::GetTime() + 1.0;
+        // Typed as a bare address? Write it as module+offset, so the code still works after a restart.
+        std::string expr = Trim(m_cppEntry);
+        if (expr.find_first_not_of("0123456789abcdefABCDEFxX") == std::string::npos) expr = m_proc.Symbolize(entry);
+        CppInsertHook(entry, expr);
     }
     ImGui::EndDisabled();
-    ImGui::SetItemTooltip("Replace the editor with a starter that includes the first site's function\n"
-                          "decompiled to pseudo-C, for reference.");
+    ImGui::SetItemTooltip("Add a HOOK(\"...\") { } block for this address to the end of the code,\n"
+                          "with the instruction there and the memory it uses filled in.");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_CODE "  New")) ImGui::OpenPopup("##cppnew");
+    ImGui::SetItemTooltip("Start over from the example code.");
+    if (ImGui::BeginPopup("##cppnew"))
+    {
+        ImGui::TextUnformatted("Replace all the code with the example?");
+        if (ImGui::Button("Replace"))
+        {
+            m_cppSource = CppStarter();
+            m_cppErrorLine = 0;
+            m_cppSaveAt = ImGui::GetTime() + 0.5;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
     ImGui::SameLine();
     ImGui::Checkbox("Highlight", &m_cppHighlight);
 
-    if (addSite && haveEntry && roomForSite)
+    // --- The HOOKs in the code, and how each is doing ---
+    std::vector<CppHook::HookDecl> decls;
+    std::string parseErr;
+    if (!CppHook::ParseHooks(m_cppSource, decls, parseErr))
+        ImGui::TextColored(kColErr, ICON_WARNING "  %s", parseErr.c_str());
+    else if (decls.empty())
+        ImGui::TextDisabled("No HOOKs yet: type an address above and press Insert HOOK. OnRun works without any.");
+    for (size_t i = 0; i < decls.size(); i++)
     {
-        if (m_detours.Find(entry)) m_cppLog += "[" + m_proc.Symbolize(entry) + " is already hooked]\n";
-        else
-        {
-            std::string err;
-            uint64_t tramp = 0;
-            if (m_detours.InstallHook(m_proc, entry, 0, tramp, err))
-            {
-                m_cpp.Attach(m_proc, err);
-                bool none = true;
-                for (uint64_t e : m_cppSites) if (e) none = false;
-                if (none && (m_cppSource.empty() || m_cppSource == CppStarter()))
-                    m_cppSource = CppTemplateFor(entry); // seed from the first site's function
-                if (freeSlot == m_cppSites.size()) m_cppSites.push_back(entry);
-                else m_cppSites[freeSlot] = entry;
-                m_cppLog += "[site " + std::to_string(freeSlot) + " = " + m_proc.Symbolize(entry) +
-                            " (runs the original until you apply a build with OnCall)]\n";
-                Log("C++ hook site " + std::to_string(freeSlot) + " added at " + m_proc.Symbolize(entry));
-            }
-            else
-            {
-                m_cppLog += "[" + err + "]\n";
-                Log("C++ hook failed: " + err);
-            }
-        }
-        m_cppScrollLog = true;
-    }
-
-    bool anySite = false;
-    for (size_t i = 0; i < m_cppSites.size(); i++)
-    {
-        if (!m_cppSites[i]) continue;
-        anySite = true;
+        const CppHook::HookDecl& d = decls[i];
         ImGui::PushID((int)i);
-        const bool live = i < m_cppAppliedSites.size() && m_cppAppliedSites[i] == m_cppSites[i] && loaded;
-        ImGui::TextColored(live ? kColOk : kColChanged, ICON_SHIELD_FILL "  site %d", (int)i);
+        uint64_t a = 0;
+        std::string err;
+        const bool resolved = EvaluateAddress(m_proc, d.expr, a, &err);
+        int live = -1; // index in the running build
+        for (size_t k = 0; k < m_cppAppliedSites.size(); k++)
+            if (m_cppAppliedSites[k].expr == d.expr && m_cppAppliedSites[k].address == a && m_detours.Find(a)) live = (int)k;
+        if (!loaded) live = -1;
+
+        ImGui::TextColored(!resolved ? kColErr : live >= 0 ? kColOk : kColChanged, ICON_SHIELD_FILL);
         ImGui::SameLine();
         if (m_mono) ImGui::PushFont(m_mono);
-        ImGui::TextUnformatted(m_proc.Symbolize(m_cppSites[i]).c_str());
+        ImGui::Text("HOOK(\"%s\")", d.expr.c_str());
         if (m_mono) ImGui::PopFont();
         ImGui::SameLine();
-        if (live) ImGui::TextDisabled("%lld hits", (long long)m_cpp.Hits((int)i));
-        else ImGui::TextDisabled("not in the running build");
+        ImGui::TextDisabled("line %d", d.line);
         ImGui::SameLine();
-        if (ImGui::SmallButton(ICON_DELETE "##rm"))
+        if (!resolved) ImGui::TextColored(kColErr, "can't find it%s%s", err.empty() ? "" : ": ", err.c_str());
+        else
         {
-            m_detours.Remove(m_proc, m_cppSites[i]);
-            Log("Removed C++ hook site " + std::to_string(i) + " at " + m_proc.Symbolize(m_cppSites[i]));
-            m_cppSites[i] = 0;
+            const std::string insn = CppInsnText(a);
+            if (m_mono) ImGui::PushFont(m_mono);
+            ImGui::TextUnformatted(insn.empty() ? "?" : insn.c_str());
+            if (m_mono) ImGui::PopFont();
+            ImGui::SetItemTooltip("%s", m_proc.Symbolize(a).c_str());
+            ImGui::SameLine();
+            if (live >= 0) ImGui::TextDisabled("%lld hits", (long long)m_cpp.Hits(live));
+            else ImGui::TextColored(kColChanged, "F5 to hook");
         }
-        ImGui::SetItemTooltip("Unhook this site (the original code is restored).");
         ImGui::PopID();
     }
-    if (!anySite)
-        ImGui::TextDisabled("No hook sites yet. You can still write OnRun and press Run without hooking anything.");
 
     ImGui::Separator();
 

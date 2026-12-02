@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <map>
 #include <sstream>
 
 // ---------------------------------------------------------------------------------------- helpers
@@ -167,7 +168,6 @@ void WriteEntries(std::ostringstream& o, const std::vector<CtEntry>& v, int dept
             block("script", e.script);
             break;
         case CtKind::Cpp:
-            if (!Trim(e.hooks).empty()) o << in << "hooks = " << Escape(e.hooks) << "\n";
             block("code", e.script);
             break;
         }
@@ -247,6 +247,7 @@ bool ParseTable(const std::string& text, CheatTable& out, std::string& error)
     CtEntry* cur = nullptr;        // entry receiving key = value lines
     std::string* blockTo = nullptr; // script / code being collected
     bool blockStarted = false;
+    std::map<int, std::string> oldHooks; // entry id -> the retired "hooks =" field, noted in its code below
 
     while (std::getline(in, line))
     {
@@ -330,10 +331,24 @@ bool ParseTable(const std::string& text, CheatTable& out, std::string& error)
         }
         else if (key == "length") cur->length = std::clamp(atoi(val.c_str()), 1, 4096);
         else if (key == "hex") cur->hex = val == "1" || Lower(val) == "true";
-        else if (key == "hooks") cur->hooks = val;
+        else if (key == "hooks" && !Trim(val).empty()) oldHooks[cur->id] = val;
         // unknown entry fields are ignored too
     }
     if (stack.size() > 1) { lineNo++; return fail("a group is missing its 'end'"); }
+
+    // Tables from before HOOK(): keep the addresses, as a note on how to move them into the code.
+    ForEachEntry(t.entries, [&](CtEntry& e, int) {
+        auto it = oldHooks.find(e.id);
+        if (it == oldHooks.end()) return;
+        std::string note = "// This script was written for the old \"hooks =\" field and OnCall(site, r). Hooks now\n"
+                           "// go in the code - rewrite OnCall as one HOOK per address, using `ctx` for `r`:\n";
+        std::istringstream ss(it->second);
+        std::string item;
+        for (int site = 0; std::getline(ss, item, ','); site++)
+            if (!Trim(item).empty())
+                note += "//   HOOK(\"" + Trim(item) + "\") { ... }   (was site " + std::to_string(site) + ")\n";
+        e.script = note + "\n" + e.script;
+    });
     out = std::move(t);
     return true;
 }
