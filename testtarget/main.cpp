@@ -120,6 +120,25 @@ static void FreeWorld(World* w)
     free(w);
 }
 
+// A counter bumped every tick through a pointer, by a real (not inlined) function: practice for
+// C++ hooks. HOOK the add with Mem<int>(ctx.<reg>) -= 20, or HOOK the function's first instruction.
+struct Counter
+{
+    int32_t value;       // +0x00  += 25 every tick
+    int32_t calls;       // +0x04
+    uint32_t lastTick;   // +0x08
+};
+static Counter* volatile g_counter = nullptr;
+static int32_t g_counterRet = 0; // what AddCounter last returned
+
+static __declspec(noinline) int32_t AddCounter(Counter* c)
+{
+    c->calls++;
+    c->value += 25;
+    c->lastTick = GetTickCount();
+    return c->value;
+}
+
 static bool g_poison = false;
 static bool g_showAddresses = false;
 static int g_moves = 0;
@@ -216,6 +235,7 @@ int main()
 
     g_player = NewPlayer(nullptr);
     g_world = BuildWorld();
+    g_counter = (Counter*)calloc(1, sizeof(Counter));
     ULONGLONG start = GetTickCount64(), lastPoison = start;
 
     for (;;)
@@ -227,6 +247,7 @@ int main()
         p->posY = std::sin(t * 0.7) * 100.0 * p->speed;
         g_score = g_score + 1;
         g_world->tick++;
+        g_counterRet = AddCounter(g_counter);
 
         if (g_poison && now - lastPoison >= 1000)
         {
