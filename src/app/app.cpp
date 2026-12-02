@@ -3970,7 +3970,7 @@ void App::DrawDisasm()
     for (const auto& r : m_instructions)
         if (r.address == m_selectedInsn) sel = &r;
 
-    float panelH = Px(sel ? 118 : 36);
+    float panelH = Px(sel ? 118.0f : 36.0f);
     ImGui::BeginChild("##patchpanel", ImVec2(0, panelH), ImGuiChildFlags_Borders);
     if (sel) DrawPatchPanel(*sel);
     else ImGui::TextDisabled("Click an instruction below to patch it.");
