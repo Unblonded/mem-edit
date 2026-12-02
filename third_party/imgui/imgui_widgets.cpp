@@ -4738,16 +4738,28 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
             if ((multiclick_count % 2) == 0)
             {
                 // Double-click: Select word
-                // We always use the "Mac" word advance for double-click select vs CTRL+Right which use the platform dependent variant:
-                // FIXME: There are likely many ways to improve this behavior, but there's no "right" behavior (depends on use-case, software, OS)
-                const bool is_bol = (state->Stb->cursor == 0) || ImStb::STB_TEXTEDIT_GETCHAR(state, state->Stb->cursor - 1) == '\n';
-                if (STB_TEXT_HAS_SELECTION(state->Stb) || !is_bol)
-                    state->OnKeyPressed(STB_TEXTEDIT_K_WORDLEFT);
-                //state->OnKeyPressed(STB_TEXTEDIT_K_WORDRIGHT | STB_TEXTEDIT_K_SHIFT);
-                if (!STB_TEXT_HAS_SELECTION(state->Stb))
-                    ImStb::stb_textedit_prep_selection_at_cursor(state->Stb);
-                state->Stb->cursor = ImStb::STB_TEXTEDIT_MOVEWORDRIGHT_MAC(state, state->Stb->cursor);
-                state->Stb->select_end = state->Stb->cursor;
+                // x90: select the run around the click up to spaces and brackets / quotes / , ; so that
+                // [game.exe+0x220] gives game.exe+0x220 and 500; gives 500 (stock ImGui took the punctuation).
+                const char* text = state->TextSrc;
+                const int len = state->TextLen;
+                auto is_stop = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || strchr("()[]{}<>,;\"'`", c) != NULL; };
+                int at = state->Stb->cursor;
+                if ((at >= len || is_stop(text[at])) && at > 0 && !is_stop(text[at - 1]))
+                    at--; // clicked on the right half of a word's last character
+                if (at < len && !is_stop(text[at]))
+                {
+                    int a = at, b = at;
+                    while (a > 0 && !is_stop(text[a - 1])) a--;
+                    while (b < len && !is_stop(text[b])) b++;
+                    state->Stb->select_start = a;
+                    state->Stb->select_end = state->Stb->cursor = b;
+                }
+                else
+                {
+                    // On punctuation or space: just that character.
+                    state->Stb->select_start = at;
+                    state->Stb->select_end = state->Stb->cursor = ImMin(at + 1, len);
+                }
                 ImStb::stb_textedit_clamp(state, state->Stb);
             }
             else
