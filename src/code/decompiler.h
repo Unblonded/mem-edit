@@ -12,6 +12,27 @@
 // not modelled is kept as a /* assembly */ comment.
 bool DecompileFunction(const Process& proc, uint64_t address, std::string& out, std::string& error);
 
+// A guess at the shape of the x64 function containing `address`, from how its body uses the
+// argument registers (rcx rdx r8 r9 / xmm0-3) and what it leaves in rax / xmm0 before returning.
+// A starting point for a hook, not real type recovery. False when the function has no unwind entry.
+// `originals` are bytes our own patches replaced, so the analysis sees the game's code.
+struct FunctionShape
+{
+    struct Field { int64_t offset; std::string type; };
+    struct Arg
+    {
+        std::string type;          // "uint64_t", "int", "uint8_t", "float", "double", ...
+        bool pointer = false;      // used as a base address: [arg+offset]
+        std::vector<Field> fields; // the offsets used through it, in order
+    };
+    uint64_t begin = 0;
+    bool isEntry = false;          // `address` is the function's first instruction
+    std::vector<Arg> args;
+    std::string ret;               // "void", "int", "bool", "uint64_t", "float", "double"
+};
+bool AnalyzeFunction(const Process& proc, uint64_t address, FunctionShape& out,
+                     const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>* originals = nullptr);
+
 struct InstructionRow
 {
     uint64_t address = 0;

@@ -3,6 +3,7 @@
 #include "code/detour.h"
 #include "code/embedded.h"
 #include "code/cpphook.h"
+#include "code/opcodes.h"
 #include "code/speedhack.h"
 #include "code/unitydump.h"
 #include "ui/hexview.h"
@@ -113,6 +114,12 @@ private:
     void OpenPointerScan(uint64_t target, const int64_t* knownLastOffset = nullptr);
     void DrawPointerScanFrom(uint64_t target, const TraceHit& h); // trace-row menu item when h has an offset
     void OpenOpcodes(const std::string& query); // Opcodes window searching for `query`
+    void OpcodeGo(int index);                    // open an entry, remembering where we were (Back)
+    void DrawOpcodeEntry(const OpcodeRef& e);
+    void DrawOpcodeTryIt(const OpcodeRef& e);    // live assemble / decode with a byte-by-byte breakdown
+    void DrawOpcodeFlagsLab(const OpcodeRef& e); // run an op on numbers: result, flags, jumps taken
+    void DrawHookGuide();                        // the C++ Hooks guide (F1 in the C++ Hooks window)
+    void OpenHookGuide(const std::string& query = "");
     void DrawDetourMenu(uint64_t address);   // right-click "Detour this function" items
     void OpenDetours(uint64_t entry);        // Decompile window, Detours tab, entry selected
     void InstallCaveAt(uint64_t entry);      // one-click trampoline with the recommended size
@@ -598,6 +605,19 @@ private:
     int m_opcSelected = 0;        // index into OpcodeReference()
     bool m_opcPickBest = false;   // select the top hit after the search changes
     bool m_opcFocusSearch = false;
+    bool m_opcScrollList = false;   // bring the selection into view in the list
+    std::vector<int> m_opcBack, m_opcForward;
+    char m_opcTry[160] = "";        // Try it box
+    int m_opcTryFor = -1;           // entry it was filled for (-2: filled by OpenOpcodes)
+    int m_opcLabOp = 0, m_opcLabFor = -1, m_opcLabBits = 32;
+    bool m_opcLabCarry = false;
+    char m_opcLabA[32] = "5";
+    char m_opcLabB[32] = "7";
+    bool m_showHookGuide = false;
+    char m_hgSearch[128] = "";
+    int m_hgCategory = 0;
+    int m_hgSelected = 0;
+    bool m_hgPickBest = false;
     bool m_calcHex = true;
     int m_calcOp = 0;
     char m_calcA[40] = "0";

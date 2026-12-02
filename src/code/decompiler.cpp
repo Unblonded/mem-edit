@@ -31,7 +31,8 @@ struct RuntimeFunction
 };
 
 // Reads [begin, end) of the function containing `address` from the x64 exception directory.
-bool FindFunctionBounds(const Process& proc, uint64_t address, uint64_t& begin, uint64_t& end)
+// `chained` (optional) is set when that entry only continues another one (a split-off chunk).
+bool FindFunctionBounds(const Process& proc, uint64_t address, uint64_t& begin, uint64_t& end, bool* chained = nullptr)
 {
     if (!proc.Is64()) return false;
     ModuleInfo mod;
@@ -57,6 +58,11 @@ bool FindFunctionBounds(const Process& proc, uint64_t address, uint64_t& begin, 
     if (rva < it->begin || rva >= it->end) return false;
     begin = mod.base + it->begin;
     end = mod.base + it->end;
+    if (chained)
+    {
+        uint8_t verFlags = 0;
+        *chained = proc.ReadExact(mod.base + it->unwind, &verFlags, 1) && ((verFlags >> 3) & UNW_FLAG_CHAININFO);
+    }
     return true;
 }
 
@@ -1509,5 +1515,285 @@ bool PatchImmediate(const Process& proc, const InstructionRow& row, uint64_t val
         error = "Write failed at " + Hex(row.address);
         return false;
     }
+    return true;
+}
+
+namespace
+{
+// Argument number (0-3) of a Windows x64 integer argument register, or -1.
+int GprArg(ZydisRegister r)
+{
+    switch (ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r))
+    {
+    case ZYDIS_REGISTER_RCX: return 0;
+    case ZYDIS_REGISTER_RDX: return 1;
+    case ZYDIS_REGISTER_R8: return 2;
+    case ZYDIS_REGISTER_R9: return 3;
+    default: return -1;
+    }
+}
+// Argument number (0-3) of a float argument register (xmm0-3), or -1.
+int XmmArg(ZydisRegister r)
+{
+    const ZydisRegisterClass c = ZydisRegisterGetClass(r);
+    if (c != ZYDIS_REGCLASS_XMM && c != ZYDIS_REGCLASS_YMM && c != ZYDIS_REGCLASS_ZMM) return -1;
+    const int id = ZydisRegisterGetId(r);
+    return id < 4 ? id : -1;
+}
+bool IsVolatileGpr(ZydisRegister big)
+{
+    return big == ZYDIS_REGISTER_RAX || big == ZYDIS_REGISTER_RCX || big == ZYDIS_REGISTER_RDX ||
+           (big >= ZYDIS_REGISTER_R8 && big <= ZYDIS_REGISTER_R11);
+}
+std::string IntType(int bits)
+{
+    return bits == 8 ? "uint8_t" : bits == 16 ? "int16_t" : bits == 32 ? "int" : "uint64_t";
+}
+std::string MemType(const ZydisDecodedOperand& op)
+{
+    if (op.element_type == ZYDIS_ELEMENT_TYPE_FLOAT32 && op.size == 32) return "float";
+    if (op.element_type == ZYDIS_ELEMENT_TYPE_FLOAT64 && op.size == 64) return "double";
+    if (op.size == 8 || op.size == 16 || op.size == 32 || op.size == 64) return IntType(op.size);
+    return "";
+}
+
+struct Decoded
+{
+    uint64_t address;
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+};
+
+// xor eax, eax and friends: a write, not a read of the old value.
+bool IsZeroIdiom(const Decoded& d)
+{
+    switch (d.ins.mnemonic)
+    {
+    case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_PXOR: case ZYDIS_MNEMONIC_XORPS:
+    case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_VXORPS: case ZYDIS_MNEMONIC_VXORPD: case ZYDIS_MNEMONIC_VPXOR:
+        break;
+    default: return false;
+    }
+    const int n = d.ins.operand_count_visible;
+    return n >= 2 && d.ops[n - 2].type == ZYDIS_OPERAND_TYPE_REGISTER && d.ops[n - 1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+           d.ops[n - 2].reg.value == d.ops[n - 1].reg.value;
+}
+
+// The type a path leaves in rax / xmm0, scanning back from instruction `i`: "?" after a call (the
+// callee's result), "" when the block starts without a write.
+std::string ReturnSource(const std::vector<Decoded>& code, int i)
+{
+    for (int k = i, steps = 0; k >= 0 && steps < 24; k--, steps++)
+    {
+        const Decoded& d = code[k];
+        const ZydisInstructionCategory cat = d.ins.meta.category;
+        if (cat == ZYDIS_CATEGORY_CALL) return "?";
+        if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR) return "";
+        for (int o = 0; o < d.ins.operand_count_visible; o++)
+        {
+            const ZydisDecodedOperand& op = d.ops[o];
+            if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.reg.value) == ZYDIS_REGISTER_RAX)
+                return op.size == 8 ? "bool" : IntType(op.size);
+            if (XmmArg(op.reg.value) == 0)
+            {
+                for (int s = 0; s < d.ins.operand_count_visible; s++)
+                {
+                    if (d.ops[s].element_type == ZYDIS_ELEMENT_TYPE_FLOAT64) return "double";
+                    if (d.ops[s].element_type == ZYDIS_ELEMENT_TYPE_FLOAT32) return "float";
+                }
+                return "double";
+            }
+        }
+    }
+    return "";
+}
+} // namespace
+
+bool AnalyzeFunction(const Process& proc, uint64_t address, FunctionShape& out,
+                     const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>* originals)
+{
+    out = {};
+    uint64_t begin = 0, end = 0;
+    bool chained = false;
+    if (!proc.Is64() || !FindFunctionBounds(proc, address, begin, end, &chained) || chained) return false;
+    out.begin = begin;
+    out.isEntry = address == begin;
+    end = std::min(end, begin + 0x4000);
+
+    std::vector<uint8_t> bytes(end - begin);
+    proc.Read(begin, bytes.data(), bytes.size());
+    if (originals) // see past our own patches
+        for (const auto& [at, orig] : *originals)
+            for (size_t k = 0; k < orig.size(); k++)
+                if (at + k >= begin && at + k < end) bytes[at + k - begin] = orig[k];
+
+    std::vector<Decoded> code;
+    ZydisDecoder dec = MakeDecoder(true);
+    for (size_t off = 0; off < bytes.size();)
+    {
+        Decoded d;
+        d.address = begin + off;
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, bytes.data() + off, bytes.size() - off, &d.ins, d.ops))) break;
+        code.push_back(d);
+        off += d.ins.length;
+    }
+    if (code.empty()) return false;
+
+    // Arguments: a register read before anything overwrote it. Copies of an integer argument into
+    // another register (mov rbx, rcx) are followed too, so [rbx+8] still counts as a field of it.
+    struct ArgUse
+    {
+        bool intDead = false, vecDead = false;
+        bool seenInt = false, pointer = false;
+        int intBits = 0;      // size of the first read that says something about the type
+        std::string vecType;  // "float" / "double" once read as one
+        std::map<int64_t, std::string> fields;
+    } use[4];
+    std::map<ZydisRegister, int> alias; // 64-bit register -> the argument it holds a copy of
+
+    auto argOf = [&](ZydisRegister r) {
+        const int a = GprArg(r);
+        if (a >= 0 && !use[a].intDead) return a;
+        auto it = alias.find(ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r));
+        return it != alias.end() ? it->second : -1;
+    };
+    for (const Decoded& d : code)
+    {
+        const bool zero = IsZeroIdiom(d);
+        const bool isLea = d.ins.mnemonic == ZYDIS_MNEMONIC_LEA;
+        bool spill = false; // mov [rsp+x], rcx: homing an argument says nothing about its type
+        for (int o = 0; o < d.ins.operand_count_visible; o++)
+            if (d.ops[o].type == ZYDIS_OPERAND_TYPE_MEMORY && d.ops[o].mem.base == ZYDIS_REGISTER_RSP &&
+                (d.ops[o].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                spill = true;
+
+        for (int o = 0; o < d.ins.operand_count_visible; o++)
+        {
+            const ZydisDecodedOperand& op = d.ops[o];
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY)
+            {
+                int a = op.mem.base != ZYDIS_REGISTER_NONE ? argOf(op.mem.base) : -1;
+                if (a >= 0)
+                {
+                    use[a].seenInt = use[a].pointer = true;
+                    const std::string t = isLea ? "" : MemType(op);
+                    if (op.mem.index == ZYDIS_REGISTER_NONE && !t.empty() && op.mem.disp.value >= 0 &&
+                        !use[a].fields.count(op.mem.disp.value))
+                        use[a].fields[op.mem.disp.value] = t;
+                }
+                if (op.mem.index != ZYDIS_REGISTER_NONE && (a = argOf(op.mem.index)) >= 0) use[a].seenInt = true;
+                continue;
+            }
+            if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) || zero) continue;
+            const int g = GprArg(op.reg.value);
+            if (g >= 0 && !use[g].intDead)
+            {
+                use[g].seenInt = true;
+                if (!use[g].intBits && !spill) use[g].intBits = op.size;
+            }
+            const int x = XmmArg(op.reg.value);
+            if (x >= 0 && !use[x].vecDead && use[x].vecType.empty() && !spill)
+            {
+                use[x].vecType = "float";
+                for (int s = 0; s < d.ins.operand_count_visible; s++)
+                    if (d.ops[s].element_type == ZYDIS_ELEMENT_TYPE_FLOAT64) use[x].vecType = "double";
+            }
+        }
+
+        // A write ends an argument's life, and any copy held in the written register.
+        for (int o = 0; o < d.ins.operand_count_visible; o++)
+        {
+            const ZydisDecodedOperand& op = d.ops[o];
+            if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const ZydisRegister big = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.reg.value);
+            if (big == ZYDIS_REGISTER_RSP) continue;
+            if (const int g = GprArg(op.reg.value); g >= 0) use[g].intDead = true;
+            if (const int x = XmmArg(op.reg.value); x >= 0) use[x].vecDead = true;
+            alias.erase(big);
+        }
+        if (d.ins.mnemonic == ZYDIS_MNEMONIC_MOV && d.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            d.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && d.ops[0].size == 64)
+        {
+            // argOf after the kill above: mov rbx, rcx leaves rcx alive, so this still finds it
+            const int a = argOf(d.ops[1].reg.value);
+            if (a >= 0) alias[ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, d.ops[0].reg.value)] = a;
+        }
+        uint64_t target = 0;
+        const bool tailJump = d.ins.meta.category == ZYDIS_CATEGORY_UNCOND_BR &&
+                              (d.ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                               (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&d.ins, &d.ops[0], d.address, &target)) &&
+                                (target < begin || target >= end)));
+        if (d.ins.meta.category == ZYDIS_CATEGORY_CALL || tailJump)
+        {
+            // rcx handed on untouched (SetEvent(h) -> NtSetEvent(h, 0)) is still the first argument.
+            if (!use[0].intDead) use[0].seenInt = true;
+        }
+        if (d.ins.meta.category == ZYDIS_CATEGORY_CALL)
+        {
+            for (auto& u : use) u.intDead = u.vecDead = true;
+            for (auto it = alias.begin(); it != alias.end();)
+                it = IsVolatileGpr(it->first) ? alias.erase(it) : std::next(it);
+        }
+    }
+
+    // Windows x64 passes argument i in slot i, so the last one used says how many there are.
+    int last = -1;
+    for (int i = 0; i < 4; i++)
+        if (use[i].seenInt || !use[i].vecType.empty()) last = i;
+    for (int i = 0; i <= last; i++)
+    {
+        const ArgUse& u = use[i];
+        FunctionShape::Arg a;
+        if (!u.vecType.empty() && !u.seenInt) a.type = u.vecType;
+        else a.type = u.pointer ? "uint64_t" : IntType(u.intBits);
+        a.pointer = u.pointer;
+        for (const auto& [off, t] : u.fields) a.fields.push_back({ off, t });
+        out.args.push_back(a);
+    }
+
+    // Return type: what each path leaves in rax / xmm0 before its ret. Paths often jump to a shared
+    // epilogue (pop rbx / add rsp / ret), so look before every jump into one as well.
+    std::vector<std::string> votes;
+    std::set<uint64_t> epilogue;
+    for (int i = 0; i < (int)code.size(); i++)
+    {
+        if (code[i].ins.meta.category != ZYDIS_CATEGORY_RET) continue;
+        int j = i;
+        while (j > 0)
+        {
+            const Decoded& p = code[j - 1];
+            const ZydisMnemonic m = p.ins.mnemonic;
+            const bool restores = m == ZYDIS_MNEMONIC_POP || m == ZYDIS_MNEMONIC_LEAVE ||
+                                  ((m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_LEA) &&
+                                   p.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && p.ops[0].reg.value == ZYDIS_REGISTER_RSP) ||
+                                  (m == ZYDIS_MNEMONIC_MOV && p.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                   p.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && p.ops[1].mem.base == ZYDIS_REGISTER_RSP &&
+                                   GprArg(p.ops[0].reg.value) < 0 &&
+                                   ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, p.ops[0].reg.value) != ZYDIS_REGISTER_RAX);
+            if (!restores) break;
+            j--;
+        }
+        for (int k = j; k <= i; k++) epilogue.insert(code[k].address);
+        votes.push_back(ReturnSource(code, j - 1));
+    }
+    for (int i = 0; i < (int)code.size(); i++)
+    {
+        const Decoded& d = code[i];
+        const ZydisInstructionCategory cat = d.ins.meta.category;
+        if (cat != ZYDIS_CATEGORY_UNCOND_BR && cat != ZYDIS_CATEGORY_COND_BR) continue;
+        uint64_t target = 0;
+        if (d.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&d.ins, &d.ops[0], d.address, &target)) && epilogue.count(target))
+            votes.push_back(ReturnSource(code, i - 1));
+    }
+    auto voted = [&](const char* t) { return std::find(votes.begin(), votes.end(), t) != votes.end(); };
+    if (voted("double")) out.ret = "double";
+    else if (voted("float")) out.ret = "float";
+    else if (voted("uint64_t")) out.ret = "uint64_t";
+    else if (voted("bool")) out.ret = "bool";
+    else if (voted("int") || voted("int16_t")) out.ret = "int";
+    else if (voted("?") || votes.empty()) out.ret = "uint64_t"; // a callee's result or a tail call: unknown
+    else out.ret = "void";
     return true;
 }

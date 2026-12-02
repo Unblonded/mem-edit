@@ -1650,6 +1650,7 @@ void App::Frame()
     if (m_showDecompile) DrawDecompile();
     if (m_showCalc) DrawCalculator();
     if (m_showOpcodes) DrawOpcodes();
+    if (m_showHookGuide) DrawHookGuide();
     CppPoll();
     if (m_showCppHook) DrawCppHooks();
     if (m_showStructs) DrawStructures();
@@ -1794,6 +1795,7 @@ void App::DrawMenuBar()
         tool(m_showStructs, kWinStruct);
         tool(m_showUnity, kWinUnity);
         tool(m_showOpcodes, kWinOpcodes);
+        tool(m_showHookGuide, kWinHookGuide);
         ImGui::SeparatorText("Values");
         tool(m_showTable, kWinTable);
         tool(m_showGraph, kWinGraph);
@@ -4183,11 +4185,14 @@ void App::InstallCaveAt(uint64_t entry)
 
 void App::DrawDetourMenu(uint64_t a)
 {
+    // Every way of hooking this address, in one submenu so the right-click menu stays short.
+    if (!ImGui::BeginMenu(ICON_FLASH "  Detour this function")) return;
     if (const Detour* d = m_detours.Find(a))
     {
         // Already hooked: manage it instead of offering a second detour.
+        if (d->slotHook && ImGui::MenuItem(ICON_CODE "  Open its C++ hook")) OpenCppHooks(0);
         const uint64_t cave = d->cave;
-        if (ImGui::MenuItem(ICON_EDIT "  Edit detour cave", nullptr, false, cave != 0))
+        if (ImGui::MenuItem(ICON_EDIT "  Edit detour cave", nullptr, false, cave != 0 && !d->slotHook))
             ShowDisasm(cave);
         if (ImGui::MenuItem(ICON_FORWARD "  Show in Detours tab")) OpenDetours(a);
         if (ImGui::MenuItem(ICON_DELETE "  Remove detour"))
@@ -4196,29 +4201,35 @@ void App::DrawDetourMenu(uint64_t a)
             Log("Removed detour on " + m_proc.Symbolize(a));
             if (m_showDecompile) RunDecompile();
         }
+        ImGui::EndMenu();
         return;
     }
-    if (ImGui::MenuItem(ICON_PIN "  NOP script here (cheat table)")) TableAddNopScript(a);
+    if (m_proc.Is64())
+    {
+        if (ImGui::MenuItem(ICON_CODE "  Hook with C++ here")) OpenCppHooks(a);
+        ImGui::SetItemTooltip("Adds a HOOK(\"...\") for this address to the C++ Hooks window, filled in from the\n"
+                              "function: its arguments, the fields it uses and its return type.");
+    }
+    if (ImGui::MenuItem(ICON_ADD "  Trampoline cave (original still runs)")) InstallCaveAt(a);
+    ImGui::SetItemTooltip("Hooks this entry with a jump to a new code cave sized for it, then opens the cave\n"
+                          "in the Memory View so you can write your own code there.");
+    if (ImGui::MenuItem(ICON_FORWARD "  Redirect to another function..."))
+    {
+        OpenDetours(a);
+        m_focusDetourTarget = true;
+    }
+    ImGui::SetItemTooltip("Opens the Detours tab with this entry selected; type where it should jump to.");
+    ImGui::SeparatorText("Cheat table");
+    if (ImGui::MenuItem(ICON_PIN "  NOP script here")) TableAddNopScript(a);
     ImGui::SetItemTooltip("Adds a cheat-table entry that stops this instruction from running while ticked\n"
                           "(freezes what it writes), found by an AOB signature so it survives updates.");
-    if (ImGui::MenuItem(ICON_CHIP "  Detour script here (cheat table)")) TableAddDetourScript(a);
+    if (ImGui::MenuItem(ICON_CHIP "  Detour script here")) TableAddDetourScript(a);
     ImGui::SetItemTooltip("Adds an asm script to the cheat table that jumps from this instruction to a new\n"
                           "code cave, runs the original instructions there and jumps back. Write your code\n"
                           "at the marked spot and tick the box to switch it on.");
-    if (ImGui::BeginMenu(ICON_FLASH "  Detour this function"))
-    {
-        if (ImGui::MenuItem(ICON_ADD "  Trampoline cave (original still runs)")) InstallCaveAt(a);
-        ImGui::SetItemTooltip("Hooks this entry with a jump to a new code cave sized for it, then opens the cave\n"
-                              "in the Memory View so you can write your own code there.");
-        if (ImGui::MenuItem(ICON_FORWARD "  Redirect to another function..."))
-        {
-            OpenDetours(a);
-            m_focusDetourTarget = true;
-        }
-        ImGui::SetItemTooltip("Opens the Detours tab with this entry selected; type where it should jump to.");
-        if (ImGui::MenuItem(ICON_SETTINGS "  Open in Detours tab...")) OpenDetours(a);
-        ImGui::EndMenu();
-    }
+    ImGui::Separator();
+    if (ImGui::MenuItem(ICON_SETTINGS "  Open in Detours tab...")) OpenDetours(a);
+    ImGui::EndMenu();
 }
 
 void App::OpenCppHooks(uint64_t entry)
@@ -4236,28 +4247,14 @@ std::string App::CppStarter() const
         "#include \"memhook.h\"\n"
         "using namespace memhook;\n"
         "\n"
-        "// F5 = compile & apply, F6 = Run. Print() and Watch() show up below.\n"
-        "//\n"
-        "// HOOK(\"address\") { ... } runs your code every time the game reaches that instruction,\n"
-        "// just before it runs. `ctx` holds the registers there:\n"
-        "//\n"
-        "//   Mem<int>(ctx.rax) -= 20;    read / write game memory (int, float, double, uint8_t, ...)\n"
-        "//   ctx.rcx = 5;                change a register\n"
-        "//   ctx.Skip();                 don't run the hooked instruction (the rest still runs)\n"
-        "//   ctx.Return(1);              on a function's first instruction: return 1 without running it\n"
-        "//   Watch(\"hp\", Mem<int>(ctx.rbx + 0x10));   show a value live in the Watch table\n"
-        "//\n"
-        "// Example: the game runs `add dword ptr [rax], 0x19` (+25) and you want -20 instead:\n"
-        "//\n"
-        "//   HOOK(\"game.exe+1A2B30\") {\n"
-        "//       Mem<int>(ctx.rax) -= 20;\n"
-        "//       ctx.Skip();\n"
-        "//   }\n"
-        "//\n"
-        "// To start one: right-click an instruction > Hook with C++ here, or type its address\n"
-        "// above and press Insert HOOK.\n"
+        "// F5 compiles and applies, F6 runs OnRun. Guide (F1) lists everything you can use.\n"
+        "// Add a hook: right-click an instruction > Detour this function > Hook with C++ here.\n"
         "\n"
-        "// Runs when you press Run (F6), with the params box as `args`.\n"
+        "// HOOK(\"game.exe+1A2B30\") {\n"
+        "//     Mem<int>(ctx.rax) -= 20;\n"
+        "//     ctx.Skip();\n"
+        "// }\n"
+        "\n"
         "void OnRun(const char* args) {\n"
         "    Print(\"Run with: %s\\n\", args);\n"
         "}\n";
@@ -4340,20 +4337,83 @@ std::string App::CppHookSnippet(uint64_t address, const std::string& expr) const
     }
 
     const std::string lit = "\"" + CEscape(expr) + "\"";
-    std::string s = "// " + expr + ":  " + (decoded ? FormatInsn(MakeFormatter(), ins, ops, address) : "?") + "\n";
-    s += "HOOK(" + lit + ") {\n";
+    const std::string insn = decoded ? FormatInsn(MakeFormatter(), ins, ops, address) : "?";
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> originals;
+    for (const Detour& d : m_detours.All()) originals.push_back({ d.entry, d.original });
+    FunctionShape fn;
+    const bool inFunction = AnalyzeFunction(m_proc, address, fn, &originals);
+
+    std::string s;
+    if (inFunction && fn.isEntry)
+    {
+        // A function's first instruction: its arguments by name, the fields it uses, and how to
+        // replace its result.
+        std::string params, types, names;
+        for (size_t i = 0; i < fn.args.size(); i++)
+        {
+            const std::string n = "a" + std::to_string(i), sep = i ? ", " : "";
+            params += sep + fn.args[i].type + " " + n;
+            types += sep + fn.args[i].type;
+            names += sep + n;
+        }
+        s = "// " + expr + ":  " + fn.ret + " fn(" + params + ")\n";
+        s += "HOOK(" + lit + ") {\n";
+        std::string watches;
+        for (size_t i = 0; i < fn.args.size(); i++)
+        {
+            const FunctionShape::Arg& a = fn.args[i];
+            const std::string n = "a" + std::to_string(i);
+            s += "    " + a.type + " " + n + " = ctx.Arg<" + a.type + ">(" + std::to_string(i) + ");";
+            if (!a.fields.empty())
+            {
+                s += "   //";
+                for (size_t f = 0; f < a.fields.size() && f < 8; f++)
+                    s += (f ? ", +" : " +") + Hex((uint64_t)a.fields[f].offset).substr(2) + " " + a.fields[f].type;
+                if (a.fields.size() > 8) s += ", ...";
+            }
+            s += "\n";
+            if (!a.pointer) watches += "    Watch(\"" + n + "\", " + n + ");\n";
+            else if (a.fields.empty()) watches += "    Watch(\"" + n + "\", (void*)" + n + ");\n";
+            for (size_t f = 0; a.pointer && f < a.fields.size() && f < 3; f++)
+            {
+                const std::string off = Hex((uint64_t)a.fields[f].offset);
+                watches += "    Watch(\"" + n + "+" + off.substr(2) + "\", Mem<" + a.fields[f].type + ">(" + n + " + " + off + "));\n";
+            }
+        }
+        s += watches + "\n";
+        if (fn.ret == "void") s += "    // ctx.Return();\n";
+        else
+        {
+            s += "    // " + fn.ret + " r = Fn<" + fn.ret + "(" + types + ")>(Original(" + lit + "))(" + names + ");\n";
+            s += "    // ctx.Return(r);\n";
+        }
+        s += "}\n";
+        return s;
+    }
+
+    // Inside a function: the instruction, and the memory or register it works on.
+    s = "// " + expr + ":  " + insn;
+    if (inFunction) s += "   (in " + m_proc.Symbolize(fn.begin) + ", +" + Hex(address - fn.begin).substr(2) + ")";
+    s += "\nHOOK(" + lit + ") {\n";
     if (!addr.empty())
     {
         const std::string mem = "Mem<" + type + ">(" + addr + ")";
-        s += "    Watch(" + lit + ", " + mem + ");   // the " + type + " it uses, live in the Watch table\n";
-        s += "    // " + mem + " = 0;   // change it\n";
+        s += "    Watch(" + lit + ", " + mem + ");\n";
+        s += "    // " + mem + " = 0;\n";
     }
     else
     {
-        s += "    Watch(" + lit + ", ctx.rcx);   // a register, live in the Watch table\n";
-        s += "    // ctx.Return(0);   // on a function's first instruction: return 0 without running it\n";
+        std::string reg = "rcx";
+        for (int i = 0; decoded && i < ins.operand_count_visible; i++)
+            if (ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(ops[i].reg.value) >= ZYDIS_REGCLASS_GPR8 &&
+                ZydisRegisterGetClass(ops[i].reg.value) <= ZYDIS_REGCLASS_GPR64)
+            {
+                reg = ZydisRegisterGetString(ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, ops[i].reg.value));
+                break;
+            }
+        s += "    Watch(\"" + reg + "\", ctx." + reg + ");\n";
     }
-    s += "    // ctx.Skip();   // don't run the instruction above\n";
+    s += "    // ctx.Skip();\n";
     s += "}\n";
     return s;
 }
@@ -4587,6 +4647,7 @@ void App::DrawCppHooks()
     {
         if (ImGui::IsKeyPressed(ImGuiKey_F5, false) || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) CppApply();
         if (ImGui::IsKeyPressed(ImGuiKey_F6, false) && loaded && !busy) CppRun();
+        if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) OpenHookGuide();
     }
 
     // --- Toolbar: build, run, status ---
@@ -4656,6 +4717,10 @@ void App::DrawCppHooks()
     }
     ImGui::SameLine();
     ImGui::Checkbox("Highlight", &m_cppHighlight);
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_HELP "  Guide")) OpenHookGuide();
+    ImGui::SetItemTooltip("Everything you can write in a hook: HOOK, ctx, Mem, Print, Watch, recipes,\n"
+                          "and what each error means (F1).");
 
     // --- The HOOKs in the code, and how each is doing ---
     std::vector<CppHook::HookDecl> decls;
@@ -5056,323 +5121,6 @@ void App::DrawDetours()
             }
         }
     }
-}
-
-void App::OpenOpcodes(const std::string& query)
-{
-    // Given a whole instruction ("lock cmpxchg [rcx], edx"), search for its mnemonic.
-    std::istringstream in(query);
-    std::string word, pick;
-    static const char* kPrefixes[] = { "lock", "rep", "repe", "repz", "repne", "repnz", "bnd", "notrack" };
-    while (in >> word)
-    {
-        bool prefix = false;
-        for (const char* p : kPrefixes)
-            if (word == p) prefix = true;
-        pick = word;
-        if (!prefix) break;
-    }
-    snprintf(m_opcSearch, sizeof(m_opcSearch), "%s", pick.empty() ? query.c_str() : pick.c_str());
-    m_opcCategory = 0;
-    m_opcPickBest = true;
-    OpenWindow(m_showOpcodes, kWinOpcodes);
-}
-
-void App::DrawOpcodes()
-{
-    ImGui::SetNextWindowSize(ImVec2(Px(1000), Px(640)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow(kWinOpcodes);
-    if (!ImGui::Begin(kWinOpcodes, &m_showOpcodes))
-    {
-        ImGui::End();
-        return;
-    }
-    const auto& ref = OpcodeReference();
-    const auto& cats = OpcodeCategories();
-
-    // Search row: text or raw bytes, plus a category filter.
-    const float catW = Px(210);
-    if (ImGui::IsWindowAppearing() || m_opcFocusSearch)
-    {
-        ImGui::SetKeyboardFocusHere();
-        m_opcFocusSearch = false;
-    }
-    ImGui::SetNextItemWidth(-catW - ImGui::GetStyle().ItemSpacing.x);
-    if (ImGui::InputTextWithHint("##opcsearch", "Search: jne, flags, float, return, 0F 84, 48 8B 05 10 00 00 00 ...",
-                                 m_opcSearch, sizeof(m_opcSearch)))
-        m_opcPickBest = true;
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::BeginCombo("##opccat", m_opcCategory == 0 ? "All categories" : cats[m_opcCategory - 1].c_str()))
-    {
-        if (ImGui::Selectable("All categories", m_opcCategory == 0)) m_opcCategory = 0, m_opcPickBest = true;
-        for (size_t c = 0; c < cats.size(); c++)
-            if (ImGui::Selectable(cats[c].c_str(), m_opcCategory == (int)c + 1)) m_opcCategory = (int)c + 1, m_opcPickBest = true;
-        ImGui::EndCombo();
-    }
-
-    // Understand the query: words to match, and whether it is a run of hex bytes to decode.
-    std::string q = Lower(m_opcSearch);
-    while (!q.empty() && isspace((unsigned char)q.back())) q.pop_back();
-    while (!q.empty() && isspace((unsigned char)q.front())) q.erase(q.begin());
-    std::vector<std::string> words;
-    {
-        std::istringstream ws(q);
-        for (std::string w; ws >> w;) words.push_back(w);
-    }
-    std::string hexDigits;
-    bool hexOnly = !q.empty(), hasDigit = false;
-    for (char c : q)
-    {
-        if (isspace((unsigned char)c)) continue;
-        if (!isxdigit((unsigned char)c)) hexOnly = false;
-        if (isdigit((unsigned char)c)) hasDigit = true;
-        hexDigits += (char)toupper((unsigned char)c);
-    }
-    const bool bytesQuery = hexOnly && hasDigit && hexDigits.size() >= 2 && hexDigits.size() % 2 == 0;
-    std::vector<InstructionRow> decoded;
-    std::vector<std::string> decodedMnemonics;
-    if (bytesQuery)
-    {
-        std::vector<uint8_t> bytes;
-        for (size_t k = 0; k + 1 < hexDigits.size(); k += 2) bytes.push_back((uint8_t)strtoul(hexDigits.substr(k, 2).c_str(), nullptr, 16));
-        DisassembleBytes(bytes, 0, m_proc.IsOpen() ? m_proc.Is64() : true, decoded);
-        for (const auto& r : decoded)
-        {
-            std::istringstream ts(r.text);
-            std::string m;
-            while (ts >> m && (m == "lock" || m == "rep" || m == "repe" || m == "repne" || m == "repz" || m == "repnz")) {}
-            decodedMnemonics.push_back(m);
-        }
-    }
-
-    // Score every entry. Exact mnemonic / alias matches first, then prefixes, then text matches.
-    auto wordIn = [](const std::string& list, const std::string& w) {
-        std::istringstream ls(list);
-        for (std::string x; ls >> x;)
-            if (x == w) return true;
-        return false;
-    };
-    struct Hit { int idx; int score; };
-    std::vector<Hit> hits;
-    for (int i = 0; i < (int)ref.size(); i++)
-    {
-        const OpcodeRef& e = ref[i];
-        if (m_opcCategory > 0 && e.category != cats[m_opcCategory - 1]) continue;
-        if (q.empty())
-        {
-            hits.push_back({ i, 0 });
-            continue;
-        }
-        const std::string mn = Lower(e.mnemonic), al = Lower(e.aliases);
-        int score = 0;
-        if (bytesQuery)
-        {
-            for (const auto& m : decodedMnemonics)
-                if (m == mn || wordIn(al, m)) score = std::max(score, 1000);
-            std::string enc = e.encodings + " " + e.exampleBytes;
-            std::string compact;
-            for (char c : enc)
-                if (!isspace((unsigned char)c)) compact += (char)toupper((unsigned char)c);
-            if (compact.find(hexDigits) != std::string::npos) score = std::max(score, 300);
-        }
-        else
-        {
-            const std::string hay = mn + " " + al + " " + Lower(e.category) + " " + Lower(e.summary) + " " +
-                                    Lower(e.details) + " " + Lower(e.encodings) + " " + Lower(e.example) + " " +
-                                    Lower(e.exampleBytes) + " " + Lower(e.tip) + " " + Lower(e.flags);
-            bool all = true;
-            for (const auto& w : words)
-                if (hay.find(w) == std::string::npos) all = false;
-            if (all)
-            {
-                score = 100;
-                if (Lower(e.summary).find(q) != std::string::npos) score = 250;
-                if (mn.rfind(q, 0) == 0) score = 500;
-                if (wordIn(al, q)) score = 900;
-                if (mn == q) score = 1000;
-            }
-            // cmovge / setnz / jnae -> the family entry
-            if (!score && ((q.rfind("cmov", 0) == 0 && mn == "cmovcc") || (q.rfind("set", 0) == 0 && mn == "setcc")))
-                score = 800;
-        }
-        if (score) hits.push_back({ i, score });
-    }
-    if (!q.empty())
-        std::stable_sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.score > b.score; });
-
-    // Keep a valid selection: the best hit after the search changes.
-    bool selVisible = false;
-    for (const Hit& h : hits) selVisible |= h.idx == m_opcSelected;
-    if (!hits.empty() && (m_opcPickBest || !selVisible)) m_opcSelected = hits.front().idx;
-    m_opcPickBest = false;
-
-    // Bytes typed in: show what they decode to.
-    if (bytesQuery)
-    {
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(Glass::kAccent.x, Glass::kAccent.y, Glass::kAccent.z, 0.08f));
-        ImGui::BeginChild("##opcdecode", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
-        ImGui::TextDisabled("These bytes decode as (placed at address 0, so relative targets are offsets):");
-        if (m_mono) ImGui::PushFont(m_mono);
-        if (decoded.empty()) ImGui::TextColored(kColErr, "(not a valid instruction)");
-        for (const auto& r : decoded)
-        {
-            ImGui::TextDisabled("%-24s", BytesToHex(r.bytes.data(), r.bytes.size()).c_str());
-            ImGui::SameLine(0, 0);
-            Syntax::Instruction(r.text.c_str());
-        }
-        if (m_mono) ImGui::PopFont();
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-    }
-
-    // Up / Down walk the list even while typing in the search box.
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !hits.empty())
-    {
-        int pos = 0;
-        for (int k = 0; k < (int)hits.size(); k++)
-            if (hits[k].idx == m_opcSelected) pos = k;
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) pos = std::min(pos + 1, (int)hits.size() - 1);
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) pos = std::max(pos - 1, 0);
-        m_opcSelected = hits[pos].idx;
-    }
-
-    // Left: the list. Right: the selected entry.
-    const float listW = std::max(Px(300), ImGui::GetContentRegionAvail().x * 0.36f);
-    ImGui::BeginChild("##opclist", ImVec2(listW, 0), ImGuiChildFlags_Borders);
-    if (hits.empty())
-        ImGui::TextDisabled(bytesQuery ? "No entry for these bytes." : "Nothing matches. Try fewer words.");
-    std::string lastCat;
-    const float mnW = Px(118);
-    for (const Hit& h : hits)
-    {
-        const OpcodeRef& e = ref[h.idx];
-        if (q.empty() && e.category != lastCat)
-        {
-            ImGui::SeparatorText(e.category.c_str());
-            lastCat = e.category;
-        }
-        ImGui::PushID(h.idx);
-        const bool sel = h.idx == m_opcSelected;
-        ImVec2 rowPos = ImGui::GetCursorScreenPos();
-        if (ImGui::Selectable("##row", sel, 0, ImVec2(0, ImGui::GetTextLineHeight()))) m_opcSelected = h.idx;
-        if (sel && ImGui::IsWindowAppearing()) ImGui::SetScrollHereY(0.3f);
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const bool topic = e.category == "Encoding" || e.category == "Modding recipes";
-        ImVec4 mc = topic ? Glass::kAccentHi : Syntax::MnemonicColor(e.mnemonic);
-        if (m_mono && !topic) ImGui::PushFont(m_mono);
-        dl->AddText(rowPos, ImGui::ColorConvertFloat4ToU32(mc), e.mnemonic.c_str());
-        const float nameW = ImGui::CalcTextSize(e.mnemonic.c_str()).x;
-        if (m_mono && !topic) ImGui::PopFont();
-        if (!topic)
-        {
-            // Summaries line up in a column, pushed right only past an unusually long name.
-            ImVec2 sp(rowPos.x + std::max(mnW, nameW + Px(12)), rowPos.y);
-            ImVec4 clip(sp.x, sp.y, ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - Px(8), sp.y + ImGui::GetTextLineHeight());
-            dl->AddText(nullptr, 0.f, sp, ImGui::GetColorU32(ImGuiCol_TextDisabled), e.summary.c_str(), nullptr, 0.f, &clip);
-        }
-        ImGui::PopID();
-    }
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-    ImGui::BeginChild("##opcdetail", ImVec2(0, 0), ImGuiChildFlags_Borders);
-    if (m_opcSelected >= 0 && m_opcSelected < (int)ref.size())
-    {
-        const OpcodeRef& e = ref[m_opcSelected];
-        const bool topic = e.category == "Encoding" || e.category == "Modding recipes";
-        const float wrap = ImGui::GetContentRegionAvail().x;
-
-        // Heading.
-        if (Glass::GetFonts().title) ImGui::PushFont(Glass::GetFonts().title);
-        ImGui::TextColored(topic ? Glass::kAccentHi : Syntax::MnemonicColor(e.mnemonic), "%s", e.mnemonic.c_str());
-        if (Glass::GetFonts().title) ImGui::PopFont();
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", e.category.c_str());
-        if (!e.aliases.empty() && !topic) // topics use aliases only as search keywords
-        {
-            ImGui::SameLine();
-            ImGui::TextDisabled("- also: %s", e.aliases.c_str());
-        }
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
-        if (Glass::GetFonts().bold) ImGui::PushFont(Glass::GetFonts().bold);
-        ImGui::TextUnformatted(e.summary.c_str());
-        if (Glass::GetFonts().bold) ImGui::PopFont();
-
-        if (!e.encodings.empty())
-        {
-            ImGui::SeparatorText(topic ? "Form" : "Encoding");
-            if (m_mono) ImGui::PushFont(m_mono);
-            ImGui::TextColored(Syntax::kNumber, "%s", e.encodings.c_str());
-            if (m_mono) ImGui::PopFont();
-        }
-        if (!e.details.empty())
-        {
-            ImGui::SeparatorText(topic ? "How it works" : "What it does");
-            // Multi-line details (tables, step lists) keep their layout in the mono font.
-            const bool table = e.details.find('\n') != std::string::npos;
-            size_t split = table ? e.details.find('\n') : std::string::npos;
-            ImGui::TextUnformatted(e.details.substr(0, split).c_str());
-            if (table)
-            {
-                if (m_mono) ImGui::PushFont(m_mono);
-                ImGui::TextUnformatted(e.details.substr(split + 1).c_str());
-                if (m_mono) ImGui::PopFont();
-            }
-        }
-        if (!topic)
-        {
-            ImGui::SeparatorText("Flags");
-            if (e.flags.empty()) ImGui::TextDisabled("No flags changed.");
-            else ImGui::TextColored(Syntax::kCompare, "%s", e.flags.c_str());
-        }
-        if (!e.example.empty())
-        {
-            ImGui::SeparatorText("Example");
-            if (m_mono) ImGui::PushFont(m_mono);
-            if (!e.exampleBytes.empty())
-            {
-                ImGui::TextDisabled("%-26s", e.exampleBytes.c_str());
-                ImGui::SameLine(0, 0);
-            }
-            Syntax::Instruction(e.example.c_str());
-            if (m_mono) ImGui::PopFont();
-            if (!e.exampleBytes.empty() && ImGui::SmallButton(ICON_COPY " Copy bytes"))
-                ImGui::SetClipboardText(e.exampleBytes.c_str());
-        }
-        ImGui::PopTextWrapPos();
-
-        if (!e.tip.empty())
-        {
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(Syntax::kCall.x, Syntax::kCall.y, Syntax::kCall.z, 0.08f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(Syntax::kCall.x, Syntax::kCall.y, Syntax::kCall.z, 0.35f));
-            ImGui::BeginChild("##tip", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
-            ImGui::TextColored(Syntax::kCall, ICON_FLASH "  Modding tip");
-            ImGui::PushTextWrapPos(0.f);
-            ImGui::TextUnformatted(e.tip.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::EndChild();
-            ImGui::PopStyleColor(2);
-        }
-
-        // Neighbours in the same category, one click away.
-        ImGui::SeparatorText("Related");
-        int shown = 0;
-        for (int i = 0; i < (int)ref.size() && shown < 14; i++)
-        {
-            if (i == m_opcSelected || ref[i].category != e.category) continue;
-            if (shown++ && ImGui::GetContentRegionAvail().x > ImGui::CalcTextSize(ref[i].mnemonic.c_str()).x + Px(40))
-                ImGui::SameLine();
-            ImGui::PushID(i);
-            if (ImGui::SmallButton(ref[i].mnemonic.c_str())) m_opcSelected = i;
-            ImGui::PopID();
-            ImGui::SetItemTooltip("%s", ref[i].summary.c_str());
-        }
-    }
-    ImGui::EndChild();
-    ImGui::End();
 }
 
 void App::DrawCalculator()
@@ -6035,8 +5783,6 @@ void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, b
     if (text && *text && ImGui::MenuItem(ICON_HELP "  Explain this instruction")) OpenOpcodes(text);
     if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(function ? function : address);
     if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(address);
-    if (m_proc.Is64() && !m_detours.Find(address) && ImGui::MenuItem(ICON_CODE "  Hook with C++ here"))
-        OpenCppHooks(address);
     DrawDetourMenu(address);
     if (inMemoryView) return;
     ImGui::Separator();

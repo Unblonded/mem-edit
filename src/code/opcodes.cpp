@@ -69,6 +69,114 @@ std::string CondTable()
     return t;
 }
 
+// What each instruction does, as C-like code. dst / src are the operands in Intel order.
+void SetPseudocode(std::vector<OpcodeRef>& v)
+{
+    static const struct { const char* mn; const char* code; } kOps[] = {
+        { "mov", "dst = src;" },
+        { "movzx", "dst = (unsigned)src;   // zero-extended" },
+        { "movsx", "dst = (signed)src;     // sign-extended" },
+        { "movsxd", "dst64 = (int64_t)(int32_t)src;" },
+        { "lea", "dst = base + index * scale + disp;   // the address itself, nothing is read" },
+        { "xchg", "tmp = dst; dst = src; src = tmp;   // with memory: always atomic" },
+        { "cmovcc", "if (cc) dst = src;" },
+        { "setcc", "dst8 = cc ? 1 : 0;" },
+        { "bswap", "dst = byteswap(dst);   // 0x11223344 -> 0x44332211" },
+        { "cbw / cwde / cdqe", "ax = (int8_t)al;  eax = (int16_t)ax;  rax = (int32_t)eax;" },
+        { "cwd / cdq / cqo", "rdx = (rax < 0) ? -1 : 0;   // the sign spread into rdx, before idiv" },
+        { "movd / movq", "xmm.low = gpr; rest = 0;   // or gpr = xmm.low: bits copied, not converted" },
+        { "movdqa / movdqu", "dst128 = src128;" },
+        { "add", "dst = dst + src;" },
+        { "sub", "dst = dst - src;" },
+        { "adc", "dst = dst + src + CF;" },
+        { "sbb", "dst = dst - (src + CF);" },
+        { "inc", "dst = dst + 1;   // CF untouched" },
+        { "dec", "dst = dst - 1;   // CF untouched" },
+        { "neg", "dst = -dst;   CF = (dst != 0);" },
+        { "mul", "rdx:rax = (unsigned)rax * src;" },
+        { "imul", "dst = (signed)a * b;   // one-operand form: rdx:rax = rax * src" },
+        { "div", "rax = rdx:rax / src;  rdx = rdx:rax % src;   // unsigned, faults on 0" },
+        { "idiv", "rax = rdx:rax / src;  rdx = rdx:rax % src;   // signed, faults on 0" },
+        { "xadd", "tmp = dst; dst = dst + src; src = tmp;" },
+        { "cmpxchg", "if (rax == dst) { ZF = 1; dst = src; } else { ZF = 0; rax = dst; }" },
+        { "and", "dst = dst & src;" },
+        { "or", "dst = dst | src;" },
+        { "xor", "dst = dst ^ src;   // xor eax, eax = 0" },
+        { "not", "dst = ~dst;   // no flags" },
+        { "bt / bts / btr / btc", "CF = (dst >> bit) & 1;   // then bts sets it, btr clears it, btc flips it" },
+        { "bsf / bsr", "dst = index of the lowest (bsf) / highest (bsr) 1 bit of src;  ZF = (src == 0);" },
+        { "tzcnt / lzcnt", "dst = number of trailing (tz) / leading (lz) zero bits of src;" },
+        { "popcnt", "dst = number of 1 bits in src;" },
+        { "shl / sal", "dst = dst << n;   // CF = the last bit shifted out" },
+        { "shr", "dst = (unsigned)dst >> n;" },
+        { "sar", "dst = (signed)dst >> n;   // keeps the sign" },
+        { "rol / ror", "dst = rotate_left(dst, n);   // ror: rotate_right" },
+        { "rcl / rcr", "rotate with CF as an extra bit on the end" },
+        { "shld / shrd", "dst = (dst << n) | (src >> (bits - n));   // shrd the other way" },
+        { "cmp", "flags = dst - src;   // the result is thrown away" },
+        { "test", "flags = dst & src;   // the result is thrown away" },
+        { "ucomiss / comiss", "ZF PF CF = compare(a, b);   // read like unsigned: jb less, ja greater, jp NaN" },
+        { "jmp", "rip = target;" },
+        { "call", "push(next instruction); rip = target;" },
+        { "ret", "rip = pop();   // ret n: then rsp += n" },
+        { "loop", "rcx = rcx - 1; if (rcx != 0) rip = target;" },
+        { "jrcxz", "if (rcx == 0) rip = target;" },
+        { "push", "rsp = rsp - 8; [rsp] = src;" },
+        { "pop", "dst = [rsp]; rsp = rsp + 8;" },
+        { "enter / leave", "leave:  rsp = rbp; rbp = pop();" },
+        { "pushf / popf", "push(rflags);   // popf: rflags = pop();" },
+        { "clc / stc / cmc", "CF = 0;   // stc: CF = 1;  cmc: CF = !CF;" },
+        { "cld / std", "DF = 0;   // std: DF = 1 (string ops count down)" },
+        { "lahf / sahf", "ah = flags & 0xFF;   // sahf: the other way" },
+        { "rep", "while (rcx != 0) { string op; rcx = rcx - 1; }" },
+        { "movs", "[rdi] = [rsi]; rsi += size; rdi += size;" },
+        { "stos", "[rdi] = al / ax / eax / rax; rdi += size;" },
+        { "lods", "al / ax / eax / rax = [rsi]; rsi += size;" },
+        { "scas", "flags = al / ax / eax / rax - [rdi]; rdi += size;" },
+        { "cmps", "flags = [rsi] - [rdi]; rsi += size; rdi += size;" },
+        { "movss", "dst.f[0] = src.f[0];   // loaded from memory: the other lanes = 0" },
+        { "movsd (SSE)", "dst.d[0] = src.d[0];" },
+        { "movaps / movups", "dst128 = src128;   // aps needs a 16-byte aligned address" },
+        { "addss / addsd", "dst.f[0] = dst.f[0] + src.f[0];   // sd: .d[0]" },
+        { "subss / subsd", "dst.f[0] = dst.f[0] - src.f[0];" },
+        { "mulss / mulsd", "dst.f[0] = dst.f[0] * src.f[0];" },
+        { "divss / divsd", "dst.f[0] = dst.f[0] / src.f[0];" },
+        { "sqrtss / sqrtsd", "dst.f[0] = sqrt(src.f[0]);" },
+        { "minss / maxss", "dst.f[0] = min(dst.f[0], src.f[0]);   // maxss: max" },
+        { "cvtsi2ss / cvtsi2sd", "dst.f[0] = (float)src_int;   // sd: (double)" },
+        { "cvttss2si / cvttsd2si", "dst_int = (int)src.f[0];   // truncates toward zero" },
+        { "cvtss2sd / cvtsd2ss", "dst.d[0] = (double)src.f[0];   // sd2ss: dst.f[0] = (float)src.d[0];" },
+        { "xorps / andps / orps", "dst128 = dst128 ^ src128;   // & |    xorps x, x = 0.0" },
+        { "shufps / unpcklps", "dst.f[i] = lanes picked from dst and src by the immediate" },
+        { "cmpss / cmpsd", "dst.u[0] = compare(dst.f[0], src.f[0]) ? 0xFFFFFFFF : 0;" },
+        { "roundss / roundsd", "dst.f[0] = round(src.f[0], mode);   // 1 floor, 2 ceil, 3 trunc" },
+        { "paddd / psubd / pmulld", "for (i = 0; i < 4; i++) dst.i[i] = dst.i[i] + src.i[i];" },
+        { "fld / fstp", "push_st(src);   // fstp: dst = st(0); pop_st();" },
+        { "fadd / fsub / fmul / fdiv", "st(0) = st(0) + src;   // - * /" },
+        { "nop", ";   // nothing" },
+        { "int3", "breakpoint();   // the debugger stops here" },
+        { "int", "interrupt(n);" },
+        { "ud2", "raise(invalid_opcode);" },
+        { "hlt", "halt();   // kernel only" },
+        { "syscall", "kernel_call(rax, r10, rdx, r8, r9);" },
+        { "cpuid", "eax, ebx, ecx, edx = cpu_info(eax, ecx);" },
+        { "rdtsc", "edx:eax = cpu_cycle_counter;" },
+        { "pause", "spin_wait_hint();" },
+        { "endbr64", ";   // marks a valid indirect-branch target (CET)" },
+        { "lock", "the next read-modify-write of memory happens atomically" },
+        { "mfence / lfence / sfence", "wait until earlier memory accesses are done" },
+        { "prefetch", "load the cache line at [src] early; no visible effect" },
+    };
+    for (auto& e : v)
+    {
+        for (const auto& op : kOps)
+            if (e.mnemonic == op.mn) e.pseudo = op.code;
+        if (e.category == "Conditional jumps")
+            for (const Cond& c : kConds)
+                if (e.mnemonic == std::string("j") + c.name) e.pseudo = std::string("if (") + c.test + ") rip = target;";
+    }
+}
+
 std::vector<OpcodeRef> Build()
 {
     std::vector<OpcodeRef> v;
@@ -149,6 +257,21 @@ std::vector<OpcodeRef> Build()
         "Copies 32 (movd) or 64 (movq) bits between a general-purpose register or memory and the low part of an "
         "XMM register, without converting. It is a bit copy, so 1.0f moves as 0x3F800000.",
         "", "movd xmm0, eax", "66 0F 6E C0", "");
+
+    Add(v, D, "movsxd", "movslq", "REX.W 63 /r",
+        "Sign-extend a 32-bit value into a 64-bit register.",
+        "Copies a signed 32-bit int into a 64-bit register, filling the top half with copies of the sign bit. "
+        "Compilers use it whenever an int is used as an array index or added to a pointer.",
+        "", "movsxd rax, dword ptr [rcx+0x10]", "48 63 41 10",
+        "An int index into an array: the [base + rax*4] that follows is the element. The 32-bit source is the "
+        "signed index you can change.");
+    Add(v, D, "movdqa / movdqu", "movdqa movdqu vmovdqa vmovdqu", "66 0F 6F /r  66 0F 7F /r  F3 0F 6F /r  F3 0F 7F /r",
+        "Copy 16 bytes between XMM registers and memory (integers).",
+        "The integer twins of movaps / movups. movdqa requires a 16-byte aligned address (it faults otherwise), "
+        "movdqu doesn't. Compilers use them to copy structs and to zero or fill memory 16 bytes at a time.",
+        "", "movdqu xmm0, xmmword ptr [rdx]", "F3 0F 6F 02",
+        "A struct copy (position, stats block) often shows up as one or two of these instead of field-by-field "
+        "movs. Freezing the copy freezes every field in it.");
 
     // ---------------------------------------------------------------- Arithmetic
     const char* A = "Arithmetic";
@@ -520,6 +643,27 @@ std::vector<OpcodeRef> Build()
         "Moves floats between the four lanes, typically to build or split vectors (x, y, z, w).",
         "", "shufps xmm0, xmm0, 0x0", "0F C6 C0 00", "");
 
+    Add(v, F, "cmpss / cmpsd", "cmpeqss cmpltss cmpless cmpneqss cmpss cmpsd cmpps", "F3 0F C2 /r ib  F2 0F C2 /r ib",
+        "Compare floats into a bit mask.",
+        "Unlike comiss, it writes no flags: the low lane becomes all ones (true) or all zeros (false), chosen by "
+        "the immediate predicate (0 eq, 1 lt, 2 le, 4 neq, 5 nlt, 6 nle). The mask is then used with andps / "
+        "andnps / blendvps to pick a value without branching.",
+        "", "cmpltss xmm1, xmm0", "F3 0F C2 C8 01",
+        "Branchless min / clamp code. Changing the predicate byte (the last one) flips the comparison.");
+    Add(v, F, "roundss / roundsd", "roundss roundsd roundps floor ceil trunc", "66 0F 3A 0A /r ib  66 0F 3A 0B /r ib",
+        "Round a float to a whole number, kept as a float.",
+        "The immediate picks the rounding: 0 nearest, 1 down (floor), 2 up (ceil), 3 toward zero (trunc). "
+        "std::floor / ceil / trunc compile to this with SSE4.1.",
+        "", "roundss xmm0, xmm0, 0x9", "66 0F 3A 0A C0 09", "");
+    Add(v, F, "paddd / psubd / pmulld", "paddb paddw paddd paddq psubb psubw psubd psubq pmulld pmullw pand por pxor",
+        "66 0F FE /r (paddd)  66 0F FA /r (psubd)  66 0F 38 40 /r (pmulld)",
+        "Integer maths on 4 ints (or 16 bytes, 8 shorts, 2 int64s) at once.",
+        "Each lane is added, subtracted or multiplied independently. b / w / d / q in the name is the lane size "
+        "(8 / 16 / 32 / 64 bits). Auto-vectorised loops over int arrays turn into these.",
+        "", "paddd xmm0, xmm1", "66 0F FE C1",
+        "If a value changes inside such a loop, all its neighbours in the array change with it. Hook before "
+        "the loop or change the source array instead.");
+
     // ---------------------------------------------------------------- x87 & AVX
     const char* X = "x87 & AVX";
     Add(v, X, "VEX / AVX forms", "vmovss vmovaps vaddss vmulss vxorps vmovups", "C5 (2-byte VEX)  C4 (3-byte VEX)  62 (EVEX, AVX-512)",
@@ -748,6 +892,14 @@ std::vector<OpcodeRef> Build()
         "eax, [rcx+0x24] tells you the offset (0x24) and that rcx holds the object. Then find what holds rcx, and "
         "repeat until you reach a static (green) address. Or let the Pointer scan window do the search.",
         "", "mov eax, dword ptr [rcx+0x24]", "8B 41 24", "");
+    Add(v, R, "Hook with C++ instead", "c++ hook memhook cpp skip mem script high level", "",
+        "Change what an instruction does without writing bytes.",
+        "Right-click the instruction > Detour this function > Hook with C++ here. Your C++ runs just before the "
+        "instruction with every register in ctx: Mem<int>(ctx.rcx) -= 20; ctx.Skip(); replaces an add, and "
+        "ctx.Return(1) at a function's first instruction makes it return 1. No encoding, no caves, no NOP "
+        "padding. The C++ Hooks window's Guide (F1) covers it all.",
+        "", "add dword ptr [rcx], 0x19", "83 01 19", "");
+    SetPseudocode(v);
     return v;
 }
 } // namespace
@@ -759,3 +911,31 @@ const std::vector<OpcodeRef>& OpcodeReference()
 }
 
 const std::vector<std::string>& OpcodeCategories() { return g_categories; }
+
+const std::vector<OpcodeCond>& OpcodeConditions()
+{
+    static const std::vector<OpcodeCond> conds = [] {
+        std::vector<OpcodeCond> v;
+        for (const Cond& c : kConds) v.push_back({ c.cc, c.name, c.meaning, c.test });
+        return v;
+    }();
+    return conds;
+}
+
+bool ConditionHolds(int cc, uint64_t f)
+{
+    const bool CF = f & 0x1, PF = f & 0x4, ZF = f & 0x40, SF = f & 0x80, OF = f & 0x800;
+    bool r = false;
+    switch (cc >> 1)
+    {
+    case 0: r = OF; break;
+    case 1: r = CF; break;
+    case 2: r = ZF; break;
+    case 3: r = CF || ZF; break;
+    case 4: r = SF; break;
+    case 5: r = PF; break;
+    case 6: r = SF != OF; break;
+    case 7: r = ZF || SF != OF; break;
+    }
+    return (cc & 1) ? !r : r;
+}

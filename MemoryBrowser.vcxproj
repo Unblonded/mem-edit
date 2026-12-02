@@ -111,6 +111,8 @@
     <ClCompile Include="src\code\detour.cpp" />
     <ClCompile Include="src\code\cpphook.cpp" />
     <ClCompile Include="src\code\opcodes.cpp" />
+    <ClCompile Include="src\code\hookdocs.cpp" />
+    <ClCompile Include="src\app\docsview.cpp" />
     <ClCompile Include="src\code\asmline.cpp" />
     <ClCompile Include="src\scan\pointerscan.cpp" />
     <ClCompile Include="src\scan\aobscan.cpp" />
@@ -183,6 +185,7 @@
     <ClInclude Include="src\code\disasm.h" />
     <ClInclude Include="src\code\memhook.h" />
     <ClInclude Include="src\code\opcodes.h" />
+    <ClInclude Include="src\code\hookdocs.h" />
     <ClInclude Include="src\code\asmline.h" />
     <ClInclude Include="src\scan\pointerscan.h" />
     <ClInclude Include="src\scan\aobscan.h" />

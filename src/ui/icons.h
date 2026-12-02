@@ -21,6 +21,7 @@
 #define ICON_SHIELD       "\xee\xa8\x98" // U+EA18
 #define ICON_SHIELD_FILL  "\xee\xa0\xbd" // U+E83D
 #define ICON_FORWARD      "\xee\x9c\xaa" // U+E72A
+#define ICON_BACK         "\xee\x9c\xab" // U+E72B
 #define ICON_UNDO         "\xee\x9e\xa7" // U+E7A7
 #define ICON_REFRESH      "\xee\x9c\xac" // U+E72C
 #define ICON_PLAY         "\xee\x9d\xa8" // U+E768

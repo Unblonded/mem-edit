@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -16,7 +17,19 @@ struct OpcodeRef
     std::string example;    // "mov eax, dword ptr [rcx+0x24]"
     std::string exampleBytes; // "8B 41 24"
     std::string tip;        // what it means for game modding / patching
+    std::string pseudo;     // what it does, as C-like code ("" for topics)
 };
 
 const std::vector<OpcodeRef>& OpcodeReference();
 const std::vector<std::string>& OpcodeCategories(); // in display order
+
+// The 16 condition codes shared by jcc / setcc / cmovcc.
+struct OpcodeCond
+{
+    int cc;
+    const char* name;    // "e", "ne", "l", ...
+    const char* meaning; // "equal / zero"
+    const char* test;    // "ZF = 1"
+};
+const std::vector<OpcodeCond>& OpcodeConditions();
+bool ConditionHolds(int cc, uint64_t rflags); // does condition `cc` pass with these flags?

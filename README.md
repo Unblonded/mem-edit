@@ -55,7 +55,9 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
   - **Patches** – every change is tracked here with the original bytes kept, so each can be toggled off/on or
     removed, individually or all at once. Patches live only in the target's memory.
 - **C++ hooks** – write C++ that runs inside the target at any instruction, recompiled live (Tools → C++ hooks,
-  or right-click an instruction → *Hook with C++ here*). x90 compiles your code with the Visual C++ toolchain,
+  or right-click an instruction → *Detour this function* → *Hook with C++ here*). At a function's first
+  instruction the new HOOK comes pre-filled from the function: its arguments, the fields they point at and its
+  return type. x90 compiles your code with the Visual C++ toolchain,
   hooks every address it names, injects it, and hot-swaps it on each rebuild:
 
   ```cpp
@@ -68,7 +70,8 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
   `ctx` holds the registers (`ctx.rax`…`ctx.r15`, `ctx.xmm[0].f`); `ctx.Skip()` leaves out just the hooked
   instruction, `ctx.Return(v)` returns from a function at its first instruction. `Mem<T>(addr)` reads and writes
   game memory like a variable, `Ptr(base, 0x10, 0x8)` follows pointer chains, `Print` / `Watch` show output and
-  live values, and `OnRun(args)` runs on demand from the window. 64-bit targets.
+  live values, and `OnRun(args)` runs on demand from the window. The window's *Guide* (F1) documents every
+  call with examples you can insert, recipes, and what each error means. 64-bit targets.
 
 ## Practice target
 
