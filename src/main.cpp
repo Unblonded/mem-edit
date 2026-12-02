@@ -533,6 +533,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // Viewports let panels be dragged out of the main window into their own OS windows.
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_ViewportsEnable;
     io.ConfigViewportsNoTaskBarIcon = true;
+    // Popped-out panels aren't owned by the main window, so either can be in front (Tools menu brings one back).
+    io.ConfigViewportsNoDefaultParent = true;
     // Resize windows whose monitor DPI changes (a panel dragged to another screen keeps its physical size).
     io.ConfigFlags |= ImGuiConfigFlags_DpiEnableScaleViewports;
     // Layout and settings: %APPDATA%\x90\config.ini. Older builds called it x90cfg.ini (in that
