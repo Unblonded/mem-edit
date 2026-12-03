@@ -11,6 +11,7 @@ namespace ImStb
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace
 {
@@ -388,7 +389,57 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::SetCursorScreenPos(origin);
-    if (ImGui::InputTextMultiline("##edit", &text, ImVec2(w, h), ImGuiInputTextFlags_AllowTabInput))
+    // Auto-indent: Enter keeps the line's indentation (one level more after a `{` in C++), and a `}`
+    // typed at the start of a line steps back a level.
+    struct Indent
+    {
+        bool enter, brace;
+        int lang;
+    } ind{ ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter), false, lang };
+    for (ImWchar c : ImGui::GetIO().InputQueueCharacters) ind.brace |= c == '}';
+    auto indentCb = [](ImGuiInputTextCallbackData* d) -> int {
+        const Indent& in = *(const Indent*)d->UserData;
+        if (d->EventFlag != ImGuiInputTextFlags_CallbackAlways || d->HasSelection()) return 0;
+        const int cur = d->CursorPos;
+        auto lineStart = [&](int i) { while (i > 0 && d->Buf[i - 1] != '\n') i--; return i; };
+        if (in.enter && cur > 0 && d->Buf[cur - 1] == '\n')
+        {
+            // Copy the previous line's leading whitespace.
+            const int prev = lineStart(cur - 1);
+            int e = prev;
+            while (e < cur - 1 && (d->Buf[e] == ' ' || d->Buf[e] == '\t')) e++;
+            std::string ws(d->Buf + prev, d->Buf + e);
+            int last = cur - 2; // last non-space character of that line
+            while (last >= prev && (d->Buf[last] == ' ' || d->Buf[last] == '\t' || d->Buf[last] == '\r')) last--;
+            if (in.lang != 1 && last >= prev && d->Buf[last] == '{') ws += ws.find('\t') != std::string::npos ? "\t" : "    ";
+            if (!ws.empty()) d->InsertChars(cur, ws.c_str());
+            // Enter between `{` and `}`: put the `}` on its own line at the outer indentation.
+            const int at = d->CursorPos;
+            if (in.lang != 1 && last >= prev && d->Buf[last] == '{' && at < d->BufTextLen && d->Buf[at] == '}')
+            {
+                const std::string outer = "\n" + std::string(d->Buf + prev, d->Buf + e);
+                d->InsertChars(at, outer.c_str());
+                d->CursorPos = at;
+                d->SelectionStart = d->SelectionEnd = at;
+            }
+        }
+        else if (in.brace && in.lang != 1 && cur > 0 && d->Buf[cur - 1] == '}')
+        {
+            // `}` typed after only whitespace: take one indent level off.
+            const int ls = lineStart(cur - 1);
+            bool onlyWs = true;
+            for (int i = ls; i < cur - 1; i++) onlyWs &= d->Buf[i] == ' ' || d->Buf[i] == '\t';
+            const int ws = cur - 1 - ls;
+            if (onlyWs && ws > 0)
+            {
+                const int n = d->Buf[cur - 2] == '\t' ? 1 : ImMin(4, ws);
+                d->DeleteChars(cur - 1 - n, n);
+            }
+        }
+        return 0;
+    };
+    if (ImGui::InputTextMultiline("##edit", &text, ImVec2(w, h),
+                                  ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackAlways, indentCb, &ind))
         changed = true;
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
@@ -406,7 +457,7 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
             float x = origin.x;
             while (at < (int)text.size() && text[at] != '\n')
             {
-                x += ImGui::CalcTextSize(text.c_str() + at, text.c_str() + at + 1).x;
+                x += ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + at, text.c_str() + at + 1).x;
                 if (m.x < x) break;
                 at++;
             }
@@ -429,7 +480,8 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         if (cur > (int)text.size()) cur = (int)text.size();
         int row = 0, lineStart = 0;
         for (int i = 0; i < cur; i++) if (text[i] == '\n') { row++; lineStart = i + 1; }
-        float cx = origin.x + ImGui::CalcTextSize(text.c_str() + lineStart, text.c_str() + cur).x;
+        float cx = origin.x + ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + lineStart,
+                                                            text.c_str() + cur).x;
         float cy = origin.y + row * ImGui::GetTextLineHeight();
         if (fmodf((float)ImGui::GetTime(), 1.0f) < 0.6f)
             dl->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + ImGui::GetTextLineHeight()),

@@ -5,6 +5,13 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+// Unrounded text width. ImGui::CalcTextSize rounds up to a whole pixel, so adding it up piece by
+// piece drifts right of where a text box puts the same characters (at fractional DPI scales).
+static float TextAdvance(const char* b, const char* e)
+{
+    return ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, b, e).x;
+}
+
 
 namespace Syntax
 {
@@ -156,7 +163,7 @@ float DrawInstruction(ImDrawList* dl, ImVec2 pos, const char* text, float alpha)
         ImVec4 c = r.col;
         c.w *= alpha;
         dl->AddText(pos, ImGui::ColorConvertFloat4ToU32(c), r.begin, r.end);
-        pos.x += ImGui::CalcTextSize(r.begin, r.end).x;
+        pos.x += TextAdvance(r.begin, r.end);
     }
     return pos.x;
 }
@@ -304,7 +311,7 @@ ImVec2 DrawCppCode(ImDrawList* dl, ImVec2 origin, const char* s, float alpha)
         if (e <= b) return;
         ImVec4 cc(c.x, c.y, c.z, c.w * alpha);
         dl->AddText(pos, ImGui::GetColorU32(cc), b, e);
-        pos.x += ImGui::CalcTextSize(b, e).x;
+        pos.x += TextAdvance(b, e);
         if (pos.x > maxX) maxX = pos.x;
     };
 
