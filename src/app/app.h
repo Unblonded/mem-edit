@@ -171,6 +171,7 @@ private:
     void DrawQuitPrompt();
     bool m_layoutInit = false;
     bool m_forceLayout = false;
+    int m_startTabFrames = 20;          // first frames: switch the bottom dock from the Log to the Address List
     bool m_elevated = false;
 
     Process m_proc;

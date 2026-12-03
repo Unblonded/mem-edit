@@ -1739,6 +1739,22 @@ void App::Frame()
     if (m_showRegions) DrawRegions();
     if (m_showModules) DrawModules();
     if (m_showLog) DrawLog();
+    // Startup: the bottom dock opens on the Address List, not the Log. ImGui selects the last tab when it
+    // builds the tab bar, and that is the Log; a tab picked last session other than the Log is kept.
+    if (m_startTabFrames > 0)
+    {
+        m_startTabFrames--;
+        ImGuiWindow* log = ImGui::FindWindowByName(kWinLog);
+        ImGuiWindow* list = ImGui::FindWindowByName(kWinWatch);
+        if (log && list && m_showWatch && log->DockNode && log->DockNode == list->DockNode && log->DockNode->TabBar &&
+            log->DockNode->TabBar->SelectedTabId == log->TabId)
+        {
+            log->DockNode->TabBar->NextSelectedTabId = list->TabId;
+            log->DockNode->SelectedTabId = list->TabId;
+            // A focused Log would take its tab straight back.
+            if (GImGui->NavWindow && GImGui->NavWindow->RootWindow == log) ImGui::FocusWindow(list);
+        }
+    }
     if (m_showAbout) DrawAbout();
     if (m_showDecompile) DrawDecompile();
     if (m_showCalc) DrawCalculator();
