@@ -24,6 +24,9 @@ void InitDpi(float mainDpi, float atlasDpi);
 // frame, so a panel dragged to a screen with a different DPI keeps the same physical size. A window
 // floating over other panes (not docked) also gets a near-opaque background; docked panes keep the glass.
 void PrepareWindow(const char* name);
+// PrepareWindow + a first-use size + Begin. False when the window is collapsed or hidden: it has
+// already been ended then, so the caller just returns. Otherwise the caller calls ImGui::End().
+bool BeginPanel(const char* name, bool* open, const ImVec2& firstSize = ImVec2(0, 0), ImGuiWindowFlags flags = 0);
 // Back to the main window's scale, for things not tied to one window (modal popups, end of frame).
 void PrepareMain();
 // Extra zoom the user picked (1 = none), on top of the per-monitor DPI scale.
@@ -55,6 +58,11 @@ bool AccentButton(const char* label, const ImVec2& size = ImVec2(0, 0));
 // Centred placeholder for a panel with nothing to show: icon badge, title, hint and an
 // optional call-to-action button. Fills the remaining content region; returns true when clicked.
 bool EmptyState(const char* icon, const char* title, const char* hint, const char* action = nullptr);
+
+// "Save / Discard / Cancel" row for an unsaved-changes prompt (inside a popup). Closes the popup on a
+// choice and returns it; Esc counts as Cancel.
+enum class UnsavedChoice { None, Save, Discard, Cancel };
+UnsavedChoice UnsavedButtons(const char* saveLabel = "Save", const char* discardLabel = "Discard");
 
 // A scrolling, syntax-highlighted code editor. Draws coloured text under a transparent text box
 // (so the colouring tracks what you type) and draws its own caret. lang 0 = C++, 1 = Intel asm.

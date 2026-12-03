@@ -227,12 +227,7 @@ void App::Log(const std::string& msg)
 
 void App::DrawLog()
 {
-    Glass::PrepareWindow(kWinLog);
-    if (!ImGui::Begin(kWinLog, &m_showLog))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinLog, &m_showLog)) return;
     const ImGuiStyle& st = ImGui::GetStyle();
 
     // Toolbar: search, an errors-only toggle, then copy / clear on the right.
@@ -1268,15 +1263,8 @@ void App::DrawInjectMethodCombo(float width)
 void App::DrawInjected()
 {
     DrainInjectResults();
-    Glass::PrepareWindow(kWinInject);
-    ImGui::SetNextWindowSize(ImVec2(Px(460), Px(300)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinInject, &m_showInjected)) { ImGui::End(); return; }
-    if (!m_proc.IsOpen())
-    {
-        Glass::EmptyState(ICON_NEEDLE, "No process", "Attach to a process to load your own DLLs into it.");
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinInject, &m_showInjected, ImVec2(Px(460), Px(300)))) return;
+    if (EndIfNoProcess(ICON_NEEDLE, "Attach to a process to load your own DLLs into it.")) return;
     if (m_injected.empty())
     {
         const std::string hint = "Pick a DLL to load into " + m_proc.Name() +
@@ -1406,7 +1394,7 @@ void App::DrawInjected()
             }
             else if (!d.error.empty())
             {
-                ImGui::TextColored(kColErr, ICON_WARNING " %s", live ? "Loaded" : "Failed");
+                ErrorText("%s", live ? "Loaded" : "Failed");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", d.error.c_str());
             }
             else if (live)
@@ -2188,12 +2176,7 @@ void App::DrawProcessPicker()
 
 void App::DrawScanner()
 {
-    Glass::PrepareWindow(kWinScanner);
-    if (!ImGui::Begin(kWinScanner, &m_showScanner))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinScanner, &m_showScanner)) return;
     bool attached = m_proc.IsOpen();
     bool busy = m_scanner.Busy();
     bool hasResults = m_scanner.HasResults();
@@ -2360,12 +2343,7 @@ void App::DrawScanner()
 
 void App::DrawResults()
 {
-    Glass::PrepareWindow(kWinResults);
-    if (!ImGui::Begin(kWinResults, &m_showResults))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinResults, &m_showResults)) return;
     const ScanState& st = m_scanner.State();
     if (m_scanner.Busy())
     {
@@ -2736,12 +2714,7 @@ void App::WatchPollResolve()
 void App::DrawAddressList()
 {
     WatchPollResolve();
-    Glass::PrepareWindow(kWinWatch);
-    if (!ImGui::Begin(kWinWatch, &m_showWatch))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinWatch, &m_showWatch)) return;
     if (ImGui::Button("Add address"))
     {
         WatchEntry e;
@@ -3119,20 +3092,8 @@ void App::DrawAddressList()
 
 void App::DrawRegions()
 {
-    Glass::PrepareWindow(kWinRegions);
-    if (!ImGui::Begin(kWinRegions, &m_showRegions))
-    {
-        ImGui::End();
-        return;
-    }
-    if (!m_proc.IsOpen())
-    {
-        if (Glass::EmptyState(ICON_GRID, "No process", "Attach to a process to list its memory regions.",
-                              ICON_LINK "  Attach to process"))
-            m_openPicker = true;
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinRegions, &m_showRegions)) return;
+    if (EndIfNoProcess(ICON_GRID, "Attach to a process to list its memory regions.")) return;
     double now = ImGui::GetTime();
     bool refresh = ImGui::Button("Refresh");
     ImGui::SameLine();
@@ -3268,20 +3229,8 @@ void App::DrawRegions()
 
 void App::DrawModules()
 {
-    Glass::PrepareWindow(kWinModules);
-    if (!ImGui::Begin(kWinModules, &m_showModules))
-    {
-        ImGui::End();
-        return;
-    }
-    if (!m_proc.IsOpen())
-    {
-        if (Glass::EmptyState(ICON_PUZZLE, "No process", "Attach to a process to list its loaded modules.",
-                              ICON_LINK "  Attach to process"))
-            m_openPicker = true;
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinModules, &m_showModules)) return;
+    if (EndIfNoProcess(ICON_PUZZLE, "Attach to a process to list its loaded modules.")) return;
     if (ImGui::Button("Refresh")) m_proc.RefreshModules();
     ImGui::SameLine();
     ImGui::SetNextItemWidth(Px(220));
@@ -3368,12 +3317,7 @@ void App::DrawModules()
 void App::DrawAbout()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(520), Px(420)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow("Help");
-    if (!ImGui::Begin("Help", &m_showAbout))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel("Help", &m_showAbout)) return;
     ImGui::TextColored(kColAccent, "Address expressions");
     ImGui::BulletText("Numbers are hexadecimal: 7FF6A0001000, 0x1F0");
     ImGui::BulletText("Decimal with #: base+#100");
@@ -4184,12 +4128,7 @@ void App::DrawActivePatches()
 void App::DrawDecompile()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(780), Px(600)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow(kWinDecompile);
-    if (!ImGui::Begin(kWinDecompile, &m_showDecompile))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinDecompile, &m_showDecompile)) return;
 
     ImGui::SetNextItemWidth(Px(240));
     bool enter = ImGui::InputText("Function address", m_decompileExpr, sizeof(m_decompileExpr),
@@ -4710,8 +4649,7 @@ void App::CppLoadSource()
 {
     if (m_cppInit) return;
     CppEnsureTabs();
-    std::ifstream f(CppTabPath(m_cppTabs[m_cppCur]), std::ios::binary);
-    if (f) m_cppSource.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    ReadTextFile(CppTabPath(m_cppTabs[m_cppCur]), m_cppSource);
     if (m_cppSource.empty()) m_cppSource = CppStarter();
     m_cppInit = true;
 }
@@ -4719,8 +4657,7 @@ void App::CppLoadSource()
 void App::CppSaveSource()
 {
     CppEnsureTabs();
-    std::ofstream f(CppTabPath(m_cppTabs[m_cppCur]), std::ios::binary | std::ios::trunc);
-    if (f) f.write(m_cppSource.data(), (std::streamsize)m_cppSource.size());
+    WriteTextFile(CppTabPath(m_cppTabs[m_cppCur]), m_cppSource);
     m_cppSaveAt = 0;
 }
 
@@ -4742,6 +4679,23 @@ void App::CppApply()
     m_cppBuildSites = sites;
     m_cppBuildSource = m_cppSource;
     m_cppErrorLine = 0;
+}
+
+bool App::CodeBox(const char* id, std::string& text, const ImVec2& size, int lang, int markLine, bool scrollToMark)
+{
+    if (m_cppHighlight && m_mono) return Glass::CodeEditor(id, text, size, lang, m_mono, markLine, scrollToMark);
+    if (m_mono) ImGui::PushFont(m_mono);
+    const bool changed = ImGui::InputTextMultiline(id, &text, size, ImGuiInputTextFlags_AllowTabInput);
+    if (m_mono) ImGui::PopFont();
+    return changed;
+}
+
+bool App::EndIfNoProcess(const char* icon, const char* hint)
+{
+    if (m_proc.IsOpen()) return false;
+    if (Glass::EmptyState(icon, "No process", hint, ICON_LINK "  Attach to process")) m_openPicker = true;
+    ImGui::End();
+    return true;
 }
 
 void App::CppCompile()
@@ -4832,11 +4786,7 @@ void App::CppPoll()
     }
     if (m_cppRunPending && !m_cpp->Running()) m_cppRunPending = false;
     // Keep the output bounded: a chatty HOOK can print thousands of lines a second.
-    if (m_cppLog.size() > (512u << 10))
-    {
-        size_t cut = m_cppLog.find('\n', m_cppLog.size() - (384u << 10));
-        m_cppLog.erase(0, cut == std::string::npos ? m_cppLog.size() - (384u << 10) : cut + 1);
-    }
+    TrimLog(m_cppLog, 512u << 10, 384u << 10);
     if (m_cppSaveAt != 0 && ImGui::GetTime() >= m_cppSaveAt) CppSaveSource();
 }
 
@@ -4844,16 +4794,9 @@ void App::DrawCppHooks()
 {
     CppLoadSource();
 
-    Glass::PrepareWindow(kWinCppHook);
-    ImGui::SetNextWindowSize(ImVec2(Px(720), Px(680)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinCppHook, &m_showCppHook)) { ImGui::End(); return; }
+    if (!Glass::BeginPanel(kWinCppHook, &m_showCppHook, ImVec2(Px(720), Px(680)))) return;
 
-    if (!m_proc.IsOpen())
-    {
-        Glass::EmptyState(ICON_CODE, "No process", "Attach to a 64-bit process to hook and run C++ in it.", nullptr);
-        ImGui::End();
-        return;
-    }
+    if (EndIfNoProcess(ICON_CODE, "Attach to a 64-bit process to hook and run C++ in it.")) return;
 
     std::string whyNot;
     if (!m_cpp->Available(whyNot) && CppHook::Searching())
@@ -4911,7 +4854,7 @@ void App::DrawCppHooks()
         ImGui::TextColored(kColAccent, "%s%s", m_cpp->Stage(), dots[(int)(ImGui::GetTime() * 3) % 4]);
     }
     else if (m_cppRunPending) ImGui::TextColored(kColAccent, ICON_PLAY "  OnRun running...");
-    else if (m_cppErrorLine) ImGui::TextColored(kColErr, ICON_WARNING "  Error on line %d", m_cppErrorLine);
+    else if (m_cppErrorLine) ErrorText("Error on line %d", m_cppErrorLine);
     else if (dirty) ImGui::TextColored(kColChanged, ICON_EDIT "  Edited - F5 to apply");
     else if (loaded) ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  Build %u live", m_cpp->LoadGen());
     else ImGui::TextDisabled("Not built yet");
@@ -4965,7 +4908,7 @@ void App::DrawCppHooks()
     std::vector<CppHook::HookDecl> decls;
     std::string parseErr;
     if (!CppHook::ParseHooks(m_cppSource, decls, parseErr))
-        ImGui::TextColored(kColErr, ICON_WARNING "  %s", parseErr.c_str());
+        ErrorText("%s", parseErr.c_str());
     else if (decls.empty())
         ImGui::TextDisabled("No HOOKs yet: type an address above and press Insert HOOK. OnRun works without any.");
     for (size_t i = 0; i < decls.size(); i++)
@@ -5009,17 +4952,7 @@ void App::DrawCppHooks()
     const float outH = m_cppOutputOut ? 0.f : Px(150) + ImGui::GetFrameHeightWithSpacing();
     float editH = ImGui::GetContentRegionAvail().y - outH;
     if (editH < Px(100)) editH = Px(100);
-    bool edited;
-    if (m_cppHighlight && m_mono)
-        edited = Glass::CodeEditor("##cppeditor", m_cppSource, ImVec2(-FLT_MIN, editH), 0, m_mono, m_cppErrorLine,
-                                   m_cppScrollToError);
-    else
-    {
-        if (m_mono) ImGui::PushFont(m_mono);
-        edited = ImGui::InputTextMultiline("##cppsrc", &m_cppSource, ImVec2(-FLT_MIN, editH),
-                                           ImGuiInputTextFlags_AllowTabInput);
-        if (m_mono) ImGui::PopFont();
-    }
+    const bool edited = CodeBox("##cppeditor", m_cppSource, ImVec2(-FLT_MIN, editH), 0, m_cppErrorLine, m_cppScrollToError);
     m_cppScrollToError = false;
     if (edited) m_cppSaveAt = ImGui::GetTime() + 1.0;
 
@@ -5500,12 +5433,7 @@ void App::DrawDetours()
 void App::DrawCalculator()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(440), Px(330)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow(kWinCalc);
-    if (!ImGui::Begin(kWinCalc, &m_showCalc))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinCalc, &m_showCalc)) return;
 
     ImGui::Checkbox("Hex input", &m_calcHex);
     ImGui::SameLine();
@@ -5649,12 +5577,7 @@ void App::DrawPointerScanFrom(uint64_t target, const TraceHit& h)
 void App::DrawPointerScan()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(640), Px(460)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow(kWinPtrScan);
-    if (!ImGui::Begin(kWinPtrScan, &m_showPtrScan))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinPtrScan, &m_showPtrScan)) return;
 
     ImGui::TextDisabled("Finds static pointer paths (module+offset -> ... -> address) that survive a restart.");
     ImGui::Spacing();
@@ -6181,20 +6104,8 @@ void App::OpenSigMaker(uint64_t address)
 void App::DrawAobScan()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(900), Px(580)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow(kWinAob);
-    if (!ImGui::Begin(kWinAob, &m_showAob))
-    {
-        ImGui::End();
-        return;
-    }
-    if (!m_proc.IsOpen())
-    {
-        if (Glass::EmptyState(ICON_FLASH, "No process", "Attach to a process to search its memory for byte patterns.",
-                              ICON_LINK "  Attach to process"))
-            m_openPicker = true;
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinAob, &m_showAob)) return;
+    if (EndIfNoProcess(ICON_FLASH, "Attach to a process to search its memory for byte patterns.")) return;
     if (ImGui::BeginTabBar("##aobtabs"))
     {
         auto tab = [&](const char* label, int idx) {
@@ -6250,7 +6161,7 @@ void App::DrawAobScanTab()
     // What the pattern parsed to.
     if (!m_aobPattern[0])
         ImGui::TextDisabled("?? any byte   4? / ?8 half a byte   | where results point   \\x48\\x8B + xx? mask also works");
-    else if (!valid) ImGui::TextColored(kColErr, ICON_WARNING " %s", perr.c_str());
+    else if (!valid) ErrorText("%s", perr.c_str());
     else
     {
         const int wild = (int)parsed.Size() - parsed.SolidBytes();
@@ -6312,7 +6223,7 @@ void App::DrawAobScanTab()
         ImGui::ProgressBar(m_aob.Progress(), ImVec2(-FLT_MIN, 0), overlay);
         return;
     }
-    if (!m_aobStatus.empty()) ImGui::TextColored(kColErr, ICON_WARNING " %s", m_aobStatus.c_str());
+    if (!m_aobStatus.empty()) ErrorText("%s", m_aobStatus.c_str());
     else if (scanned)
     {
         ImGui::TextColored(res.size() == 1 ? kColOk : kColAccent, "%zu%s %s", res.size(), m_aob.Truncated() ? "+" : "",
@@ -6544,7 +6455,7 @@ void App::DrawSigMakerTab()
     const SigMakerResult& r = m_sigResult;
     if (!r.ok)
     {
-        ImGui::TextColored(kColErr, ICON_WARNING " %s", r.error.c_str());
+        ErrorText("%s", r.error.c_str());
         return;
     }
 

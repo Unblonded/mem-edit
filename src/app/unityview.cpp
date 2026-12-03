@@ -88,16 +88,9 @@ void App::StopUnityFind()
 
 void App::DrawUnity()
 {
-    Glass::PrepareWindow(kWinUnity);
-    ImGui::SetNextWindowSize(ImVec2(Px(980), Px(620)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinUnity, &m_showUnity)) { ImGui::End(); return; }
+    if (!Glass::BeginPanel(kWinUnity, &m_showUnity, ImVec2(Px(980), Px(620)))) return;
 
-    if (!m_proc.IsOpen())
-    {
-        Glass::EmptyState(ICON_PUZZLE, "No process", "Attach to a Unity game to list its classes.", nullptr);
-        ImGui::End();
-        return;
-    }
+    if (EndIfNoProcess(ICON_PUZZLE, "Attach to a Unity game to list its classes.")) return;
     const std::string runtime = DetectUnityRuntime(m_proc);
     auto dump = m_unity.Result();
     const auto state = m_unity.GetState();
@@ -149,7 +142,7 @@ void App::DrawUnity()
         if (dump && !dump->errors.empty())
         {
             ImGui::SameLine();
-            ImGui::TextColored(kColErr, ICON_WARNING " %zu unreadable", dump->errors.size());
+            ErrorText("%zu unreadable", dump->errors.size());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", dump->errors.front().c_str());
         }
     }

@@ -396,12 +396,7 @@ void App::OpcodeGo(int index)
 void App::DrawOpcodes()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(1040), Px(700)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow(kWinOpcodes);
-    if (!ImGui::Begin(kWinOpcodes, &m_showOpcodes))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinOpcodes, &m_showOpcodes)) return;
     const auto& ref = OpcodeReference();
     const auto& cats = OpcodeCategories();
 
@@ -782,7 +777,7 @@ void App::DrawOpcodeTryIt(const OpcodeRef& e)
         if (text == e.example && ParseHexBytes(e.exampleBytes, exb)) bytes = exb, fromBytes = true;
         else
         {
-            ImGui::TextColored(kColErr, ICON_WARNING "  %s", err.c_str());
+            ErrorText("%s", err.c_str());
             ImGui::TextDisabled("Relative jumps and calls can't be assembled here; type their bytes instead (E9 10 00 00 00).");
             return;
         }
@@ -1047,12 +1042,7 @@ void App::OpenHookGuide(const std::string& query)
 void App::DrawHookGuide()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(980), Px(680)), ImGuiCond_FirstUseEver);
-    Glass::PrepareWindow(kWinHookGuide);
-    if (!ImGui::Begin(kWinHookGuide, &m_showHookGuide))
-    {
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinHookGuide, &m_showHookGuide)) return;
     const auto& docs = HookDocs();
     const auto& cats = HookDocCategories();
 

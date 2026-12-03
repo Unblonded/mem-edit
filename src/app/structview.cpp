@@ -319,16 +319,9 @@ void App::DrawStructures()
         m_structsLoaded = true;
     }
 
-    Glass::PrepareWindow(kWinStruct);
-    ImGui::SetNextWindowSize(ImVec2(Px(760), Px(560)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinStruct, &m_showStructs)) { ImGui::End(); return; }
+    if (!Glass::BeginPanel(kWinStruct, &m_showStructs, ImVec2(Px(760), Px(560)))) return;
 
-    if (!m_proc.IsOpen())
-    {
-        Glass::EmptyState(ICON_LAYERS, "No process", "Attach to a process, then right-click any address and choose Dissect structure here.", nullptr);
-        ImGui::End();
-        return;
-    }
+    if (EndIfNoProcess(ICON_LAYERS, "Attach to a process, then right-click any address and choose Dissect structure here.")) return;
     const bool is64 = m_proc.Is64();
 
     if (ImGui::BeginTabBar("##structs", ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_FittingPolicyScroll |

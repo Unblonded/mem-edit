@@ -238,9 +238,7 @@ void App::RunHotkey(const Hotkey& h)
 
 void App::DrawHotkeys()
 {
-    Glass::PrepareWindow(kWinHotkeys);
-    ImGui::SetNextWindowSize(ImVec2(Px(820), Px(380)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinHotkeys, &m_showHotkeys)) { ImGui::End(); return; }
+    if (!Glass::BeginPanel(kWinHotkeys, &m_showHotkeys, ImVec2(Px(820), Px(380)))) return;
 
     ImGui::TextDisabled("Hotkeys work while the game has focus; the keys still reach the game. Saved in %%APPDATA%%\\x90.");
     if (ImGui::Button(ICON_ADD "  Add hotkey"))

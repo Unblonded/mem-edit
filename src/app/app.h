@@ -320,6 +320,12 @@ private:
     double m_cppSaveAt = 0;                // when to write the editor to disk (debounced), 0 = saved
     void CppApply();                       // start Compile & Apply
     void CppCompile();                     // compile only, to check for errors (F7)
+    // The code editor every C++ / asm box uses: highlighted (Glass::CodeEditor) unless colouring is off.
+    bool CodeBox(const char* id, std::string& text, const ImVec2& size, int lang, int markLine = 0,
+                 bool scrollToMark = false);
+    // Inside a window that needs a process: when there is none, draws the "No process" state (with an
+    // Attach button), ends the window and returns true - the caller just returns.
+    bool EndIfNoProcess(const char* icon, const char* hint);
     void CppRun();
     void CppSaveSource();
     void CppPoll();                        // every frame: collect build results and live output
@@ -469,6 +475,7 @@ private:
     void TableRows(std::vector<CtEntry>& v, int depth);
     void TableEditor(CtEntry& e);
     void TableScriptBody(CtEntry& e, bool window); // toolbar, code editor and output of a script entry
+    void TableCompileCheck(CtEntry& e);     // compile a C++ script without switching it on
     std::vector<int> m_tableScriptWins;     // script entries open in their own editor window
     int m_tableScriptFocus = 0;             // bring this one's editor window to the front
     void TableOpenScript(int id);
@@ -507,6 +514,7 @@ private:
     std::vector<int> m_tableVisible;        // row order as drawn (for Shift ranges)
     enum { TableBatchNone, TableBatchDelete, TableBatchDuplicate, TableBatchGroup };
     int m_tableBatch = 0;                   // batch action to run after the rows are drawn
+    bool m_tableInfoOpen = false;           // open the table details popup next frame
     int m_tablePanelH = 0;                  // height of the panel under the tree (unscaled px), 0 = fit it
     int m_tableSortCol = -1;                // view sort: column (-1 = the table's own order)
     bool m_tableSortDesc = false;

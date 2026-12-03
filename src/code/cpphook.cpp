@@ -1,6 +1,7 @@
 #include "code/cpphook.h"
 #include "code/embedded.h"
 #include "core/paths.h"
+#include "core/strutil.h"
 
 #include <windows.h>
 
@@ -60,13 +61,7 @@ std::string EnvVar(const char* name)
     return {};
 }
 
-bool WriteFile(const std::string& path, const std::string& text)
-{
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(text.data(), (std::streamsize)text.size());
-    return (bool)f;
-}
+bool WriteFile(const std::string& path, const std::string& text) { return WriteTextFile(path, text); }
 } // namespace
 
 // Compiler detection runs vswhere, which takes a moment: it happens on a background thread (shared by

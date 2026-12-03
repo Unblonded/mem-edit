@@ -134,9 +134,7 @@ void App::SampleGraphs()
 
 void App::DrawGraph()
 {
-    Glass::PrepareWindow(kWinGraph);
-    ImGui::SetNextWindowSize(ImVec2(Px(720), Px(420)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinGraph, &m_showGraph)) { ImGui::End(); return; }
+    if (!Glass::BeginPanel(kWinGraph, &m_showGraph, ImVec2(Px(720), Px(420)))) return;
 
     // --- Controls (one row) ---
     if (ImGui::Button(m_graphPaused ? ICON_PLAY "  Resume" : ICON_PAUSE "  Pause")) m_graphPaused = !m_graphPaused;

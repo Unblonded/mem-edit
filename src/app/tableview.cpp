@@ -1,6 +1,7 @@
 // Cheat Table window: a tree of values and asm / C++ scripts for one game, switched on and off with
 // checkboxes or hotkeys, saved as a shareable .x90t file (format in cheattable.h).
 #include "app/app.h"
+#include "core/strutil.h"
 #include "app/app_ui.h"
 #include "code/cpphook.h"
 #include "scan/aobscan.h"
@@ -312,7 +313,7 @@ void App::TablePoll()
             Log("Table: " + e.name + " off");
         }
         if (e.cpp->Attached()) e.cpp->DrainOutput(e.log);
-        if (e.log.size() > (256u << 10)) e.log.erase(0, e.log.size() - (192u << 10));
+        TrimLog(e.log, 256u << 10, 192u << 10);
     });
 }
 
@@ -526,9 +527,7 @@ bool App::TableSave(bool saveAs)
             if (wcschr(L"\\/:*?\"<>|", c)) c = L'_';
         if (!PickFile(m_hwnd, true, kTableFilter, L"x90t", path)) return false;
     }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << SerializeTable(m_table);
-    if (!f) { Log("Could not write the cheat table."); return false; }
+    if (!WriteTextFile(path, SerializeTable(m_table))) { Log("Could not write the cheat table."); return false; }
     m_table.path = WideToUtf8(path.c_str());
     m_table.dirty = false;
     Log("Saved cheat table " + m_table.path);
@@ -699,12 +698,6 @@ namespace
 const char* EntryIcon(const CtEntry& e)
 {
     return e.kind == CtKind::Group ? ICON_LAYERS : e.kind == CtKind::Value ? ICON_STAR : e.kind == CtKind::Asm ? ICON_CHIP : ICON_CODE;
-}
-
-std::string Lower(std::string s)
-{
-    for (auto& c : s) c = (char)tolower((unsigned char)c);
-    return s;
 }
 
 // What the Type column says.
@@ -1671,7 +1664,7 @@ void App::TableEditor(CtEntry& e)
         label("Hooks");
         std::vector<CppHook::HookDecl> decls;
         std::string perr;
-        if (!CppHook::ParseHooks(e.script, decls, perr)) ImGui::TextColored(kColErr, ICON_WARNING "  %s", perr.c_str());
+        if (!CppHook::ParseHooks(e.script, decls, perr)) ErrorText("%s", perr.c_str());
         else if (decls.empty()) ImGui::TextDisabled("none - write HOOK(\"game.exe+1A2B30\") { ... } in the code to run it at an address");
         else
         {
@@ -1759,6 +1752,22 @@ void App::DrawScriptEditors()
     }
 }
 
+void App::TableCompileCheck(CtEntry& e)
+{
+    if (e.kind != CtKind::Cpp || e.busy || e.active) return;
+    std::string err;
+    if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
+    if (!e.cpp->Available(err) || !e.cpp->StartCompile(e.script, err))
+    {
+        e.status = err;
+        return;
+    }
+    e.busy = 5;
+    e.errorLine = 0;
+    e.status = "Compiling...";
+    e.log += "[compiling to check...]\n";
+}
+
 void App::TableScriptBody(CtEntry& e, bool window)
 {
     // Toolbar for the source.
@@ -1786,35 +1795,13 @@ void App::TableScriptBody(CtEntry& e, bool window)
     else
     {
         ImGui::BeginDisabled(e.busy != 0 || e.active);
-        if (ImGui::Button(e.busy == 5 ? ICON_CHECK "  Compiling..." : ICON_CHECK "  Compile"))
-        {
-            std::string err;
-            if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
-            if (!e.cpp->Available(err) || !e.cpp->StartCompile(e.script, err)) e.status = err;
-            else
-            {
-                e.busy = 5;
-                e.errorLine = 0;
-                e.status = "Compiling...";
-                e.log += "[compiling to check...]\n";
-            }
-        }
+        if (ImGui::Button(e.busy == 5 ? ICON_CHECK "  Compiling..." : ICON_CHECK "  Compile")) TableCompileCheck(e);
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("Compile only, to check for errors: nothing changes in the game (F7).\n"
                               "Switch it on to compile and apply.");
         if (window && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
             ImGui::IsKeyPressed(ImGuiKey_F7, false) && !e.busy && !e.active)
-        {
-            std::string err;
-            if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
-            if (e.cpp->Available(err) && e.cpp->StartCompile(e.script, err))
-            {
-                e.busy = 5;
-                e.errorLine = 0;
-                e.status = "Compiling...";
-                e.log += "[compiling to check...]\n";
-            }
-        }
+            TableCompileCheck(e);
         if (window)
         {
             ImGui::SameLine();
@@ -1841,18 +1828,8 @@ void App::TableScriptBody(CtEntry& e, bool window)
         const float srcH = showOut ? ImGui::GetContentRegionAvail().y - outH - ImGui::GetStyle().ItemSpacing.y
                                    : ImGui::GetContentRegionAvail().y;
         const int errLine = e.kind == CtKind::Cpp ? e.errorLine : 0;
-        bool changed;
-        if (m_mono && m_cppHighlight)
-            changed = Glass::CodeEditor("##src", e.script, ImVec2(-FLT_MIN, std::max(srcH, Px(80))),
-                                        e.kind == CtKind::Asm ? 1 : 0, m_mono, errLine);
-        else
-        {
-            if (m_mono) ImGui::PushFont(m_mono);
-            changed = ImGui::InputTextMultiline("##src", &e.script, ImVec2(-FLT_MIN, std::max(srcH, Px(80))),
-                                                ImGuiInputTextFlags_AllowTabInput);
-            if (m_mono) ImGui::PopFont();
-        }
-        if (changed) m_table.dirty = true;
+        if (CodeBox("##src", e.script, ImVec2(-FLT_MIN, std::max(srcH, Px(80))), e.kind == CtKind::Asm ? 1 : 0, errLine))
+            m_table.dirty = true;
         ImGui::EndDisabled();
     }
     if (m_mono) ImGui::PushFont(m_mono);
@@ -1869,23 +1846,44 @@ void App::TableScriptBody(CtEntry& e, bool window)
 
 void App::DrawTable()
 {
-    Glass::PrepareWindow(kWinTable);
-    ImGui::SetNextWindowSize(ImVec2(Px(900), Px(640)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinTable, &m_showTable)) { ImGui::End(); return; }
+    if (!Glass::BeginPanel(kWinTable, &m_showTable, ImVec2(Px(900), Px(640)))) return;
 
-    // Toolbar
-    if (ImGui::Button(ICON_ADD "  New")) m_tableConfirm = m_table.dirty ? 1 : -1;
+    // Shortcuts while the table (or a popup of it) has focus.
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+    {
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) TableSave(false);
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S)) TableSave(true);
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) TableRequestOpen();
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_N)) m_tableConfirm = m_table.dirty ? 1 : -1;
+    }
+
+    // Toolbar: the file menu, one Save button that lights up when there's something to save, Add.
+    if (ImGui::Button(ICON_DOC "  File")) ImGui::OpenPopup("##filemenu");
+    if (ImGui::BeginPopup("##filemenu"))
+    {
+        if (ImGui::MenuItem(ICON_ADD "  New table", "Ctrl+N")) m_tableConfirm = m_table.dirty ? 1 : -1;
+        if (ImGui::MenuItem(ICON_OPEN "  Open...", "Ctrl+O")) TableRequestOpen();
+        ImGui::Separator();
+        if (ImGui::MenuItem(ICON_SAVE "  Save", "Ctrl+S")) TableSave(false);
+        if (ImGui::MenuItem(ICON_SAVE "  Save as...", "Ctrl+Shift+S")) TableSave(true);
+        ImGui::Separator();
+        if (ImGui::MenuItem(ICON_EDIT "  Name, author, game...")) m_tableInfoOpen = true;
+        if (!m_table.path.empty())
+        {
+            ImGui::Separator();
+            ImGui::TextDisabled("%s", m_table.path.c_str());
+        }
+        ImGui::EndPopup();
+    }
     ImGui::SameLine();
-    if (ImGui::Button(ICON_OPEN "  Open...")) TableRequestOpen();
+    {
+        const bool dirty = m_table.dirty;
+        if (dirty ? Glass::AccentButton(ICON_SAVE "  Save") : ImGui::Button(ICON_SAVE "  Save")) TableSave(false);
+        ImGui::SetItemTooltip(m_table.path.empty() ? "Save the table to a file (Ctrl+S)" : "Save to %s (Ctrl+S)",
+                              m_table.path.c_str());
+    }
     ImGui::SameLine();
-    if (ImGui::Button(ICON_SAVE "  Save")) TableSave(false);
-    ImGui::SameLine();
-    if (ImGui::Button("Save as...")) TableSave(true);
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_ADD "  Add"))
-        ImGui::OpenPopup("##addmenu");
+    if (ImGui::Button(ICON_ADD "  Add")) ImGui::OpenPopup("##addmenu");
     if (ImGui::BeginPopup("##addmenu"))
     {
         for (CtKind k : { CtKind::Value, CtKind::Asm, CtKind::Cpp, CtKind::Group })
@@ -1894,18 +1892,42 @@ void App::DrawTable()
         if (ImGui::MenuItem("Everything in the address list", nullptr, false, !m_watches.empty())) TableAddWatches(false);
         ImGui::EndPopup();
     }
-    ImGui::SameLine();
+    // Only for tables with signature-based (aobscan) scripts.
+    int aobScripts = 0;
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) { aobScripts += e.kind == CtKind::Asm && e.script.find("aobscan") != std::string::npos; });
+    if (aobScripts)
     {
-        int asmScripts = 0;
-        ForEachEntry(m_table.entries, [&](CtEntry& e, int) { asmScripts += e.kind == CtKind::Asm && e.script.find("aobscan") != std::string::npos; });
-        ImGui::BeginDisabled(!m_proc.IsOpen() || !asmScripts || m_sigCheckJob.valid());
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!m_proc.IsOpen() || m_sigCheckJob.valid());
         if (ImGui::Button(ICON_SHIELD "  Check signatures")) TableCheckSignatures();
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("Scan the game for every aobscan in the table's scripts: which still match once, and\n"
                               "which broke with an update. The result is saved with the table.");
     }
+
+    // Header: the table's name (click to edit its details), who / what it's for, and save state.
+    ImGui::PushFont(Glass::GetFonts().bold ? Glass::GetFonts().bold : ImGui::GetFont());
+    ImGui::TextUnformatted(m_table.name.c_str());
+    ImGui::PopFont();
+    if (ImGui::IsItemClicked()) m_tableInfoOpen = true;
+    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImGui::SetItemTooltip("Click to edit the name, author, game and description");
     ImGui::SameLine();
-    if (ImGui::Button(ICON_INFO "  Table info")) ImGui::OpenPopup("##info");
+    std::string sub;
+    if (!m_table.author.empty()) sub += "by " + m_table.author + "   ";
+    if (!m_table.game.empty()) sub += "for " + m_table.game + "   ";
+    if (!sub.empty())
+    {
+        ImGui::TextDisabled("%s", sub.c_str());
+        ImGui::SameLine();
+    }
+    if (m_table.dirty) ImGui::TextColored(kColChanged, m_table.path.empty() ? "not saved yet" : "unsaved changes");
+    else ImGui::TextDisabled(ICON_CHECK "  saved");
+    if (m_tableInfoOpen)
+    {
+        ImGui::OpenPopup("##info");
+        m_tableInfoOpen = false;
+    }
     if (ImGui::BeginPopup("##info"))
     {
         ImGui::TextDisabled("Shown to anyone who opens the table.");
@@ -1925,21 +1947,9 @@ void App::DrawTable()
         if (ch) m_table.dirty = true;
         ImGui::EndPopup();
     }
-
-    // Header: name, file, warnings.
-    ImGui::PushFont(Glass::GetFonts().bold ? Glass::GetFonts().bold : ImGui::GetFont());
-    ImGui::TextUnformatted(m_table.name.c_str());
-    ImGui::PopFont();
-    ImGui::SameLine();
-    std::string sub;
-    if (!m_table.author.empty()) sub += "by " + m_table.author + "   ";
-    if (!m_table.game.empty()) sub += "for " + m_table.game + "   ";
-    sub += m_table.path.empty() ? "not saved" : m_table.path;
-    if (m_table.dirty) sub += "  (unsaved changes)";
-    ImGui::TextDisabled("%s", sub.c_str());
     if (!m_table.about.empty()) ImGui::TextWrapped("%s", m_table.about.c_str());
     if (m_proc.IsOpen() && !m_table.game.empty() && _stricmp(m_table.game.c_str(), m_proc.Name().c_str()) != 0)
-        ImGui::TextColored(kColErr, ICON_WARNING "  Made for %s, but x90 is attached to %s.", m_table.game.c_str(), m_proc.Name().c_str());
+        ErrorText("Made for %s, but x90 is attached to %s.", m_table.game.c_str(), m_proc.Name().c_str());
     DrawSignatureHealth();
     if (m_table.fromFile)
     {
@@ -2157,11 +2167,13 @@ void App::DrawTable()
     if (ImGui::BeginPopupModal("Discard changes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
         ImGui::Text("\"%s\" has unsaved changes.", m_table.name.c_str());
-        if (ImGui::Button("Save first")) { if (TableSave(false)) m_tableConfirm = -m_tableConfirm; else m_tableConfirm = 0; ImGui::CloseCurrentPopup(); }
-        ImGui::SameLine();
-        if (ImGui::Button("Discard")) { m_tableConfirm = -m_tableConfirm; ImGui::CloseCurrentPopup(); }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) { m_tableConfirm = 0; ImGui::CloseCurrentPopup(); }
+        switch (Glass::UnsavedButtons(ICON_SAVE "  Save first"))
+        {
+        case Glass::UnsavedChoice::Save: m_tableConfirm = TableSave(false) ? -m_tableConfirm : 0; break;
+        case Glass::UnsavedChoice::Discard: m_tableConfirm = -m_tableConfirm; break;
+        case Glass::UnsavedChoice::Cancel: m_tableConfirm = 0; break;
+        default: break;
+        }
         ImGui::EndPopup();
     }
     if (m_tableConfirm == -1)
@@ -2230,18 +2242,11 @@ void App::DrawQuitPrompt()
     ImGui::Text(ICON_WARNING "  \"%s\" has unsaved changes.", m_table.name.c_str());
     ImGui::TextDisabled("Save them before x90 closes?");
     ImGui::Spacing();
-    if (Glass::AccentButton(ICON_SAVE "  Save and exit"))
+    switch (Glass::UnsavedButtons(ICON_SAVE "  Save and exit", "Exit without saving"))
     {
-        if (TableSave(false)) m_quit = true; // a cancelled Save As keeps x90 open
-        ImGui::CloseCurrentPopup();
+    case Glass::UnsavedChoice::Save: m_quit = TableSave(false); break; // a cancelled Save As keeps x90 open
+    case Glass::UnsavedChoice::Discard: m_quit = true; break;
+    default: break;
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Exit without saving"))
-    {
-        m_quit = true;
-        ImGui::CloseCurrentPopup();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }

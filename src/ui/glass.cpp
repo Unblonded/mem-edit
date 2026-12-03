@@ -197,6 +197,27 @@ void InitDpi(float mainDpi, float atlasDpi)
     g_dpiReady = true;
 }
 
+bool BeginPanel(const char* name, bool* open, const ImVec2& firstSize, ImGuiWindowFlags flags)
+{
+    PrepareWindow(name);
+    if (firstSize.x > 0.f) ImGui::SetNextWindowSize(firstSize, ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(name, open, flags)) return true;
+    ImGui::End();
+    return false;
+}
+
+UnsavedChoice UnsavedButtons(const char* saveLabel, const char* discardLabel)
+{
+    UnsavedChoice c = UnsavedChoice::None;
+    if (AccentButton(saveLabel)) c = UnsavedChoice::Save;
+    ImGui::SameLine();
+    if (ImGui::Button(discardLabel)) c = UnsavedChoice::Discard;
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) c = UnsavedChoice::Cancel;
+    if (c != UnsavedChoice::None) ImGui::CloseCurrentPopup();
+    return c;
+}
+
 void PrepareWindow(const char* name)
 {
     // Last frame's viewport and dock state; a window not created yet takes the main window's.

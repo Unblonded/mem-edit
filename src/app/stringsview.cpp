@@ -42,15 +42,8 @@ void App::OpenStrings(const std::string& module)
 
 void App::DrawStrings()
 {
-    Glass::PrepareWindow(kWinStrings);
-    ImGui::SetNextWindowSize(ImVec2(Px(900), Px(600)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinStrings, &m_showStrings)) { ImGui::End(); return; }
-    if (!m_proc.IsOpen())
-    {
-        Glass::EmptyState(ICON_DOC, "No process", "Attach to a process to find the code that uses its strings.", nullptr);
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinStrings, &m_showStrings, ImVec2(Px(900), Px(600)))) return;
+    if (EndIfNoProcess(ICON_DOC, "Attach to a process to find the code that uses its strings.")) return;
 
     // Module picker (the main module by default).
     auto mods = m_proc.Modules();

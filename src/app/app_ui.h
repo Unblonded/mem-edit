@@ -5,6 +5,7 @@
 #include "imgui.h"
 
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <string>
 
@@ -38,6 +39,17 @@ inline const char* const kWinInject = ICON_NEEDLE "  DLL Injection###Injected DL
 // Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
 // monochrome palette.
 inline const ImVec4 kColErr(0.90f, 0.58f, 0.58f, 1.0f);
+// A warning line in the error colour: icon + text (printf-style).
+inline void ErrorText(const char* fmt, ...) IM_FMTARGS(1);
+inline void ErrorText(const char* fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    ImGui::TextColored(kColErr, ICON_WARNING "  %s", buf);
+}
 inline const ImVec4 kColOk(0.70f, 0.82f, 0.74f, 1.0f);
 inline const ImVec4 kColChanged(0.92f, 0.64f, 0.58f, 1.0f);
 inline const ImVec4 kColAccent = Glass::kAccentHi;

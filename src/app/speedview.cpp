@@ -21,16 +21,9 @@ bool App::SetGameSpeed(double speed)
 
 void App::DrawSpeedhack()
 {
-    Glass::PrepareWindow(kWinSpeed);
-    ImGui::SetNextWindowSize(ImVec2(Px(460), Px(360)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinSpeed, &m_showSpeed)) { ImGui::End(); return; }
+    if (!Glass::BeginPanel(kWinSpeed, &m_showSpeed, ImVec2(Px(460), Px(360)))) return;
 
-    if (!m_proc.IsOpen())
-    {
-        Glass::EmptyState(ICON_FORWARD, "No process", "Attach to a 64-bit process to change how fast its clock runs.", nullptr);
-        ImGui::End();
-        return;
-    }
+    if (EndIfNoProcess(ICON_FORWARD, "Attach to a 64-bit process to change how fast its clock runs.")) return;
     if (!m_proc.Is64())
     {
         Glass::EmptyState(ICON_FORWARD, "64-bit only", "The speedhack hooks 64-bit clock functions.", nullptr);

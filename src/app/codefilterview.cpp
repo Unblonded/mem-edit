@@ -7,15 +7,8 @@
 
 void App::DrawCodeFilter()
 {
-    Glass::PrepareWindow(kWinCodeFilter);
-    ImGui::SetNextWindowSize(ImVec2(Px(620), Px(560)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(kWinCodeFilter, &m_showCodeFilter)) { ImGui::End(); return; }
-    if (!m_proc.IsOpen())
-    {
-        Glass::EmptyState(ICON_FLASH, "No process", "Attach to a process to find the code behind an action.", nullptr);
-        ImGui::End();
-        return;
-    }
+    if (!Glass::BeginPanel(kWinCodeFilter, &m_showCodeFilter, ImVec2(Px(620), Px(560)))) return;
+    if (EndIfNoProcess(ICON_FLASH, "Attach to a process to find the code behind an action.")) return;
     if (!m_proc.Is64())
     {
         Glass::EmptyState(ICON_FLASH, "64-bit only", "The code filter runs through the injected agent, which supports 64-bit games.", nullptr);
