@@ -456,6 +456,24 @@ private:
     std::vector<int> m_tableVisible;        // row order as drawn (for Shift ranges)
     enum { TableBatchNone, TableBatchDelete, TableBatchDuplicate, TableBatchGroup };
     int m_tableBatch = 0;                   // batch action to run after the rows are drawn
+    int m_tableSortCol = -1;                // view sort: column (-1 = the table's own order)
+    bool m_tableSortDesc = false;
+    bool m_tableClearSort = false;          // drop the view sort next frame (after "Keep this order")
+    std::string m_tableFilter;
+    int m_tableRenameId = 0;                // entry being renamed in place
+    std::string m_tableRenameBuf;
+    bool m_tableRenameFocus = false;
+    int m_tablePendingClick = 0;            // press on a multi-selection: select just it on release unless dragged
+    enum { TableDropBefore, TableDropAfter, TableDropInto, TableDropEnd };
+    struct TableMove { std::vector<int> ids; int target = 0; int mode = 0; } m_tableMove; // deferred move
+    double TableValueKey(const CtEntry& e, std::string* text);
+    std::vector<int> TableOrder(std::vector<CtEntry>& v);
+    void TableMoveEntries(const std::vector<int>& ids, int targetId, int mode);
+    std::vector<int> TableDragIds(int id);
+    void TableMoveToMenu(const std::vector<int>& ids);
+    void TableKeepOrder();
+    void TableStartRename(int id);
+    void TableExpandAll(bool open);
     bool TableIsSel(int id) const;
     void TableSelectOnly(int id);
     void TableSelClick(int id);

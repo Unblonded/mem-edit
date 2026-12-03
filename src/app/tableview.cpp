@@ -10,6 +10,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cfloat>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
@@ -675,10 +676,202 @@ void App::TableAddNopScript(uint64_t a)
 
 // ---------------------------------------------------------------------------------------- UI
 
+namespace
+{
+const char* EntryIcon(const CtEntry& e)
+{
+    return e.kind == CtKind::Group ? ICON_LAYERS : e.kind == CtKind::Value ? ICON_STAR : e.kind == CtKind::Asm ? ICON_CHIP : ICON_CODE;
+}
+
+std::string Lower(std::string s)
+{
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+// What the Type column says.
+std::string EntryTypeText(const CtEntry& e)
+{
+    switch (e.kind)
+    {
+    case CtKind::Group: return "Group (" + std::to_string(e.children.size()) + ")";
+    case CtKind::Asm: return "Asm script";
+    case CtKind::Cpp: return "C++ script";
+    default:
+        if (e.type == ValueType::String || e.type == ValueType::WString || e.type == ValueType::ByteArray)
+            return std::string(ValueTypeName(e.type)) + "[" + std::to_string(e.length) + "]";
+        return ValueTypeName(e.type);
+    }
+}
+
+// True when the entry or anything inside it matches the filter (already lower-case).
+bool EntryMatches(const CtEntry& e, const std::string& f)
+{
+    if (f.empty()) return true;
+    if (Lower(e.name).find(f) != std::string::npos || Lower(e.address).find(f) != std::string::npos ||
+        Lower(EntryTypeText(e)).find(f) != std::string::npos)
+        return true;
+    for (const auto& c : e.children)
+        if (EntryMatches(c, f)) return true;
+    return false;
+}
+
+bool Contains(const CtEntry& e, int id)
+{
+    for (const auto& c : e.children)
+        if (c.id == id || Contains(c, id)) return true;
+    return false;
+}
+} // namespace
+
+// Sort key for the Value column: numbers compare as numbers, anything else by its text.
+double App::TableValueKey(const CtEntry& e, std::string* text)
+{
+    if (e.kind != CtKind::Value || !m_proc.IsOpen()) return -DBL_MAX;
+    uint64_t a = 0;
+    std::vector<uint8_t> buf(EntrySize(e));
+    if (!EvaluateAddress(m_proc, e.address, a) || !m_proc.ReadExact(a, buf.data(), buf.size())) return -DBL_MAX;
+    const std::string s = FormatValue(e.type, buf.data(), buf.size(), e.hex);
+    if (text) *text = s;
+    char* end = nullptr;
+    const double d = e.hex ? (double)strtoull(s.c_str(), &end, 16) : strtod(s.c_str(), &end);
+    return end && end != s.c_str() ? d : -DBL_MAX / 2;
+}
+
+// Order of `v`'s entries as shown: the table's own order, or sorted by the clicked column (groups
+// first, so categories stay on top). Sorting only changes the view until "Keep this order".
+std::vector<int> App::TableOrder(std::vector<CtEntry>& v)
+{
+    std::vector<int> idx(v.size());
+    for (int i = 0; i < (int)v.size(); i++) idx[i] = i;
+    if (m_tableSortCol < 0) return idx;
+    std::vector<double> num(v.size(), 0.0);
+    std::vector<std::string> str(v.size());
+    for (int i = 0; i < (int)v.size(); i++)
+    {
+        const CtEntry& e = v[i];
+        switch (m_tableSortCol)
+        {
+        case 0: num[i] = e.active; break;
+        case 1: str[i] = Lower(e.name); break;
+        case 2: num[i] = (double)e.kind * 1000 + (double)e.type; str[i] = Lower(e.name); break;
+        case 3: num[i] = TableValueKey(e, &str[i]); break;
+        case 4: str[i] = e.hotkey.vk ? Lower(HotkeyText(e.hotkey)) : "\x7f"; break;
+        }
+    }
+    const bool desc = m_tableSortDesc;
+    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
+        const bool ga = v[a].kind == CtKind::Group, gb = v[b].kind == CtKind::Group;
+        if (ga != gb) return ga; // groups first either way
+        int c = 0;
+        if (m_tableSortCol == 1 || m_tableSortCol == 4) c = str[a].compare(str[b]);
+        else
+        {
+            c = num[a] < num[b] ? -1 : num[a] > num[b] ? 1 : 0;
+            if (!c && m_tableSortCol == 2) c = str[a].compare(str[b]);
+            if (!c && m_tableSortCol == 3) c = str[a].compare(str[b]);
+        }
+        return desc ? c > 0 : c < 0;
+    });
+    return idx;
+}
+
+// Moves entries (with what's inside them) before / after / into the target, or to the end of the table.
+void App::TableMoveEntries(const std::vector<int>& ids, int targetId, int mode)
+{
+    // Never into itself or one of its own children.
+    for (int id : ids)
+    {
+        if (id == targetId) return;
+        if (CtEntry* e = FindEntry(m_table.entries, id))
+            if (targetId && Contains(*e, targetId)) return;
+    }
+    std::vector<CtEntry> moved;
+    for (int id : ids)
+    {
+        std::vector<CtEntry>* p = nullptr;
+        size_t i = 0;
+        if (!Locate(m_table.entries, id, p, i)) continue;
+        moved.push_back(std::move((*p)[i]));
+        p->erase(p->begin() + i);
+    }
+    if (moved.empty()) return;
+    std::vector<CtEntry>* dest = &m_table.entries;
+    size_t at = dest->size();
+    std::vector<CtEntry>* p = nullptr;
+    size_t i = 0;
+    if (mode != TableDropEnd && targetId && Locate(m_table.entries, targetId, p, i))
+    {
+        if (mode == TableDropInto)
+        {
+            (*p)[i].open = true;
+            dest = &(*p)[i].children;
+            at = dest->size();
+        }
+        else
+        {
+            dest = p;
+            at = mode == TableDropAfter ? i + 1 : i;
+        }
+    }
+    dest->insert(dest->begin() + at, std::make_move_iterator(moved.begin()), std::make_move_iterator(moved.end()));
+    m_table.dirty = true;
+}
+
+// The entries a drag or a "Move to" carries: the selection if the row is part of it, else that row.
+std::vector<int> App::TableDragIds(int id)
+{
+    return TableIsSel(id) ? TableTopSelected() : std::vector<int>{ id };
+}
+
+void App::TableMoveToMenu(const std::vector<int>& ids)
+{
+    if (!ImGui::BeginMenu(ICON_LAYERS "  Move to group")) return;
+    if (ImGui::MenuItem("Top level")) m_tableMove = { ids, 0, TableDropEnd };
+    if (ImGui::MenuItem(ICON_ADD "  New group", "Ctrl+G")) m_tableBatch = TableBatchGroup;
+    bool any = false;
+    std::function<void(std::vector<CtEntry>&, int)> walk = [&](std::vector<CtEntry>& v, int depth) {
+        for (auto& g : v)
+        {
+            if (g.kind != CtKind::Group) continue;
+            if (std::find(ids.begin(), ids.end(), g.id) != ids.end()) continue; // not into itself
+            if (!any) ImGui::Separator(), any = true;
+            ImGui::PushID(g.id);
+            const std::string label = std::string(depth * 3, ' ') + ICON_LAYERS "  " + g.name;
+            if (ImGui::MenuItem(label.c_str())) m_tableMove = { ids, g.id, TableDropInto };
+            ImGui::PopID();
+            walk(g.children, depth + 1);
+        }
+    };
+    walk(m_table.entries, 0);
+    ImGui::EndMenu();
+}
+
+// Sorts the table's data the way the view is sorted now, then drops the view sort.
+void App::TableKeepOrder()
+{
+    std::function<void(std::vector<CtEntry>&)> apply = [&](std::vector<CtEntry>& v) {
+        const auto idx = TableOrder(v);
+        std::vector<CtEntry> out;
+        out.reserve(v.size());
+        for (int i : idx) out.push_back(std::move(v[i]));
+        v = std::move(out);
+        for (auto& e : v) apply(e.children);
+    };
+    apply(m_table.entries);
+    m_table.dirty = true;
+    m_tableClearSort = true;
+}
+
 void App::TableRows(std::vector<CtEntry>& v, int depth)
 {
-    for (auto& e : v)
+    const std::string filter = Lower(m_tableFilter);
+    const ImGuiPayload* dragging = ImGui::GetDragDropPayload();
+    const bool reorderable = m_tableSortCol < 0; // dropping between rows only means something unsorted
+    for (int index : TableOrder(v))
     {
+        CtEntry& e = v[index];
+        if (!EntryMatches(e, filter)) continue;
         ImGui::PushID(e.id);
         ImGui::TableNextRow();
 
@@ -696,15 +889,93 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
 
         // Name (tree)
         ImGui::TableNextColumn();
+        const bool renaming = m_tableRenameId == e.id;
         ImGuiTreeNodeFlags tf = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow;
         if (e.kind != CtKind::Group) tf |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
         if (TableIsSel(e.id)) tf |= ImGuiTreeNodeFlags_Selected;
         m_tableVisible.push_back(e.id);
-        if (e.kind == CtKind::Group) ImGui::SetNextItemOpen(e.open);
-        const char* icon = e.kind == CtKind::Group ? ICON_LAYERS : e.kind == CtKind::Value ? ICON_STAR : e.kind == CtKind::Asm ? ICON_CHIP : ICON_CODE;
-        bool open = ImGui::TreeNodeEx("##node", tf, "%s  %s", icon, e.name.c_str());
-        if (e.kind == CtKind::Group) e.open = open;
-        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) TableSelClick(e.id);
+        // A filter opens the groups it finds things in (without changing whether they're saved open).
+        if (e.kind == CtKind::Group) ImGui::SetNextItemOpen(!filter.empty() || e.open);
+        bool open;
+        if (renaming) open = ImGui::TreeNodeEx("##node", tf, "%s", EntryIcon(e));
+        else open = ImGui::TreeNodeEx("##node", tf, "%s  %s", EntryIcon(e), e.name.c_str());
+        if (e.kind == CtKind::Group && filter.empty()) e.open = open;
+        const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+
+        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
+        {
+            // Pressing on part of a multi-selection may be the start of a drag: decide on release.
+            const ImGuiIO& io = ImGui::GetIO();
+            if (TableIsSel(e.id) && m_tableMulti.size() > 1 && !io.KeyCtrl && !io.KeyShift) m_tablePendingClick = e.id;
+            else TableSelClick(e.id);
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen())
+            TableStartRename(e.id);
+
+        // Drag to move; drop onto a group to put things in it, or between rows to reorder.
+        if (!renaming && ImGui::BeginDragDropSource())
+        {
+            m_tablePendingClick = 0;
+            const int id = e.id;
+            ImGui::SetDragDropPayload("X90_CT_ENTRY", &id, sizeof(id));
+            const auto ids = TableDragIds(e.id);
+            if (ids.size() > 1) ImGui::Text(ICON_LAYERS "  %d entries", (int)ids.size());
+            else ImGui::Text("%s  %s", EntryIcon(e), e.name.c_str());
+            ImGui::TextDisabled(e.kind == CtKind::Group ? "Drop on a group to nest it" : "Drop on a group to move it there");
+            ImGui::EndDragDropSource();
+        }
+        if (dragging && ImGui::BeginDragDropTarget())
+        {
+            // Where on the row decides: a group's middle = into it, top / bottom edges = before / after.
+            const float y = ImGui::GetMousePos().y, h = row.GetHeight();
+            int mode = TableDropInto;
+            if (e.kind == CtKind::Group)
+            {
+                if (reorderable && y < row.Min.y + h * 0.25f) mode = TableDropBefore;
+                else if (reorderable && y > row.Max.y - h * 0.25f && !(open && !e.children.empty())) mode = TableDropAfter;
+            }
+            else mode = !reorderable ? -1 : y < row.Min.y + h * 0.5f ? TableDropBefore : TableDropAfter;
+            if (mode >= 0)
+            {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const ImU32 col = ImGui::GetColorU32(ImGuiCol_DragDropTarget);
+                const float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth();
+                if (mode == TableDropInto) dl->AddRect(row.Min, row.Max, col, Px(3), 0, Px(2));
+                else
+                {
+                    const float ly = mode == TableDropBefore ? row.Min.y : row.Max.y;
+                    dl->AddLine(ImVec2(x0, ly), ImVec2(x1, ly), col, Px(2));
+                }
+                if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("X90_CT_ENTRY", ImGuiDragDropFlags_AcceptNoDrawDefaultRect))
+                    m_tableMove = { TableDragIds(*(const int*)pl->Data), e.id, mode };
+            }
+            ImGui::EndDragDropTarget();
+        }
+
+        // Rename in place.
+        if (renaming)
+        {
+            ImGui::SameLine();
+            if (m_tableRenameFocus)
+            {
+                ImGui::SetKeyboardFocusHere();
+                m_tableRenameFocus = false;
+            }
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            const bool enter = ImGui::InputText("##rename", &m_tableRenameBuf,
+                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) m_tableRenameId = 0;
+            else if (enter || ImGui::IsItemDeactivated())
+            {
+                if (!m_tableRenameBuf.empty() && m_tableRenameBuf != e.name)
+                {
+                    e.name = m_tableRenameBuf;
+                    m_table.dirty = true;
+                }
+                m_tableRenameId = 0;
+            }
+        }
+
         // Right-clicking outside the selection selects just that row; inside it keeps the selection.
         if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !TableIsSel(e.id)) TableSelectOnly(e.id);
         if (m_tableMulti.size() > 1 && TableIsSel(e.id) && ImGui::BeginPopupContextItem("##ctx"))
@@ -721,9 +992,25 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                     if (ImGui::MenuItem(KindName(k))) m_tableOp = { 4, e.id, k };
                 ImGui::EndMenu();
             }
+            if (ImGui::MenuItem(ICON_EDIT "  Rename", "F2")) TableStartRename(e.id);
             if (ImGui::MenuItem(ICON_COPY "  Duplicate", "Ctrl+D")) m_tableOp = { 3, e.id };
             if (ImGui::MenuItem(ICON_COPY "  Copy entry", "Ctrl+C")) TableCopySelected();
             if (ImGui::MenuItem(ICON_OPEN "  Paste", "Ctrl+V")) TablePaste();
+            TableMoveToMenu({ e.id });
+            if (e.kind == CtKind::Group)
+            {
+                ImGui::Separator();
+                if (ImGui::MenuItem("Sort contents by name"))
+                {
+                    std::stable_sort(e.children.begin(), e.children.end(), [](const CtEntry& a, const CtEntry& b) {
+                        if ((a.kind == CtKind::Group) != (b.kind == CtKind::Group)) return a.kind == CtKind::Group;
+                        return Lower(a.name) < Lower(b.name);
+                    });
+                    m_table.dirty = true;
+                }
+                if (ImGui::MenuItem("Ungroup", nullptr, false, true)) m_tableOp = { 6, e.id };
+                ImGui::SetItemTooltip("Take everything out of this group and remove the group");
+            }
             uint64_t at = 0;
             if (e.kind == CtKind::Value && m_proc.IsOpen() && EvaluateAddress(m_proc, e.address, at))
             {
@@ -736,10 +1023,10 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                 ImGui::SetItemTooltip("%s (where it points right now)", ToHex(at).c_str());
                 DrawAddressTools(at, e.type, (int)EntrySize(e));
                 if (IsCodeAddress(at)) DrawCodeTools(at);
-                ImGui::Separator();
             }
             if (e.kind == CtKind::Asm)
             {
+                ImGui::Separator();
                 const auto sigs = ScriptAobScans(e.script);
                 if (ImGui::BeginMenu(ICON_SEARCH "  Re-find signature", m_proc.IsOpen() && !sigs.empty()))
                 {
@@ -751,12 +1038,17 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                 ImGui::SetItemTooltip("For a script that stopped working after a game update: find where the\n"
                                       "signature's code went and put a new signature in the script.");
             }
-            if (ImGui::MenuItem("Move up", "Ctrl+Up")) m_tableOp = { 1, e.id };
-            if (ImGui::MenuItem("Move down", "Ctrl+Down")) m_tableOp = { 2, e.id };
+            ImGui::Separator();
+            if (ImGui::MenuItem("Move up", "Ctrl+Up", false, reorderable)) m_tableOp = { 1, e.id };
+            if (ImGui::MenuItem("Move down", "Ctrl+Down", false, reorderable)) m_tableOp = { 2, e.id };
             ImGui::Separator();
             if (ImGui::MenuItem(ICON_DELETE "  Delete", "Del")) m_tableBatch = TableBatchDelete;
             ImGui::EndPopup();
         }
+
+        // Type
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", EntryTypeText(e).c_str());
 
         // Value / status
         ImGui::TableNextColumn();
@@ -808,6 +1100,17 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
         }
         else if (e.kind != CtKind::Group)
             ImGui::TextDisabled("%s", e.busy == 2 ? "switching off..." : e.active ? "on" : KindName(e.kind));
+        else
+        {
+            int on = 0, total = 0;
+            std::vector<CtEntry>& kids = e.children;
+            ForEachEntry(kids, [&](CtEntry& c, int) {
+                if (c.kind == CtKind::Group) return;
+                total++;
+                on += c.active;
+            });
+            if (on) ImGui::TextColored(kColOk, "%d of %d on", on, total);
+        }
 
         // Hotkey
         ImGui::TableNextColumn();
@@ -821,6 +1124,22 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
         }
         ImGui::PopID();
     }
+}
+
+void App::TableStartRename(int id)
+{
+    CtEntry* e = FindEntry(m_table.entries, id);
+    if (!e) return;
+    m_tableRenameId = id;
+    m_tableRenameBuf = e->name;
+    m_tableRenameFocus = true;
+}
+
+void App::TableExpandAll(bool open)
+{
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.kind == CtKind::Group) e.open = open;
+    });
 }
 
 // ------------------------------------------------------------------------------- selection & batch
@@ -1127,7 +1446,8 @@ void App::TableKeyboard()
     if (ctrl && ImGui::IsKeyPressed(ImGuiKey_G, false)) m_tableBatch = TableBatchGroup;
     // Space on a focused widget (a row's checkbox) already toggles that one through keyboard nav.
     if (ImGui::IsKeyPressed(ImGuiKey_Space, false) && ImGui::GetCurrentContext()->NavActivateId == 0) TableToggleSelected();
-    if (ctrl && m_tableSel && m_tableMulti.size() == 1)
+    if (ImGui::IsKeyPressed(ImGuiKey_F2, false) && m_tableSel) TableStartRename(m_tableSel);
+    if (ctrl && m_tableSel && m_tableMulti.size() == 1 && m_tableSortCol < 0)
     {
         if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) m_tableOp = { 1, m_tableSel };
         if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) m_tableOp = { 2, m_tableSel };
@@ -1146,6 +1466,7 @@ void App::TableBatchMenu()
     if (ImGui::MenuItem(ICON_COPY "  Copy", "Ctrl+C")) TableCopySelected();
     if (ImGui::MenuItem(ICON_COPY "  Duplicate", "Ctrl+D")) m_tableBatch = TableBatchDuplicate;
     if (ImGui::MenuItem(ICON_LAYERS "  Group", "Ctrl+G")) m_tableBatch = TableBatchGroup;
+    TableMoveToMenu(TableTopSelected());
     ImGui::Separator();
     if (ImGui::MenuItem(ICON_DELETE "  Delete", "Del")) m_tableBatch = TableBatchDelete;
 }
@@ -1500,19 +1821,98 @@ void App::DrawTable()
                           "a hotkey, then save the table to share it.",
                           nullptr);
     }
-    else if (ImGui::BeginTable("##ct", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
-                                             ImGuiTableFlags_Resizable,
-                               ImVec2(0, treeH)))
+    else
     {
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, Px(34));
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Px(220));
-        ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, Px(110));
-        ImGui::TableHeadersRow();
-        m_tableVisible.clear();
-        TableRows(m_table.entries, 0);
-        ImGui::EndTable();
+        // Tree toolbar: filter, expand / collapse, and the sort in effect.
+        ImGui::SetNextItemWidth(ImMin(Px(240), ImGui::GetContentRegionAvail().x * 0.4f));
+        ImGui::InputTextWithHint("##ctfilter", ICON_SEARCH "  Filter name, address or type", &m_tableFilter);
+        ImGui::SameLine();
+        if (ImGui::Button(ICON_ADD "##expand")) TableExpandAll(true);
+        ImGui::SetItemTooltip("Expand all groups");
+        ImGui::SameLine();
+        if (ImGui::Button("-##collapse")) TableExpandAll(false);
+        ImGui::SetItemTooltip("Collapse all groups");
+        int total = 0, on = 0;
+        ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+            if (e.kind == CtKind::Group) return;
+            total++;
+            on += e.active;
+        });
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%d entr%s, %d on", total, total == 1 ? "y" : "ies", on);
+        if (m_tableSortCol >= 0)
+        {
+            static const char* const kCols[] = { "On", "Name", "Type", "Value", "Hotkey" };
+            ImGui::SameLine();
+            ImGui::TextDisabled("  sorted by %s %s", kCols[m_tableSortCol], m_tableSortDesc ? "(desc)" : "");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Keep this order")) TableKeepOrder();
+            ImGui::SetItemTooltip("Save the entries in this order (inside every group too)");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Unsort")) m_tableClearSort = true;
+            ImGui::SetItemTooltip("Back to the table's own order (click a header a third time does the same)");
+        }
+
+        const float treeAvail = treeH > 0 ? treeH - ImGui::GetFrameHeightWithSpacing() : 0.f;
+        if (ImGui::BeginTable("##ct", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
+                                             ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable |
+                                             ImGuiTableFlags_SortTristate | ImGuiTableFlags_Hideable,
+                              ImVec2(0, treeAvail)))
+        {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, Px(34));
+            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoHide);
+            ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, Px(110));
+            ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Px(200));
+            ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, Px(100));
+            if (m_tableClearSort)
+            {
+                for (int c = 0; c < 5; c++) ImGui::TableSetColumnSortDirection(c, ImGuiSortDirection_None, c > 0);
+                m_tableClearSort = false;
+            }
+            if (ImGuiTableSortSpecs* ss = ImGui::TableGetSortSpecs())
+            {
+                if (ss->SpecsCount > 0)
+                {
+                    m_tableSortCol = ss->Specs[0].ColumnIndex;
+                    m_tableSortDesc = ss->Specs[0].SortDirection == ImGuiSortDirection_Descending;
+                }
+                else m_tableSortCol = -1;
+                ss->SpecsDirty = false;
+            }
+            ImGui::TableHeadersRow();
+            m_tableVisible.clear();
+            TableRows(m_table.entries, 0);
+            // While dragging: a strip under the rows that moves things out to the top level.
+            if (ImGui::GetDragDropPayload())
+            {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::Selectable("Drop here: top level, at the end", false, ImGuiSelectableFlags_SpanAllColumns,
+                                  ImVec2(0, ImGui::GetFrameHeight()));
+                ImGui::PopStyleColor();
+                if (ImGui::BeginDragDropTarget())
+                {
+                    if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("X90_CT_ENTRY"))
+                        m_tableMove = { TableDragIds(*(const int*)pl->Data), 0, TableDropEnd };
+                    ImGui::EndDragDropTarget();
+                }
+            }
+            ImGui::EndTable();
+        }
+    }
+    // A press on a multi-selection that didn't turn into a drag selects just that row.
+    if (m_tablePendingClick && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+    {
+        if (!ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left)) TableSelectOnly(m_tablePendingClick);
+        m_tablePendingClick = 0;
+    }
+    if (!m_tableMove.ids.empty())
+    {
+        TableMoveEntries(m_tableMove.ids, m_tableMove.target, m_tableMove.mode);
+        m_tableMove = {};
     }
     if (sel)
     {
@@ -1555,6 +1955,16 @@ void App::DrawTable()
             }
             case 4: TableAdd(m_tableOp.kind, m_tableOp.id); break;
             case 5: TableDeleteEntry(m_tableOp.id); break;
+            case 6:
+            {
+                // Ungroup: its entries take the group's place.
+                std::vector<CtEntry> kids = std::move((*parent)[i].children);
+                parent->erase(parent->begin() + i);
+                parent->insert(parent->begin() + i, std::make_move_iterator(kids.begin()), std::make_move_iterator(kids.end()));
+                m_tableMulti.erase(m_tableOp.id);
+                if (m_tableSel == m_tableOp.id) m_tableSel = 0;
+                break;
+            }
             }
             if (m_tableOp.op != 4) m_table.dirty = true;
         }
