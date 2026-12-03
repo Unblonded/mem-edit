@@ -1,7 +1,9 @@
 #pragma once
 #include "imgui.h"
 
+#include <functional>
 #include <string>
+#include <vector>
 
 // Monochrome look: a near-black field with faint drifting grey light behind the interface,
 // and hairline rims plus a subtle top sheen on every panel.
@@ -68,8 +70,15 @@ UnsavedChoice UnsavedButtons(const char* saveLabel = "Save", const char* discard
 // (so the colouring tracks what you type) and draws its own caret. lang 0 = C++, 1 = Intel asm.
 // Pass the monospace font. Returns true the frame the text changed.
 // markLine (1-based, 0 = none) gets a red band, e.g. a compile error; scrollToMark brings it into view.
+// C++ gets a completion list while typing (Tab / Enter to insert, Esc to close). Esc never throws
+// away what was typed. `assist` adds words to complete and a tooltip for the line under the mouse.
+struct CodeAssist
+{
+    std::vector<std::string> names;                          // extra words, e.g. the game's module names
+    std::function<std::string(const std::string& line)> hover; // tooltip for a hovered line ("" = none)
+};
 bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine = 0,
-                bool scrollToMark = false);
+                bool scrollToMark = false, const CodeAssist* assist = nullptr);
 
 // The custom title bar (the main menu bar doubles as the window caption). The UI writes this
 // each frame, in screen pixels; the window procedure reads it to answer WM_NCHITTEST.

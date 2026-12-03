@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -378,6 +380,14 @@ void PointerScanner::Run(const Process* proc, PointerScanOptions o)
 
 size_t PointerScanner::Filter(const Process& proc, uint64_t newTarget)
 {
+    const size_t n = FilterWhere(proc, [newTarget](uint64_t r) { return r == newTarget; });
+    m_lastTarget = newTarget;
+    return n;
+}
+
+size_t PointerScanner::FilterWhere(const Process& proc, const std::function<bool(uint64_t resolved)>& keep)
+{
+    if (m_busy) return m_results.size(); // a scan is about to replace them anyway
     std::vector<PointerChain> kept;
     kept.reserve(m_results.size());
     for (auto& ch : m_results)
@@ -387,10 +397,11 @@ size_t PointerScanner::Filter(const Process& proc, uint64_t newTarget)
         if (ch.staticBase)
         {
             ModuleInfo m;
-            if (proc.FindModule(ch.module, m)) base = m.base + ch.baseOffset;
+            if (!proc.FindModule(ch.module, m)) continue;
+            base = m.base + ch.baseOffset;
         }
         uint64_t resolved = 0;
-        if (ResolveChain(proc, base, ch.offsets, resolved) && resolved == newTarget)
+        if (ResolveChain(proc, base, ch.offsets, resolved) && keep(resolved))
         {
             ch.base = base;
             ch.resolved = resolved;
@@ -398,6 +409,98 @@ size_t PointerScanner::Filter(const Process& proc, uint64_t newTarget)
         }
     }
     m_results = std::move(kept);
-    m_lastTarget = newTarget;
     return m_results.size();
+}
+
+// File: a header line, then one path per line:  S|module|baseOffset|off,off,...  or  A|base|off,off,...
+// (A = absolute base, only meaningful in the same run of the game). Numbers are hex, offsets signed.
+static const char* kPtrFileHeader = "x90 pointer paths 1";
+
+static std::string SignedHex(int64_t v) { return (v < 0 ? "-" : "") + ToHex(v < 0 ? (uint64_t)-v : (uint64_t)v); }
+
+bool PointerScanner::Save(const std::wstring& path, std::string& error) const
+{
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) { error = "can't write the file"; return false; }
+    f << kPtrFileHeader << "\n" << "target|" << ToHex(m_lastTarget) << "\n";
+    for (const auto& ch : m_results)
+    {
+        if (ch.staticBase) f << "S|" << ch.module << "|" << ToHex(ch.baseOffset) << "|";
+        else f << "A|" << ToHex(ch.base) << "|";
+        for (size_t i = 0; i < ch.offsets.size(); i++) f << (i ? "," : "") << SignedHex(ch.offsets[i]);
+        f << "\n";
+    }
+    f.flush();
+    if (!f) { error = "writing the file failed"; return false; }
+    return true;
+}
+
+bool PointerScanner::Load(const std::wstring& path, std::string& error)
+{
+    if (m_busy) { error = "a scan is running"; return false; }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { error = "can't open the file"; return false; }
+    std::string line;
+    if (!std::getline(f, line)) { error = "empty file"; return false; }
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line != kPtrFileHeader) { error = "not an x90 pointer path file"; return false; }
+
+    auto split = [](const std::string& s, char sep) {
+        std::vector<std::string> out;
+        std::string cur;
+        std::istringstream in(s);
+        while (std::getline(in, cur, sep)) out.push_back(cur);
+        if (!s.empty() && s.back() == sep) out.push_back("");
+        return out;
+    };
+    auto parseSigned = [](const std::string& s, int64_t& v) {
+        const bool neg = !s.empty() && s[0] == '-';
+        uint64_t u = 0;
+        if (!ParseHexU64(neg ? s.substr(1) : s, u)) return false;
+        v = neg ? -(int64_t)u : (int64_t)u;
+        return true;
+    };
+
+    std::vector<PointerChain> chains;
+    uint64_t target = 0;
+    int lineNo = 1;
+    while (std::getline(f, line))
+    {
+        lineNo++;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const auto parts = split(line, '|');
+        PointerChain ch;
+        std::string offs;
+        bool ok = false;
+        if (parts.size() == 2 && parts[0] == "target") { ParseHexU64(parts[1], target); continue; }
+        if (parts.size() == 4 && parts[0] == "S" && !parts[1].empty())
+        {
+            ch.staticBase = true;
+            ch.module = parts[1];
+            ok = ParseHexU64(parts[2], ch.baseOffset);
+            offs = parts[3];
+        }
+        else if (parts.size() == 3 && parts[0] == "A")
+        {
+            ok = ParseHexU64(parts[1], ch.base);
+            offs = parts[2];
+        }
+        for (const auto& o : split(offs, ','))
+        {
+            int64_t v = 0;
+            if (!parseSigned(o, v)) { ok = false; break; }
+            ch.offsets.push_back(v);
+        }
+        if (!ok || ch.offsets.empty())
+        {
+            error = "line " + std::to_string(lineNo) + " isn't a pointer path";
+            return false;
+        }
+        chains.push_back(std::move(ch));
+    }
+    m_results = std::move(chains);
+    m_lastTarget = target;
+    m_mapSize = 0;
+    return true;
 }

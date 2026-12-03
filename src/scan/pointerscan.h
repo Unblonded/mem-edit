@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -70,6 +71,13 @@ public:
     // newTarget. This is the "rescan after a restart" step that proves which paths are stable.
     // Returns how many paths remain.
     size_t Filter(const Process& proc, uint64_t newTarget);
+    // The same, keeping the paths whose end address passes `keep` (e.g. "holds the value 100"), so the
+    // value's new address doesn't have to be found first. A path whose module isn't loaded is dropped.
+    size_t FilterWhere(const Process& proc, const std::function<bool(uint64_t resolved)>& keep);
+
+    // The paths as a text file, to check them again after x90 itself was closed.
+    bool Save(const std::wstring& path, std::string& error) const;
+    bool Load(const std::wstring& path, std::string& error);
 
 private:
     void Run(const Process* proc, PointerScanOptions opts);

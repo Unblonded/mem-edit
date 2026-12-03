@@ -8,6 +8,7 @@ namespace ImStb
 #include "imstb_textedit.h" // STB_TexteditState, for the double-click selection fix in CodeEditor
 }
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -373,21 +374,149 @@ int HitTestCaption(float x, float y)
     return 1;
 }
 
+namespace
+{
+bool IsWordChar(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+// The completion list. Only one editor has the keyboard at a time, so one list is enough.
+struct Completion
+{
+    ImGuiID id = 0;       // editor it belongs to
+    bool open = false;
+    int sel = 0;
+    int wordStart = -1;   // start of the word being completed
+    int dismissedAt = -1; // Esc closed the list for the word starting here
+    int cur = -1;         // caret when the list was last updated: moving it closes the list
+    std::vector<Syntax::CodeWord> items;
+};
+Completion g_comp;
+
+// What can complete the word text[wordStart, cur).
+std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart, int cur, const CodeAssist* assist)
+{
+    std::vector<Syntax::CodeWord> out;
+    const std::string prefix = text.substr(wordStart, cur - wordStart);
+    auto consider = [&](const Syntax::CodeWord& w) {
+        if (w.text.size() <= prefix.size() || _strnicmp(w.text.c_str(), prefix.c_str(), prefix.size()) != 0) return;
+        for (const auto& o : out)
+            if (o.text == w.text) return;
+        out.push_back(w);
+    };
+    // After `ctx.`: the registers and what a HOOK can do with them.
+    const bool afterCtx = wordStart >= 4 && text.compare(wordStart - 4, 4, "ctx.") == 0 &&
+                          (wordStart == 4 || !IsWordChar(text[wordStart - 5]));
+    if (afterCtx)
+    {
+        for (const auto& w : Syntax::CtxMembers()) consider(w);
+        return out;
+    }
+    if (prefix.size() < 2 || isdigit((unsigned char)prefix[0])) return out;
+    if (wordStart > 0 && (text[wordStart - 1] == '.' || (wordStart > 1 && text[wordStart - 1] == '>' && text[wordStart - 2] == '-')))
+        return out; // a member of something we know nothing about
+    for (const auto& w : Syntax::CppWords()) consider(w);
+    if (assist)
+        for (const auto& n : assist->names) consider({ n, n, "module", Syntax::WordKind::Name });
+    // Names already in the code.
+    for (size_t i = 0; i < text.size();)
+    {
+        if (!IsWordChar(text[i]) || isdigit((unsigned char)text[i]) || (i > 0 && IsWordChar(text[i - 1]))) { i++; continue; }
+        size_t j = i;
+        while (j < text.size() && IsWordChar(text[j])) j++;
+        if ((int)i != wordStart && j - i >= 3)
+        {
+            const std::string w = text.substr(i, j - i);
+            consider({ w, w, "", Syntax::WordKind::Name });
+        }
+        i = j;
+    }
+    // Exact-case matches first, then the rest, each in the order found.
+    std::stable_sort(out.begin(), out.end(), [&](const Syntax::CodeWord& x, const Syntax::CodeWord& y) {
+        const bool ex = x.text.compare(0, prefix.size(), prefix) == 0, ey = y.text.compare(0, prefix.size(), prefix) == 0;
+        return ex && !ey;
+    });
+    if (out.size() > 60) out.resize(60);
+    return out;
+}
+
+// The bracket at or just before `cur` and its partner (by counting; strings aren't skipped).
+bool MatchBracket(const std::string& t, int cur, int& a, int& b)
+{
+    auto opening = [](char c) { return c == '(' || c == '[' || c == '{'; };
+    auto closing = [](char c) { return c == ')' || c == ']' || c == '}'; };
+    int at = -1;
+    if (cur < (int)t.size() && (opening(t[cur]) || closing(t[cur]))) at = cur;
+    else if (cur > 0 && (opening(t[cur - 1]) || closing(t[cur - 1]))) at = cur - 1;
+    if (at < 0) return false;
+    const char c = t[at];
+    const char want = c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : c == ')' ? '(' : c == ']' ? '[' : '{';
+    const int dir = opening(c) ? 1 : -1;
+    int depth = 0;
+    for (int i = at, n = 0; i >= 0 && i < (int)t.size() && n < 200000; i += dir, n++)
+    {
+        if (t[i] == c) depth++;
+        else if (t[i] == want && --depth == 0)
+        {
+            a = at;
+            b = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Row and x offset of byte `pos` (x measured exactly, like the text box lays it out).
+void PosOf(const std::string& text, int pos, int& row, float& x)
+{
+    row = 0;
+    int lineStart = 0;
+    for (int i = 0; i < pos; i++)
+        if (text[i] == '\n')
+        {
+            row++;
+            lineStart = i + 1;
+        }
+    x = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + lineStart, text.c_str() + pos).x;
+}
+} // namespace
+
 bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine,
-                bool scrollToMark)
+                bool scrollToMark, const CodeAssist* assist)
 {
     bool changed = false;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6, 4));
     ImGui::BeginChild(id, size, ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     if (mono) ImGui::PushFont(mono);
 
+    const float lh = ImGui::GetTextLineHeight();
+    const float digitW = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, "0").x;
+    int lineCount = 1;
+    for (char c : text) lineCount += c == '\n';
+    int digits = 1;
+    for (int n = lineCount; n >= 10; n /= 10) digits++;
+    const float gutterW = digitW * (float)(digits < 3 ? 3 : digits) + digitW * 2.f; // line numbers + a gap
+
     ImVec2 origin = ImGui::GetCursorScreenPos();
+    origin.x += gutterW;
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImGuiID editId = ImGui::GetID("##edit");
+    const bool wasActive = ImGui::GetActiveID() == editId;
+    int curBefore = -1;
+    if (wasActive)
+        if (ImGuiInputTextState* st = ImGui::GetInputTextState(editId))
+            curBefore = ImClamp(st->GetCursorPos(), 0, (int)text.size());
+
+    const float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth() + ImGui::GetScrollMaxX();
+    // The line being edited, faintly.
+    if (wasActive && curBefore >= 0)
+    {
+        int row;
+        float cx;
+        PosOf(text, curBefore, row, cx);
+        dl->AddRectFilled(ImVec2(x0, origin.y + row * lh), ImVec2(x1, origin.y + (row + 1) * lh), IM_COL32(255, 255, 255, 10));
+    }
     if (markLine > 0)
     {
-        const float lh = ImGui::GetTextLineHeight();
         const float y = origin.y + (markLine - 1) * lh;
-        const float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth() + ImGui::GetScrollMaxX();
         dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + lh), IM_COL32(220, 80, 80, 48));
         dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + lh), IM_COL32(235, 110, 110, 220));
         if (scrollToMark)
@@ -399,10 +528,44 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
     ImVec2 content = (lang == 1) ? Syntax::DrawAsmCode(dl, origin, text.c_str())
                                  : Syntax::DrawCppCode(dl, origin, text.c_str());
 
-    float availX = ImGui::GetContentRegionAvail().x;
+    float availX = ImGui::GetContentRegionAvail().x - gutterW;
     float availY = ImGui::GetContentRegionAvail().y;
     float w = ImMax(content.x + 24.0f, availX);
     float h = ImMax(content.y, availY);
+
+    // Keys the completion list and Esc take before the text box sees them. Esc would otherwise
+    // revert everything typed since the editor was clicked: it closes the list, or leaves the editor.
+    // Only the editor being typed in owns the list (another one drawn the same frame leaves it alone).
+    if (wasActive && g_comp.id != editId)
+    {
+        g_comp = Completion{};
+        g_comp.id = editId;
+    }
+    const bool listOpen = lang == 0 && wasActive && g_comp.id == editId && g_comp.open && !g_comp.items.empty();
+    bool escPressed = false, accept = false, nav = false;
+    if (wasActive && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    {
+        escPressed = true;
+        ImGui::SetKeyOwner(ImGuiKey_Escape, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+    }
+    if (listOpen)
+    {
+        const int n = (int)g_comp.items.size();
+        if (ImGui::IsKeyPressed(ImGuiKey_Tab, false))
+        {
+            accept = true;
+            ImGui::SetKeyOwner(ImGuiKey_Tab, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) accept = true;
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) { g_comp.sel = (g_comp.sel + n - 1) % n; nav = true; }
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) { g_comp.sel = (g_comp.sel + 1) % n; nav = true; }
+    }
+    bool typedWord = false, typedDot = false;
+    for (ImWchar c : ImGui::GetIO().InputQueueCharacters)
+    {
+        typedWord |= c < 128 && IsWordChar((char)c);
+        typedDot |= c == '.';
+    }
 
     // Transparent text box over the coloured text: editing happens here, the glyphs are invisible.
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0, 0, 0, 0));
@@ -411,16 +574,39 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::SetCursorScreenPos(origin);
     // Auto-indent: Enter keeps the line's indentation (one level more after a `{` in C++), and a `}`
-    // typed at the start of a line steps back a level.
-    struct Indent
+    // typed at the start of a line steps back a level. Also applies an accepted completion.
+    struct Edit
     {
         bool enter, brace;
         int lang;
-    } ind{ ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter), false, lang };
-    for (ImWchar c : ImGui::GetIO().InputQueueCharacters) ind.brace |= c == '}';
-    auto indentCb = [](ImGuiInputTextCallbackData* d) -> int {
-        const Indent& in = *(const Indent*)d->UserData;
-        if (d->EventFlag != ImGuiInputTextFlags_CallbackAlways || d->HasSelection()) return 0;
+        bool accept, nav; // completion: insert the selected word / keep the caret while choosing
+        int curBefore, wordStart;
+        const std::string* insert;
+        bool done;
+    } ed{ ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter), false, lang, accept, nav,
+          curBefore, g_comp.wordStart, listOpen ? &g_comp.items[ImClamp(g_comp.sel, 0, (int)g_comp.items.size() - 1)].insert : nullptr,
+          false };
+    for (ImWchar c : ImGui::GetIO().InputQueueCharacters) ed.brace |= c == '}';
+    auto editCb = [](ImGuiInputTextCallbackData* d) -> int {
+        Edit& in = *(Edit*)d->UserData;
+        if (d->EventFlag != ImGuiInputTextFlags_CallbackAlways) return 0;
+        if (in.accept && in.insert && in.curBefore >= in.wordStart && in.wordStart >= 0)
+        {
+            // Enter already typed a newline at the caret: take it back, then swap the word for the choice.
+            if (d->CursorPos > in.curBefore) d->DeleteChars(in.curBefore, d->CursorPos - in.curBefore);
+            if (in.curBefore > in.wordStart) d->DeleteChars(in.wordStart, in.curBefore - in.wordStart);
+            d->InsertChars(in.wordStart, in.insert->c_str());
+            d->CursorPos = d->SelectionStart = d->SelectionEnd = in.wordStart + (int)in.insert->size();
+            in.done = true;
+            return 0;
+        }
+        if (in.nav && in.curBefore >= 0)
+        {
+            // Up / Down moved through the list, not the text.
+            d->CursorPos = d->SelectionStart = d->SelectionEnd = in.curBefore;
+            return 0;
+        }
+        if (d->HasSelection()) return 0;
         const int cur = d->CursorPos;
         auto lineStart = [&](int i) { while (i > 0 && d->Buf[i - 1] != '\n') i--; return i; };
         if (in.enter && cur > 0 && d->Buf[cur - 1] == '\n')
@@ -460,7 +646,7 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         return 0;
     };
     if (ImGui::InputTextMultiline("##edit", &text, ImVec2(w, h),
-                                  ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackAlways, indentCb, &ind))
+                                  ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackAlways, editCb, &ed))
         changed = true;
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
@@ -471,7 +657,7 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         if (ImGuiInputTextState* st = ImGui::GetInputTextState(ImGui::GetItemID()))
         {
             const ImVec2 m = ImGui::GetIO().MousePos;
-            const int row = (int)((m.y - origin.y) / ImGui::GetTextLineHeight());
+            const int row = (int)((m.y - origin.y) / lh);
             int at = 0;
             for (int r = 0; r < row && at < (int)text.size(); at++)
                 if (text[at] == '\n') r++;
@@ -482,7 +668,7 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
                 if (m.x < x) break;
                 at++;
             }
-            auto word = [&](int i) { return i >= 0 && i < (int)text.size() && (isalnum((unsigned char)text[i]) || text[i] == '_'); };
+            auto word = [&](int i) { return i >= 0 && i < (int)text.size() && IsWordChar(text[i]); };
             if (word(at))
             {
                 int a = at, b = at;
@@ -493,20 +679,138 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
             }
         }
 
-    // Draw our own caret where the cursor is (the transparent text hides ImGui's).
-    if (ImGuiInputTextState* st = ImGui::GetInputTextState(ImGui::GetItemID()))
+    const bool active = ImGui::GetActiveID() == editId;
+    ImGuiInputTextState* st = active ? ImGui::GetInputTextState(editId) : nullptr;
+    const int cur = st ? ImClamp(st->GetCursorPos(), 0, (int)text.size()) : -1;
+
+    // Completion list: opens while a name is being typed, follows the word, closes when the caret leaves it.
+    if (lang == 0 && st)
     {
-        int cur = st->GetCursorPos();
-        if (cur < 0) cur = 0;
-        if (cur > (int)text.size()) cur = (int)text.size();
-        int row = 0, lineStart = 0;
-        for (int i = 0; i < cur; i++) if (text[i] == '\n') { row++; lineStart = i + 1; }
-        float cx = origin.x + ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + lineStart,
-                                                            text.c_str() + cur).x;
-        float cy = origin.y + row * ImGui::GetTextLineHeight();
-        if (fmodf((float)ImGui::GetTime(), 1.0f) < 0.6f)
-            dl->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + ImGui::GetTextLineHeight()),
-                        ImGui::GetColorU32(ImGuiCol_Text));
+        if (g_comp.id != editId) // just clicked into this editor
+        {
+            g_comp = Completion{};
+            g_comp.id = editId;
+        }
+        int ws = cur;
+        while (ws > 0 && IsWordChar(text[ws - 1])) ws--;
+        const bool afterCtx = ws >= 4 && text.compare(ws - 4, 4, "ctx.") == 0;
+        if (ed.done) g_comp.open = false;
+        else if (escPressed && g_comp.open)
+        {
+            g_comp.open = false;
+            g_comp.dismissedAt = ws;
+        }
+        else if (ws != g_comp.dismissedAt && ((changed && (typedWord || (typedDot && afterCtx))) || (g_comp.open && changed)))
+        {
+            if (ws != g_comp.wordStart || typedWord) g_comp.sel = 0;
+            g_comp.items = Candidates(text, ws, cur, assist);
+            g_comp.open = !g_comp.items.empty();
+        }
+        else if (g_comp.open && (ws != g_comp.wordStart || (!changed && cur != g_comp.cur))) g_comp.open = false;
+        if (ws != g_comp.dismissedAt) g_comp.dismissedAt = -1;
+        g_comp.wordStart = ws;
+        g_comp.cur = cur;
+        if (g_comp.open) g_comp.sel = ImClamp(g_comp.sel, 0, (int)g_comp.items.size() - 1);
+    }
+    else if (!active && g_comp.id == editId) g_comp.open = false;
+    // Esc with no list open: leave the editor, keeping the text as it is.
+    if (escPressed && !listOpen && active) ImGui::ClearActiveID();
+
+    // Matching bracket next to the caret: box both.
+    if (st)
+    {
+        int a, b;
+        if (MatchBracket(text, cur, a, b))
+            for (int at : { a, b })
+            {
+                int row;
+                float x;
+                PosOf(text, at, row, x);
+                const float cw = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + at, text.c_str() + at + 1).x;
+                const ImVec2 p0(origin.x + x - 1.f, origin.y + row * lh), p1(origin.x + x + cw + 1.f, origin.y + (row + 1) * lh);
+                dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 22));
+                dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 90));
+            }
+    }
+
+    // Line numbers in a gutter that stays put when scrolling sideways.
+    int caretRow = -1;
+    float caretX = 0.f;
+    if (st) PosOf(text, cur, caretRow, caretX);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const float gx0 = wp.x, gx1 = wp.x + ImGui::GetStyle().WindowPadding.x + gutterW - digitW;
+        dl->AddRectFilled(ImVec2(gx0, wp.y), ImVec2(gx1, wp.y + ImGui::GetWindowHeight()),
+                          ImGui::GetColorU32(ImGuiCol_WindowBg, 0.97f));
+        const int first = ImMax(0, (int)((wp.y - origin.y) / lh));
+        const int last = ImMin(lineCount - 1, (int)((wp.y + ImGui::GetWindowHeight() - origin.y) / lh) + 1);
+        char num[16];
+        for (int i = first; i <= last; i++)
+        {
+            snprintf(num, sizeof(num), "%d", i + 1);
+            const float nw = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, num).x;
+            const bool here = i == caretRow || i + 1 == markLine;
+            const ImU32 col = i + 1 == markLine ? IM_COL32(235, 120, 120, 255)
+                              : here           ? ImGui::GetColorU32(ImGuiCol_Text, 0.85f)
+                                               : ImGui::GetColorU32(ImGuiCol_TextDisabled, 0.75f);
+            dl->AddText(ImVec2(gx1 - digitW * 0.75f - nw, origin.y + i * lh), col, num);
+        }
+    }
+
+    // Draw our own caret where the cursor is (the transparent text hides ImGui's).
+    const ImVec2 caret(origin.x + caretX, origin.y + caretRow * lh);
+    if (st && fmodf((float)ImGui::GetTime(), 1.0f) < 0.6f)
+        dl->AddLine(caret, ImVec2(caret.x, caret.y + lh), ImGui::GetColorU32(ImGuiCol_Text));
+
+    // The list itself, under the caret.
+    if (st && g_comp.id == editId && g_comp.open && lang == 0)
+    {
+        ImGui::SetNextWindowPos(ImVec2(caret.x, caret.y + lh + 2.f));
+        if (ImGui::BeginTooltip())
+        {
+            const int n = (int)g_comp.items.size();
+            const int shown = ImMin(n, 9);
+            const int firstItem = ImClamp(g_comp.sel - shown / 2, 0, n - shown);
+            for (int i = firstItem; i < firstItem + shown; i++)
+            {
+                const Syntax::CodeWord& it = g_comp.items[i];
+                if (i == g_comp.sel)
+                {
+                    const ImVec2 p = ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x - 4.f, p.y), ImVec2(p.x + 4000.f, p.y + lh),
+                                                              ImGui::GetColorU32(ImGuiCol_Header));
+                }
+                ImGui::TextColored(Syntax::WordColor(it.kind), "%s", it.text.c_str());
+                if (!it.detail.empty())
+                {
+                    ImGui::SameLine(0.f, digitW * 2.f);
+                    ImGui::TextDisabled("%s", it.detail.c_str());
+                }
+            }
+            if (n > shown) ImGui::TextDisabled("%d more", n - shown);
+            ImGui::TextDisabled("Tab / Enter insert   Up / Down choose   Esc close");
+            ImGui::EndTooltip();
+        }
+    }
+    // Hover help for the line under the mouse (e.g. what a HOOK's address disassembles to).
+    else if (assist && assist->hover && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::IsMouseDown(0))
+    {
+        const ImVec2 m = ImGui::GetIO().MousePos;
+        const int row = (int)floorf((m.y - origin.y) / lh);
+        if (m.x >= origin.x && row >= 0 && row < lineCount)
+        {
+            size_t at = 0;
+            for (int r = 0; r < row; r++) at = text.find('\n', at) + 1;
+            const size_t end = text.find('\n', at);
+            const std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+            const std::string tip = assist->hover(line);
+            if (!tip.empty())
+            {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(tip.c_str());
+                ImGui::EndTooltip();
+            }
+        }
     }
 
     // The content-sized InputTextMultiline has no scroll of its own and swallows the wheel, so drive
@@ -516,11 +820,9 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         float wheelY = ImGui::GetIO().MouseWheel;
         float wheelX = ImGui::GetIO().MouseWheelH;
         if (wheelY != 0.0f && ImGui::GetScrollMaxY() > 0.0f)
-            ImGui::SetScrollY(ImClamp(ImGui::GetScrollY() - wheelY * ImGui::GetTextLineHeight() * 3.0f,
-                                      0.0f, ImGui::GetScrollMaxY()));
+            ImGui::SetScrollY(ImClamp(ImGui::GetScrollY() - wheelY * lh * 3.0f, 0.0f, ImGui::GetScrollMaxY()));
         if (wheelX != 0.0f && ImGui::GetScrollMaxX() > 0.0f)
-            ImGui::SetScrollX(ImClamp(ImGui::GetScrollX() - wheelX * ImGui::GetTextLineHeight() * 3.0f,
-                                      0.0f, ImGui::GetScrollMaxX()));
+            ImGui::SetScrollX(ImClamp(ImGui::GetScrollX() - wheelX * lh * 3.0f, 0.0f, ImGui::GetScrollMaxX()));
     }
 
     if (mono) ImGui::PopFont();

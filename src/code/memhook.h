@@ -23,6 +23,8 @@
 //   Module("game.exe")            a module's base address (0 if it isn't loaded)
 //   Fn<int(int, int)>(addr)(2, 3) calls a function in the game
 //   Original("game.exe+55A0")     a HOOKed function without your hook, for Fn<>
+//   Keep<int>("kills")            a variable that keeps its value when you rebuild (F5 again):
+//                                   static int& kills = Keep<int>("kills");  kills++;
 //
 // A crash inside a HOOK is caught: your changes are undone, the game runs its own code, and the
 // output says so (once per build).
@@ -294,6 +296,96 @@ extern "C" void memhook_DefaultOnToggle() {}
 #ifndef MEMHOOK_CHANNEL
 #define MEMHOOK_CHANNEL 0 // x90 passes /DMEMHOOK_CHANNEL=<n> for cheat-table scripts
 #endif
+
+// ------------------------------------------------------------------------------------- Keep()
+namespace memhook
+{
+namespace keep
+{
+// A small shared-memory store in the game, one per tab / script, that outlives each build's DLL: the
+// first build opens it and never closes that handle, so it lasts until the game exits; later builds
+// find it by name.
+struct Entry { char name[48]; uint32_t size, offset; };
+constexpr uint32_t kMagic = 0x5045454B; // "KEEP"
+constexpr uint32_t kEntries = 256;
+constexpr uint32_t kBytes = 256 * 1024;
+struct Store { volatile LONG magic, lock; uint32_t count, used; Entry entries[kEntries]; };
+constexpr uint32_t kDataStart = (sizeof(Store) + 63) & ~63u;
+inline Store* volatile g_store = nullptr;
+
+inline Store* Get()
+{
+    if (Store* s = g_store) return s;
+    wchar_t name[80];
+    swprintf_s(name, L"Local\\x90_keep_%lu_%u", GetCurrentProcessId(), (unsigned)MEMHOOK_CHANNEL);
+    bool created = false;
+    HANDLE h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+    if (!h)
+    {
+        h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kBytes, name);
+        created = h && GetLastError() != ERROR_ALREADY_EXISTS;
+    }
+    if (!h) return nullptr;
+    Store* s = (Store*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, kBytes);
+    if (!created) CloseHandle(h); // the build that created it holds it open (and never closes it)
+    if (!s) return nullptr;
+    InterlockedCompareExchange(&s->magic, (LONG)kMagic, 0); // new pages are zero: mark it once
+    // Two threads racing here map it twice; both views see the same memory, so either is fine.
+    g_store = s;
+    return s;
+}
+} // namespace keep
+
+// A variable that survives rebuilds: the first call creates `name` with `initial`, every later call
+// (this build or any later one, until the game exits) gets the same memory back. Keep the reference
+// in a static so the lookup runs once per build:
+//     static int& kills = Keep<int>("kills");
+//     static float& best = Keep<float>("best", 100.0f);
+// T must be plain data (numbers, structs of them, game addresses as uint64_t): pointers into your own
+// code or std::string don't survive the old build being unloaded. A name is matched with its size, so
+// changing a struct's layout starts it fresh.
+template <class T> inline T& Keep(const char* name, const T& initial = T{})
+{
+    static_assert(std::is_trivially_copyable_v<T>, "Keep<T>: T must be plain data (no std::string, vector, ...)");
+    static_assert(sizeof(T) <= keep::kBytes / 4, "Keep<T>: T is too big");
+    using namespace keep;
+    Store* s = Get();
+    char* data = s ? (char*)s + kDataStart : nullptr;
+    T* found = nullptr;
+    if (s && name && *name)
+    {
+        while (InterlockedCompareExchange(&s->lock, 1, 0) != 0) YieldProcessor();
+        const uint32_t n = s->count < kEntries ? s->count : kEntries;
+        for (uint32_t i = 0; i < n && !found; i++)
+            if (s->entries[i].size == sizeof(T) && !strncmp(s->entries[i].name, name, sizeof(Entry::name) - 1))
+                found = (T*)(data + s->entries[i].offset);
+        if (!found && n < kEntries)
+        {
+            const uint32_t align = alignof(T) > 16 ? (uint32_t)alignof(T) : 16;
+            const uint32_t off = (s->used + align - 1) & ~(align - 1);
+            if (off + sizeof(T) <= kBytes - kDataStart)
+            {
+                Entry& e = s->entries[n];
+                strncpy_s(e.name, name, _TRUNCATE);
+                e.size = (uint32_t)sizeof(T);
+                e.offset = off;
+                found = (T*)(data + off);
+                memcpy((void*)found, &initial, sizeof(T));
+                s->used = off + (uint32_t)sizeof(T);
+                MemoryBarrier();
+                s->count = n + 1;
+            }
+        }
+        InterlockedExchange(&s->lock, 0);
+    }
+    if (found) return *found;
+    // No room (or no name): a plain variable for this build only, and a note in the output.
+    static T fallback = initial;
+    static volatile LONG warned = 0;
+    if (InterlockedExchange(&warned, 1) == 0) PrintText("[Keep(\"%s\"): no room left, it resets on rebuild]\n", name ? name : "");
+    return fallback;
+}
+} // namespace memhook
 
 namespace memhook
 {

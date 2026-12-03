@@ -339,7 +339,11 @@ void App::TableDeactivateAll(bool processAlive)
 void App::TableOpenFile()
 {
     std::wstring path;
-    if (!PickFile(m_hwnd, false, kOpenFilter, L"x90t", path)) return;
+    if (PickFile(m_hwnd, false, kOpenFilter, L"x90t", path)) TableLoadPath(path);
+}
+
+bool App::TableLoadPath(const std::wstring& path)
+{
     std::ifstream f(path, std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
@@ -349,7 +353,7 @@ void App::TableOpenFile()
     if (!legacy && (!f || !ParseTable(ss.str(), t, err)))
     {
         Log("Could not open the cheat table: " + (err.empty() ? std::string("unreadable file") : err));
-        return;
+        return false;
     }
     TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
     if (legacy)
@@ -371,6 +375,34 @@ void App::TableOpenFile()
     TableSelectOnly(0);
     m_tableListing.clear();
     Log("Opened cheat table " + m_table.name);
+    if (!legacy) TableRemember();
+    return true;
+}
+
+void App::TableRemember()
+{
+    if (!m_proc.IsOpen() || m_table.path.empty()) return;
+    m_gameTables[Lower(m_proc.Name())] = m_table.path;
+}
+
+void App::TableAutoLoad()
+{
+    if (!m_tableAutoLoad || !m_proc.IsOpen()) return;
+    const auto it = m_gameTables.find(Lower(m_proc.Name()));
+    if (it == m_gameTables.end() || _stricmp(it->second.c_str(), m_table.path.c_str()) == 0) return;
+    const std::wstring path = Utf8ToWide(it->second);
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        Log("The cheat table last used with " + m_proc.Name() + " is gone: " + it->second);
+        return;
+    }
+    if (m_table.dirty)
+    {
+        Log("Not opening " + it->second + " (last used with " + m_proc.Name() +
+            "): the open cheat table has unsaved changes.");
+        return;
+    }
+    if (TableLoadPath(path)) Log("That is the table last used with " + m_proc.Name() + ".");
 }
 
 void App::TableRequestOpen()
@@ -455,6 +487,24 @@ void App::DrawSignatureHealth()
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Details")) ImGui::OpenPopup("##sighealth");
+    int confident = 0;
+    for (const SigHealth& h : m_sigHealth) confident += h.Confident();
+    if (confident)
+    {
+        ImGui::SameLine();
+        char label[64];
+        snprintf(label, sizeof(label), ICON_FLASH " Fix %d broken signature%s", confident, confident == 1 ? "" : "s");
+        if (ImGui::SmallButton(label))
+        {
+            int fixed = 0;
+            for (SigHealth& h : m_sigHealth)
+                if (h.Confident()) fixed += TableHealSignature(h);
+            if (fixed) m_table.checked = SummarizeSignatures(m_proc, m_sigHealth);
+        }
+        ImGui::SetItemTooltip("Each of these matches one place in the code now at 85%% or more, well ahead of any other:\n"
+                              "makes a fresh signature there and puts it in the script's aobscan line.\n"
+                              "Details lists them all, including the ones that need a look first.");
+    }
     if (ImGui::BeginPopup("##sighealth"))
     {
         if (m_sigHealth.empty())
@@ -463,16 +513,18 @@ void App::DrawSignatureHealth()
             for (const auto& d : k.details) ImGui::TextUnformatted(d.c_str());
             if (k.details.empty()) ImGui::TextDisabled("(details are listed after a check in this session)");
         }
-        else if (ImGui::BeginTable("##sh", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerV))
+        else if (ImGui::BeginTable("##sh", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerV))
         {
             ImGui::TableSetupColumn("Script");
             ImGui::TableSetupColumn("Symbol");
             ImGui::TableSetupColumn("State");
             ImGui::TableSetupColumn("Where");
+            ImGui::TableSetupColumn("Closest now");
             ImGui::TableHeadersRow();
+            bool healed = false;
             for (size_t i = 0; i < m_sigHealth.size(); i++)
             {
-                const SigHealth& h = m_sigHealth[i];
+                SigHealth& h = m_sigHealth[i];
                 ImGui::PushID((int)i);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -499,9 +551,38 @@ void App::DrawSignatureHealth()
                     if (ImGui::TextLink(m_proc.Symbolize(h.address).c_str())) ShowDisasm(h.address);
                 }
                 else ImGui::TextDisabled("%s", h.error.c_str());
+                ImGui::TableNextColumn();
+                if (h.healed) ImGui::TextColored(kColOk, ICON_CHECK " new signature");
+                else if (h.matches == 0 && !h.closest.empty())
+                {
+                    // The best candidate, how close it is, and a one-click fix.
+                    const AobNearMatch& m = h.closest[0];
+                    if (ImGui::TextLink(m_proc.Symbolize(m.address + h.resultOffset).c_str()))
+                        ShowDisasm(m.address + h.resultOffset);
+                    ImGui::SameLine();
+                    ImGui::TextColored(h.Confident() ? kColOk : kColChanged, "%d%%", m.similarity);
+                    if (h.closest.size() > 1)
+                    {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(next %d%%)", h.closest[1].similarity);
+                    }
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(m.shifted && h.resultOffset != 0);
+                    if (ImGui::SmallButton(ICON_FLASH " Fix")) healed |= TableHealSignature(h);
+                    ImGui::EndDisabled();
+                    ImGui::SetItemTooltip(m.shifted && h.resultOffset
+                                              ? "Bytes were inserted or removed before the spot the script points at:\n"
+                                                "use Re-find and pick the place yourself."
+                                              : "Makes a fresh signature at %s and puts it in the %s line of %s.\n"
+                                                "Check the place first when it isn't a clear winner (orange).",
+                                          m_proc.Symbolize(m.address + h.resultOffset).c_str(), h.sig.name.c_str(),
+                                          h.entry.c_str());
+                }
+                else if (h.matches == 0) ImGui::TextDisabled("nothing close");
                 ImGui::PopID();
             }
             ImGui::EndTable();
+            if (healed) m_table.checked = SummarizeSignatures(m_proc, m_sigHealth);
         }
         ImGui::Separator();
         if (ImGui::Button(ICON_COPY "  Copy report"))
@@ -515,6 +596,38 @@ void App::DrawSignatureHealth()
         ImGui::TextDisabled("Saved with the table, so whoever opens it sees which build it was checked on.");
         ImGui::EndPopup();
     }
+}
+
+bool App::TableHealSignature(SigHealth& h)
+{
+    if (h.matches != 0 || h.closest.empty()) return false;
+    const AobNearMatch& m = h.closest[0];
+    if (m.shifted && h.resultOffset) return false; // can't tell where the symbol's instruction went
+    CtEntry* e = FindEntry(m_table.entries, h.entryId);
+    if (!e) return false;
+    const uint64_t at = m.address + h.resultOffset;
+    const SigMakerResult sig = MakeSignature(m_proc, at, m_sigOpts);
+    if (!sig.ok || !sig.unique)
+    {
+        Log("Cheat table: " + e->name + ": no unique signature at " + m_proc.Symbolize(at) +
+            (sig.error.empty() ? std::string() : " (" + sig.error + ")"));
+        return false;
+    }
+    const std::string pattern = sig.pattern.ToIda();
+    if (!ReplaceScriptAob(e->script, h.sig.name, pattern))
+    {
+        Log("Cheat table: could not find the aobscan line for " + h.sig.name + " in " + e->name);
+        return false;
+    }
+    m_table.dirty = true;
+    e->status.clear();
+    h.healed = true;
+    h.matches = 1;
+    h.address = at;
+    h.sig.pattern = pattern;
+    Log("Cheat table: " + e->name + ": " + h.sig.name + " re-found at " + m_proc.Symbolize(at) + " (" +
+        std::to_string(m.similarity) + "% like before), now " + pattern);
+    return true;
 }
 
 bool App::TableSave(bool saveAs)
@@ -531,6 +644,7 @@ bool App::TableSave(bool saveAs)
     m_table.path = WideToUtf8(path.c_str());
     m_table.dirty = false;
     Log("Saved cheat table " + m_table.path);
+    TableRemember();
     return true;
 }
 

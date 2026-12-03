@@ -31,6 +31,7 @@
 // entry's (or the table's) fields; `script` / `code` are followed by `|`-prefixed source lines.
 #include "core/target.h"
 #include "core/values.h"
+#include "scan/aobscan.h"
 
 #include <atomic>
 #include <cstdint>
@@ -193,6 +194,17 @@ struct SigHealth
     size_t matches = 0;       // 1 = healthy, 2 = more than one (the first is used), 0 = broken
     uint64_t address = 0;     // first match
     std::string error;
+    // Broken ones (matches == 0): the closest places in the code now, best first, and the pattern's
+    // '|' offset (the script's symbol is that far into a match).
+    std::vector<AobNearMatch> closest;
+    int resultOffset = 0;
+    bool healed = false;      // given a new signature this session
+    // The best candidate is clearly it: very similar, and well ahead of the next one.
+    bool Confident() const
+    {
+        return matches == 0 && !closest.empty() && closest[0].similarity >= 85 &&
+               (closest.size() == 1 || closest[1].similarity <= closest[0].similarity - 10) && (!closest[0].shifted || !resultOffset);
+    }
 };
 struct ScriptRef { int id; std::string name, script; };
 // Every aobscan of the given asm scripts. Slow (a memory scan each): run it on a worker thread.

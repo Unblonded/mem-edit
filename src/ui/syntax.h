@@ -3,6 +3,7 @@
 #include "imgui.h"
 
 #include <string>
+#include <vector>
 
 // Colour coding shared by every view, so a call, a float or an error looks the same wherever it
 // appears. Hues are muted to sit on the dark glass without shouting.
@@ -40,6 +41,19 @@ void Expression(const char* text);
 // numbers, preprocessor), handling newlines and /* */ blocks. Uses the current font for metrics,
 // so push a monospace font first. Returns the drawn content size (width, height) from `origin`.
 ImVec2 DrawCppCode(ImDrawList* dl, ImVec2 origin, const char* text, float alpha = 1.f);
+
+// Words the C++ editor offers while you type. `insert` is what accepting it types (a function gets
+// its opening parenthesis); `detail` is the hint shown beside it.
+enum class WordKind { Keyword, Type, Function, Member, Name };
+struct CodeWord
+{
+    std::string text, insert, detail;
+    WordKind kind = WordKind::Name;
+};
+const std::vector<CodeWord>& CppWords();   // keywords, types and the memhook API
+const std::vector<CodeWord>& CtxMembers(); // what follows `ctx.` in a HOOK
+// Colour of a completion entry, matching how the editor colours the word.
+ImVec4 WordColor(WordKind kind);
 
 // Draws multi-line Intel assembly (one instruction per line) into a draw list, each line coloured
 // by Instruction(). Returns the content size (width, height) from `origin`.

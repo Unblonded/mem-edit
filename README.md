@@ -4,6 +4,10 @@
 
 A process memory browser / scanner / editor for Windows, built with C++20, Dear ImGui (docking branch) and DirectX 11.
 
+![x90 attached to the practice target: a value scan and the memory view's disassembly](docs/overview.png)
+
+![A C++ hook made from right-click > Hook with C++ here: the function's arguments, its tidied decompile, and code completion](docs/cpp-hooks.png)
+
 **Download:** the latest build of `main` is always on the [Nightly release](https://github.com/Unblonded/x90/releases/tag/nightly); tagged versions are under [Releases](https://github.com/Unblonded/x90/releases).
 
 **Requirements:** Windows 10/11 x64. x90 is a single exe with nothing to install: no DLLs beside it and no Visual C++ Redistributable.
@@ -12,13 +16,13 @@ Only for C++ hooks and C++ cheat-table entries: [Visual Studio Build Tools](http
 
 ## Build
 
-Open `MemoryBrowser.sln` in Visual Studio 2026 (toolset v145, Windows 10/11 SDK) and build **Release | x64**.
+Open `x90.sln` in Visual Studio 2026 (toolset v145, Windows 10/11 SDK) and build **Release | x64**.
 The exe lands in `bin\Release\x90.exe`. Run it as administrator to attach to elevated processes.
 
 Command line alternative (Developer PowerShell):
 
 ```
-msbuild MemoryBrowser.sln /p:Configuration=Release /p:Platform=x64 /m
+msbuild x90.sln /p:Configuration=Release /p:Platform=x64 /m
 ```
 
 Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 (with Zycore) in `third_party/zydis`.
@@ -41,6 +45,12 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
   Attaches as a debugger and sets a hardware breakpoint (DR0–DR3, so up to 4 at once) on every thread. Each instruction
   that touches the address is listed with a hit count, Zydis disassembly, and the registers at that moment. You can NOP
   an instruction out and restore it later. Closing the last window detaches without stopping the target.
+- **Pointer scan** – finds static `module+offset -> ... -> address` paths to a value. After the game restarts,
+  *Keep still-valid* keeps only the paths that still reach it, by its new address or just by the value it holds now
+  (no need to find the address again). Paths save to / load from `.x90p` files, so they survive closing x90 too.
+- **Cheat tables** – x90 remembers the table you used with each game and opens it again when you attach (a setting).
+  When a game update breaks an `aobscan` signature, the signature check finds the closest code now and offers to
+  write a fresh signature into the script, one at a time or all the clear-cut ones at once.
 - **Memory regions** & **Modules** – full VirtualQueryEx map with protection highlighting, filters, jump, dump to file,
   "scan only this region/module".
 - **Decompile & patch** – *Decompile function here* (memory view, address list, or a trace window button) opens the
@@ -56,8 +66,13 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
     removed, individually or all at once. Patches live only in the target's memory.
 - **C++ hooks** – write C++ that runs inside the target at any instruction, recompiled live (Tools → C++ hooks,
   or right-click an instruction → *Detour this function* → *Hook with C++ here*). At a function's first
-  instruction the new HOOK comes pre-filled from the function: its arguments, the fields they point at and its
-  return type. x90 compiles your code with the Visual C++ toolchain,
+  instruction the new HOOK comes pre-filled from the function: its arguments, the fields they point at, its
+  return type, and the function itself decompiled and tidied as comments to copy from (Settings → C++ Hooks picks
+  this, the older arguments-and-watches version, a basic example or an empty HOOK). Each hooked function gets its
+  own tab, so hooks build and run independently. The editor has line numbers, completion (C++ words, `ctx.`
+  members, module names, names in your code), bracket matching, and hovering a `HOOK("...")` line shows the
+  instructions there. `Keep<T>("name")` gives a variable that keeps its value across rebuilds.
+  x90 compiles your code with the Visual C++ toolchain,
   hooks every address it names, injects it, and hot-swaps it on each rebuild:
 
   ```cpp

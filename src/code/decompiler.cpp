@@ -1027,6 +1027,269 @@ bool DecompileFunction(const Process& proc, uint64_t address, std::string& out, 
     return lifter.Run(address, out, error);
 }
 
+namespace
+{
+bool IsIdent(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+// Replaces the whole word `from` (not part of a longer name) with `to`.
+void ReplaceWord(std::string& s, const std::string& from, const std::string& to)
+{
+    for (size_t at = s.find(from); at != std::string::npos; at = s.find(from, at))
+    {
+        const bool l = at > 0 && IsIdent(s[at - 1]), r = at + from.size() < s.size() && IsIdent(s[at + from.size()]);
+        if (l || r) { at += from.size(); continue; }
+        s.replace(at, from.size(), to);
+        at += to.size();
+    }
+}
+
+// *(uint32_t*)(expr) -> Mem<uint32_t>(expr), innermost first so nested ones come out right.
+void DerefToMem(std::string& s)
+{
+    for (int guard = 0; guard < 64; guard++)
+    {
+        size_t best = std::string::npos;
+        for (size_t at = s.find("*("); at != std::string::npos; at = s.find("*(", at + 1))
+        {
+            const size_t star = s.find("*)(", at + 2);
+            if (star == std::string::npos) break;
+            const std::string type = s.substr(at + 2, star - at - 2);
+            bool ok = !type.empty();
+            for (char c : type) ok &= IsIdent(c);
+            if (ok) best = at; // keep the last one: the innermost of a nest
+        }
+        if (best == std::string::npos) return;
+        const size_t star = s.find("*)(", best + 2);
+        const std::string type = s.substr(best + 2, star - best - 2);
+        const size_t open = star + 2;
+        int depth = 0;
+        size_t close = std::string::npos;
+        for (size_t i = open; i < s.size(); i++)
+        {
+            if (s[i] == '(') depth++;
+            else if (s[i] == ')' && --depth == 0) { close = i; break; }
+        }
+        if (close == std::string::npos) return;
+        const std::string inner = s.substr(open + 1, close - open - 1);
+        s.replace(best, close + 1 - best, "Mem<" + type + ">(" + inner + ")");
+    }
+}
+
+// Mem<T>(rsp + 0x28) -> local_28: the function's own stack slots.
+void StackSlots(std::string& s)
+{
+    for (size_t at = s.find("Mem<"); at != std::string::npos; at = s.find("Mem<", at + 1))
+    {
+        const size_t gt = s.find(">(", at);
+        if (gt == std::string::npos) return;
+        size_t i = gt + 2;
+        if (s.compare(i, 3, "rsp") != 0 || (i + 3 < s.size() && IsIdent(s[i + 3]))) continue;
+        i += 3;
+        std::string off = "0";
+        if (s.compare(i, 5, " + 0x") == 0)
+        {
+            size_t j = i + 5;
+            while (j < s.size() && isxdigit((unsigned char)s[j])) j++;
+            off = s.substr(i + 5, j - i - 5);
+            i = j;
+        }
+        if (i >= s.size() || s[i] != ')') continue;
+        s.replace(at, i + 1 - at, "local_" + off);
+    }
+}
+// Index of the ')' matching the '(' at `open`, or npos.
+size_t MatchParen(const std::string& s, size_t open)
+{
+    int depth = 0;
+    for (size_t i = open; i < s.size(); i++)
+    {
+        if (s[i] == '(') depth++;
+        else if (s[i] == ')' && --depth == 0) return i;
+    }
+    return std::string::npos;
+}
+
+// ((uint64_t(*)(uint64_t, uint64_t))(p))(args) -> Fn<uint64_t(uint64_t, uint64_t)>(p)(args)
+void PointerCalls(std::string& s)
+{
+    for (size_t at = s.find("(("); at != std::string::npos; at = s.find("((", at + 1))
+    {
+        size_t i = at + 2;
+        while (i < s.size() && IsIdent(s[i])) i++;
+        if (i == at + 2 || s.compare(i, 4, "(*)(") != 0) continue;
+        const std::string ret = s.substr(at + 2, i - at - 2);
+        const size_t argsOpen = i + 3, argsClose = MatchParen(s, argsOpen);
+        if (argsClose == std::string::npos || s.compare(argsClose, 3, "))(") != 0) continue;
+        const size_t ptrOpen = argsClose + 2, ptrClose = MatchParen(s, ptrOpen);
+        if (ptrClose == std::string::npos || ptrClose + 1 >= s.size() || s[ptrClose + 1] != ')') continue;
+        const std::string sig = ret + s.substr(argsOpen, argsClose - argsOpen + 1);
+        const std::string ptr = s.substr(ptrOpen + 1, ptrClose - ptrOpen - 1);
+        const std::string rep = "Fn<" + sig + ">(" + ptr + ")";
+        s.replace(at, ptrClose + 2 - at, rep);
+    }
+}
+
+// Hex literals that are addresses in a module, as Module("x") + 0x.. so they still work after a restart.
+void Addresses(std::string& s, const std::function<std::string(uint64_t)>& where)
+{
+    if (!where) return;
+    for (size_t at = s.find("0x"); at != std::string::npos; at = s.find("0x", at + 1))
+    {
+        if (at > 0 && (IsIdent(s[at - 1]) || s[at - 1] == '-')) continue;
+        size_t j = at + 2;
+        while (j < s.size() && isxdigit((unsigned char)s[j])) j++;
+        if (j - at - 2 < 5 || j - at - 2 > 16 || (j < s.size() && IsIdent(s[j]))) continue;
+        const uint64_t v = strtoull(s.c_str() + at + 2, nullptr, 16);
+        const std::string r = v >= 0x10000 ? where(v) : std::string();
+        if (r.empty()) continue;
+        s.replace(at, j - at, r);
+        at += r.size() - 1;
+    }
+}
+} // namespace
+
+std::vector<std::string> TidyForHook(const std::string& pseudo, int maxLines, int& omitted,
+                                     const std::function<std::string(uint64_t)>& where)
+{
+    omitted = 0;
+    std::vector<std::string> lines;
+    {
+        std::istringstream in(pseudo);
+        std::string l;
+        while (std::getline(in, l))
+        {
+            if (!l.empty() && l.back() == '\r') l.pop_back();
+            lines.push_back(l);
+        }
+    }
+    // Only the body: between the signature's "{" and the closing "}".
+    size_t b = 0, e = lines.size();
+    while (b < lines.size() && lines[b] != "{") b++;
+    while (e > b + 1 && lines[e - 1] != "}") e--;
+    if (b == 0 || b >= lines.size() || e <= b + 1) return {};
+    // The arguments: the registers in the signature, in the x64 order.
+    static const char* const kArgRegs[4] = { "rcx", "rdx", "r8", "r9" };
+    bool isArg[4] = {}, written[4] = {};
+    for (int r = 0; r < 4; r++) isArg[r] = lines[b - 1].find(std::string("uint64_t ") + kArgRegs[r]) != std::string::npos;
+
+    std::vector<std::string> out;
+    for (size_t k = b + 1; k + 1 < e; k++)
+    {
+        std::string s = lines[k];
+        if (s.compare(0, 4, "    ") == 0) s.erase(0, 4);
+        const size_t ind = s.find_first_not_of(' ');
+        if (ind == std::string::npos) continue;
+        const std::string t = s.substr(ind);
+        // Register declarations: the hook has its own names.
+        if (ind == 0 && t.rfind("uint64_t ", 0) == 0 && t.back() == ';' && t.find(' ', 9) == std::string::npos) continue;
+        // An instruction the lifter kept as assembly.
+        if (t.rfind("/*", 0) == 0 && t.size() >= 4 && t.compare(t.size() - 2, 2, "*/") == 0) { omitted++; continue; }
+        // Stack frame bookkeeping and padding.
+        if (t.rfind("push(", 0) == 0 || t.find(" = pop();") != std::string::npos) continue;
+        if (t.rfind("rsp = ", 0) == 0 || t.rfind("esp = ", 0) == 0 || t == "rbp = rsp;" || t == "ebp = esp;") continue;
+        // "mov rax, rsp" opening the function: a frame base for saving registers, not the game's logic.
+        if (out.empty() && t.size() > 9 && t.compare(t.size() - 9, 9, " = rsp;") == 0 &&
+            t.find(' ') == t.size() - 9)
+            continue;
+        if (t == "__debugbreak();") continue;
+        out.push_back(s);
+    }
+
+    // Labels: L1, L2, ... in the order they first appear.
+    std::map<std::string, std::string> labels;
+    for (std::string& s : out)
+        for (size_t at = s.find("L_"); at != std::string::npos; at = s.find("L_", at + 1))
+        {
+            if (at > 0 && IsIdent(s[at - 1])) continue;
+            size_t j = at + 2;
+            while (j < s.size() && isxdigit((unsigned char)s[j])) j++;
+            if (j == at + 2 || (j < s.size() && IsIdent(s[j]))) continue;
+            const std::string old = s.substr(at, j - at);
+            auto it = labels.find(old);
+            if (it == labels.end()) it = labels.emplace(old, "L" + std::to_string(labels.size() + 1)).first;
+            s.replace(at, j - at, it->second);
+        }
+
+    for (std::string& s : out)
+    {
+        const size_t ind = s.find_first_not_of(' ');
+        if (s.size() > 2 && s.compare(s.size() - 2, 2, ":;") == 0) s.pop_back(); // "L1:;" -> "L1:"
+        DerefToMem(s);
+        PointerCalls(s);
+        StackSlots(s);
+        // Other uses of the stack pointer are the address of a slot.
+        for (size_t at = s.find("rsp + 0x"); at != std::string::npos; at = s.find("rsp + 0x", at + 1))
+        {
+            if (at > 0 && IsIdent(s[at - 1])) continue;
+            size_t j = at + 8;
+            while (j < s.size() && isxdigit((unsigned char)s[j])) j++;
+            if (j < s.size() && IsIdent(s[j])) continue;
+            s.replace(at, j - at, "&local_" + s.substr(at + 8, j - at - 8));
+        }
+        Addresses(s, where);
+        // An argument keeps its name until its register is given something else.
+        size_t assignAt = std::string::npos;
+        int assigned = -1;
+        for (int r = 0; r < 4; r++)
+        {
+            const std::string w = std::string(kArgRegs[r]) + " = ";
+            size_t at = s.find(w, ind);
+            if (at != std::string::npos && (at == ind || (at >= 2 && s.compare(at - 2, 2, ") ") == 0)) &&
+                (at == 0 || !IsIdent(s[at - 1])))
+            {
+                assignAt = at;
+                assigned = r;
+                break;
+            }
+        }
+        for (int r = 0; r < 4; r++)
+        {
+            if (!isArg[r] || written[r]) continue;
+            if (r == assigned)
+            {
+                // Only the right-hand side still reads the argument.
+                std::string lhs = s.substr(0, assignAt + std::string(kArgRegs[r]).size()), rhs = s.substr(lhs.size());
+                ReplaceWord(rhs, kArgRegs[r], "a" + std::to_string(r));
+                std::string head = lhs.substr(0, assignAt);
+                ReplaceWord(head, kArgRegs[r], "a" + std::to_string(r)); // e.g. a cmov's "if (rcx ...) "
+                s = head + kArgRegs[r] + rhs;
+            }
+            else ReplaceWord(s, kArgRegs[r], "a" + std::to_string(r));
+        }
+        if (assigned >= 0) written[assigned] = true;
+    }
+    // Blocks left empty by the above: "if (x) {" + "}" goes; "} else {" + "}" becomes "}".
+    // (The lifter puts "{" on its own line under if / while / do / else.)
+    for (bool again = true; again;)
+    {
+        again = false;
+        for (size_t i = 0; i + 2 < out.size() && !again; i++)
+        {
+            const size_t ia = out[i].find_first_not_of(' ');
+            const std::string head = out[i].substr(ia);
+            if (out[i + 1] != std::string(ia, ' ') + "{" || out[i + 2] != std::string(ia, ' ') + "}") continue;
+            if (head == "else")
+            {
+                out.erase(out.begin() + (long long)i, out.begin() + (long long)i + 3);
+                again = true;
+            }
+            else if (head.rfind("if (", 0) == 0 && head.back() == ')' &&
+                     !(i + 3 < out.size() && out[i + 3].compare(ia, std::string::npos, "else") == 0))
+            {
+                out.erase(out.begin() + (long long)i, out.begin() + (long long)i + 3);
+                again = true;
+            }
+        }
+    }
+    if (maxLines > 0 && (int)out.size() > maxLines)
+    {
+        const size_t more = out.size() - (size_t)maxLines;
+        out.resize((size_t)maxLines);
+        out.push_back("... " + std::to_string(more) + " more lines: Decompile function shows all of it");
+    }
+    return out;
+}
+
 // --- disassembly & patching -------------------------------------------------
 
 namespace

@@ -7,6 +7,7 @@
 #include "code/speedhack.h"
 #include "code/unitydump.h"
 #include "ui/hexview.h"
+#include "ui/glass.h"
 #include "code/patches.h"
 #include "scan/aobscan.h"
 #include "scan/pointerscan.h"
@@ -323,6 +324,11 @@ private:
     // The code editor every C++ / asm box uses: highlighted (Glass::CodeEditor) unless colouring is off.
     bool CodeBox(const char* id, std::string& text, const ImVec2& size, int lang, int markLine = 0,
                  bool scrollToMark = false);
+    Glass::CodeAssist m_codeAssist;        // C++ boxes: module names to complete, HOOK line hover
+    double m_codeAssistAt = -1;            // when its module names were last refreshed
+    std::string m_hoverLine, m_hoverTip;   // the last hovered line and its tooltip
+    double m_hoverAt = 0;
+    std::string CodeHoverTip(const std::string& line); // what a HOOK("...") / Original("...") line points at
     // Inside a window that needs a process: when there is none, draws the "No process" state (with an
     // Attach button), ends the window and returns true - the caller just returns.
     bool EndIfNoProcess(const char* icon, const char* hint);
@@ -336,12 +342,17 @@ private:
     char m_cppRunArgs[512] = "";      // params passed to OnRun
     bool m_cppInit = false;           // seeded the editor with the starter template yet?
     bool m_cppHighlight = true;       // colour the editor
+    // "Hook with C++ here": what the new HOOK is filled with (0 the function decompiled, 1 its arguments
+    // and watches, 2 a basic example, 3 nothing) and whether each hooked function gets its own tab.
+    int m_cppHookStyle = 0;
+    bool m_cppHookOwnTab = true;
     std::string CppStarter() const;   // the example shown in a fresh editor
     void CppLoadSource();             // load the saved editor contents once (or the starter)
     void DrawCppWatches(const CppHook& hook); // the build's Watch() values, if it set any
     // A ready-to-edit HOOK("expr") { ... } block for the instruction at `address`.
     std::string CppHookSnippet(uint64_t address, const std::string& expr) const;
     void CppInsertHook(uint64_t address, const std::string& expr); // append a snippet unless that HOOK exists
+    void CppHookInOwnTab(uint64_t address, const std::string& expr); // the same, in a tab of its own
     // Detours every HOOK("...") in `source` (reusing the ones in `owned`, adding new ones to it) and
     // returns them as build sites, in order. On failure nothing new stays installed.
     bool CppPrepareSites(const std::string& source, const char* kind, std::vector<uint64_t>& owned,
@@ -490,6 +501,11 @@ private:
     void TableRequestOpen();  // Open... with the "discard changes?" check
     void TableAddWatches(bool selectedOnly); // address list entries -> value entries
     bool TableSave(bool saveAs);
+    bool TableLoadPath(const std::wstring& path); // open a cheat table file (logs and returns false if it can't)
+    void TableRemember();                    // the attached game's table is now this one (m_gameTables)
+    void TableAutoLoad();                    // on attach: open the game's remembered table, if the setting is on
+    bool m_tableAutoLoad = true;             // Settings > General: open each game's table when attaching
+    std::map<std::string, std::string> m_gameTables; // lower-case exe name -> cheat table last used with it
     void TableAdd(CtKind kind, int nearId);
     // Memory View right-click: a ready-to-switch-on asm detour at `address` (AOB, cave, the stolen
     // instructions copied over, jump back) added to the table and opened in its editor.
@@ -503,6 +519,7 @@ private:
     CheatTable m_table;
     void TableCheckSignatures();                 // starts the check on a worker thread
     void DrawSignatureHealth();                  // header line + details popup
+    bool TableHealSignature(SigHealth& h);       // new signature at h's closest match, written into its script
     std::future<std::vector<SigHealth>> m_sigCheckJob;
     std::vector<SigHealth> m_sigHealth;          // last check (this session)
     uint32_t m_sigBuildNow = 0;                  // attached game's PE timestamp (0 = unknown)
@@ -568,6 +585,10 @@ private:
     int m_ptrMaxDepth = 4;
     bool m_ptrAllowNeg = false;
     char m_ptrNewTarget[64] = "";   // "rescan after restart" target
+    int m_ptrRescanBy = 0;          // 0: the value's new address, 1: the value it holds
+    ValueType m_ptrValueType = ValueType::Int32;
+    char m_ptrValue[64] = "";
+    void PointerRescan();           // keep the paths that still reach the address / value above
     std::string m_ptrStatus;
     std::vector<char> m_ptrSelected; // per-result selection flag (index-aligned to results)
     std::vector<int> m_ptrOrder;     // display order (sorted) into results

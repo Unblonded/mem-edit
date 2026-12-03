@@ -721,6 +721,23 @@ std::vector<SigHealth> CheckSignatures(const Process& proc, const std::vector<Sc
             auto hits = FindScriptAob(proc, sig, h.error);
             h.matches = hits.size();
             h.address = hits.empty() ? 0 : hits[0];
+            AobPattern p;
+            std::string perr;
+            if (hits.empty() && p.Parse(sig.pattern, perr))
+            {
+                // Broken, most likely by a game update: where is the code that comes closest now?
+                // In the script's module (or the game's own), code only - where the signature was made.
+                h.resultOffset = p.resultOffset;
+                AobScanOptions o;
+                o.executableOnly = true;
+                ModuleInfo m;
+                if (proc.FindModule(sig.module.empty() ? proc.Name() : sig.module, m))
+                {
+                    o.start = m.base;
+                    o.end = m.base + m.size;
+                }
+                h.closest = AobFindSimilar(proc, p, o, 3, 60);
+            }
             out.push_back(std::move(h));
         }
     return out;

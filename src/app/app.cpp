@@ -434,6 +434,7 @@ void App::Attach(DWORD pid)
     auto mods = m_proc.Modules();
     if (!mods.empty()) m_hex.GoTo(mods.front().base, false);
     m_regionsRefreshed = -100;
+    TableAutoLoad();
 }
 
 void App::Detach()
@@ -652,6 +653,12 @@ void App::RegisterSettings()
         else if (sscanf(line, "KeepUndo=%d", &v) == 1) app->m_scanner.SetKeepUndo(v != 0);
         else if (sscanf(line, "TempFile=%d", &v) == 1) app->m_scanner.SetUseTempFile(v != 0);
         else if (strncmp(line, "LastProcess=", 12) == 0) app->m_lastProcName = line + 12;
+        else if (strncmp(line, "GameTable=", 10) == 0)
+        {
+            // game.exe|C:\path\to\table.x90t ('|' can't be in either)
+            const char* bar = strchr(line + 10, '|');
+            if (bar && bar > line + 10 && bar[1]) app->m_gameTables[Lower(std::string(line + 10, bar))] = bar + 1;
+        }
         else if (strncmp(line, "CppTab=", 7) == 0)
         {
             // name|file - the file is a bare name inside the data folder
@@ -705,6 +712,7 @@ void App::RegisterSettings()
         out->appendf("TempFile=%d\n", app->m_scanner.UseTempFile() ? 1 : 0);
         out->appendf("PtrMaxOffset=%s\n", app->m_ptrMaxOffset);
         if (!app->m_lastProcName.empty()) out->appendf("LastProcess=%s\n", app->m_lastProcName.c_str());
+        for (const auto& [game, path] : app->m_gameTables) out->appendf("GameTable=%s|%s\n", game.c_str(), path.c_str());
         for (const auto& t : app->m_cppTabs) out->appendf("CppTab=%s|%s\n", t.name.c_str(), t.file.c_str());
         if (!app->m_cppTabs.empty()) out->appendf("CppTabActive=%d\n", app->m_cppActive);
         out->appendf("CppIncludeDirs=%s\nCppLibDirs=%s\nCppLibs=%s\n", app->m_cppIncludeDirs.c_str(),
@@ -747,6 +755,8 @@ std::vector<App::SavedSetting> App::SettingsTable()
         B("SigWholeProcess", m_sigOpts.wholeProcess), I("SigMaxBytes", m_sigOpts.maxBytes, 8, 512),
         // Editors
         B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex), B("CppOutputWindow", m_cppOutputOut),
+        I("CppHookStyle", m_cppHookStyle, 0, 3), B("CppHookOwnTab", m_cppHookOwnTab),
+        B("TableAutoLoad", m_tableAutoLoad),
         I("TablePanelHeight", m_tablePanelH, 0, 4000),
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
@@ -764,6 +774,12 @@ uint64_t App::SettingsHash()
     mix(m_scanner.UseTempFile());
     for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
     for (char c : m_lastProcName) mix((uint8_t)c);
+    for (const auto& [game, path] : m_gameTables)
+    {
+        for (char c : game) mix((uint8_t)c);
+        mix('|');
+        for (char c : path) mix((uint8_t)c);
+    }
     for (const auto& t : m_cppTabs)
     {
         for (char c : t.name) mix((uint8_t)c);
@@ -849,6 +865,9 @@ void App::DrawSettings()
         sliderInt("Wait before re-attaching", &m_reattachDelayMs, 0, 10000, "%d ms");
         hint("Time to let the game start before attaching. Too soon and few of its modules are loaded.");
         ImGui::EndDisabled();
+        ImGui::Checkbox("Open each game's cheat table when attaching", &m_tableAutoLoad);
+        hint("x90 remembers the cheat table you last opened or saved while attached to a game, and opens it\n"
+             "again the next time you attach to that game (not over a table with unsaved changes).");
         ImGui::Checkbox("Hide processes x90 can't open", &m_hideInaccessible);
         hint("In the Attach to process list.");
         ImGui::Checkbox("Memory Regions: committed only", &m_regionsCommittedOnly);
@@ -1021,6 +1040,19 @@ void App::DrawSettings()
         ImGui::TextDisabled("Libraries must be 64-bit and built with /MT (static CRT) or have no CRT dependency.");
         ImGui::SeparatorText("Editor");
         ImGui::Checkbox("Colour C++ Hooks source##set", &m_cppHighlight);
+        ImGui::SeparatorText("Hook with C++ here");
+        ImGui::SetNextItemWidth(Px(260));
+        ImGui::Combo("New hook code", &m_cppHookStyle,
+                     "The function, decompiled\0Its arguments and watches\0Basic example\0Empty HOOK\0");
+        ImGui::SetItemTooltip("What right-click > Detour this function > Hook with C++ here writes:\n"
+                              "  The function, decompiled - its arguments by name and what it does, tidied up,\n"
+                              "    as comments to copy from (only at a function's first instruction).\n"
+                              "  Its arguments and watches - the arguments by name and Watch()es on them.\n"
+                              "  Basic example - the instruction there and a commented ctx.Skip().\n"
+                              "  Empty HOOK - just HOOK(\"...\") { }.");
+        ImGui::Checkbox("Each hooked function gets its own tab", &m_cppHookOwnTab);
+        ImGui::SetItemTooltip("On: a new tab named after the function, so every hook builds and runs on its own.\n"
+                              "Off: the hook goes at the end of the tab that is open.");
         break;
     }
 
@@ -4236,8 +4268,9 @@ void App::OpenCppHooks(uint64_t entry)
     OpenWindow(m_showCppHook, kWinCppHook);
     if (!entry) return;
     const std::string expr = m_proc.Symbolize(entry);
+    if (m_cppHookOwnTab) CppHookInOwnTab(entry, expr);
+    else CppInsertHook(entry, expr);
     snprintf(m_cppEntry, sizeof(m_cppEntry), "%s", expr.c_str());
-    CppInsertHook(entry, expr);
 }
 
 std::string App::CppStarter() const
@@ -4337,6 +4370,10 @@ std::string App::CppHookSnippet(uint64_t address, const std::string& expr) const
 
     const std::string lit = "\"" + CEscape(expr) + "\"";
     const std::string insn = decoded ? FormatInsn(MakeFormatter(), ins, ops, address) : "?";
+    if (m_cppHookStyle == 3) return "HOOK(" + lit + ") {\n}\n";
+    if (m_cppHookStyle == 2)
+        return "// " + expr + ":  " + insn + "\nHOOK(" + lit + ") {\n    // Print(\"rcx = %llX\\n\", ctx.rcx);\n"
+               "    // ctx.Skip();\n}\n";
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> originals;
     for (const Detour& d : m_detours.All()) originals.push_back({ d.entry, d.original });
     FunctionShape fn;
@@ -4379,7 +4416,26 @@ std::string App::CppHookSnippet(uint64_t address, const std::string& expr) const
                 watches += "    Watch(\"" + n + "+" + off.substr(2) + "\", Mem<" + a.fields[f].type + ">(" + n + " + " + off + "));\n";
             }
         }
-        s += watches + "\n";
+        // The function itself, decompiled and tidied, to copy from.
+        std::string code, derr;
+        int omitted = 0;
+        const std::vector<std::string> body = m_cppHookStyle == 0 && DecompileFunction(m_proc, fn.begin, code, derr)
+                                                  ? TidyForHook(code, 60, omitted, [this](uint64_t v) {
+                                                        ModuleInfo m;
+                                                        if (!m_proc.ModuleFromAddress(v, m)) return std::string();
+                                                        return "Module(\"" + CEscape(m.name) + "\") + " + Hex(v - m.base);
+                                                    })
+                                                  : std::vector<std::string>{};
+        if (!body.empty())
+        {
+            s += "\n    // What the game's function does (decompiled; a0.. are the arguments above):\n";
+            for (const std::string& l : body) s += "    //   " + l + "\n";
+            if (omitted)
+                s += "    //   (" + std::to_string(omitted) + " instruction" + (omitted == 1 ? "" : "s") +
+                     " it couldn't turn into C left out: float / SSE and the like)\n";
+            s += "\n";
+        }
+        else s += watches + "\n";
         if (fn.ret == "void") s += "    // ctx.Return();\n";
         else
         {
@@ -4437,6 +4493,46 @@ void App::CppInsertHook(uint64_t address, const std::string& expr)
     m_cppSource += "\n" + CppHookSnippet(address, expr);
     m_cppSaveAt = ImGui::GetTime() + 0.5;
     m_cppLog += "[added HOOK(\"" + expr + "\") at the end of the code - edit it, then F5]\n";
+    m_cppScrollLog = true;
+}
+
+void App::CppHookInOwnTab(uint64_t address, const std::string& expr)
+{
+    CppEnsureTabs();
+    // Already hooked in some tab: show that one.
+    for (int i = 0; i < (int)m_cppTabs.size(); i++)
+    {
+        int line = 0;
+        CppWithTab(i, [&] {
+            CppLoadSource();
+            std::vector<CppHook::HookDecl> decls;
+            std::string err;
+            CppHook::ParseHooks(m_cppSource, decls, err);
+            for (const auto& d : decls)
+            {
+                uint64_t a = 0;
+                if (!line && (d.expr == expr || (EvaluateAddress(m_proc, d.expr, a) && a == address))) line = d.line;
+            }
+        });
+        if (!line) continue;
+        CppSwitchTab(i);
+        m_cppSelectTab = i;
+        m_cppLog += "[HOOK(\"" + expr + "\") is already in this tab, on line " + std::to_string(line) + "]\n";
+        m_cppScrollLog = true;
+        return;
+    }
+    // A short tab name: the symbol, or module+offset.
+    std::string name = expr;
+    if (name.size() > 32) name = name.substr(0, 31) + "~";
+    // The open tab is still the untouched example (nothing hooked, nothing built): use it.
+    CppLoadSource();
+    const bool fresh = m_cppHooked.empty() && m_cppAppliedSource.empty() && m_cppSource == CppStarter();
+    if (!fresh) CppNewTab(name);
+    else m_cppTabs[m_cppActive].name = name;
+    m_cppSource = "#include \"memhook.h\"\nusing namespace memhook;\n\n" + CppHookSnippet(address, expr);
+    m_cppErrorLine = 0;
+    m_cppSaveAt = ImGui::GetTime() + 0.5;
+    m_cppLog += "[new tab for HOOK(\"" + expr + "\") - edit it, then F5]\n";
     m_cppScrollLog = true;
 }
 
@@ -4659,11 +4755,69 @@ void App::CppApply()
 
 bool App::CodeBox(const char* id, std::string& text, const ImVec2& size, int lang, int markLine, bool scrollToMark)
 {
-    if (m_cppHighlight && m_mono) return Glass::CodeEditor(id, text, size, lang, m_mono, markLine, scrollToMark);
+    if (m_cppHighlight && m_mono)
+    {
+        if (lang != 0) return Glass::CodeEditor(id, text, size, lang, m_mono, markLine, scrollToMark);
+        // C++: the game's module names complete too, and hovering a HOOK("...") shows the code it hooks.
+        const double now = ImGui::GetTime();
+        if (now - m_codeAssistAt > 2.0)
+        {
+            m_codeAssistAt = now;
+            m_codeAssist.names.clear();
+            if (m_proc.IsOpen())
+                for (const ModuleInfo& m : m_proc.Modules()) m_codeAssist.names.push_back(m.name);
+            if (!m_codeAssist.hover) m_codeAssist.hover = [this](const std::string& line) { return CodeHoverTip(line); };
+        }
+        return Glass::CodeEditor(id, text, size, lang, m_mono, markLine, scrollToMark, &m_codeAssist);
+    }
     if (m_mono) ImGui::PushFont(m_mono);
     const bool changed = ImGui::InputTextMultiline(id, &text, size, ImGuiInputTextFlags_AllowTabInput);
     if (m_mono) ImGui::PopFont();
     return changed;
+}
+
+std::string App::CodeHoverTip(const std::string& line)
+{
+    // The same line a moment ago: reuse the answer (this runs every frame while hovering).
+    const double now = ImGui::GetTime();
+    if (line == m_hoverLine && now - m_hoverAt < 1.0) return m_hoverTip;
+    m_hoverLine = line;
+    m_hoverAt = now;
+    m_hoverTip.clear();
+    size_t at = std::string::npos;
+    for (const char* key : { "HOOK(\"", "Original(\"" })
+        if ((at = line.find(key)) != std::string::npos)
+        {
+            at += strlen(key);
+            break;
+        }
+    const size_t end = at == std::string::npos ? at : line.find('"', at);
+    if (end == std::string::npos) return m_hoverTip;
+    const std::string expr = line.substr(at, end - at);
+    if (!m_proc.IsOpen()) return m_hoverTip = expr + "\nAttach to a process to see the code there.";
+    uint64_t address = 0;
+    if (!EvaluateAddress(m_proc, expr, address))
+        return m_hoverTip = expr + "\nDoesn't resolve to an address in this process.";
+
+    uint8_t buf[96] = {};
+    const size_t got = m_proc.Read(address, buf, sizeof(buf));
+    if (const Detour* d = m_detours.Find(address)) // the game's bytes, not our jump
+        memcpy(buf, d->original.data(), std::min(d->original.size(), sizeof(buf)));
+    m_hoverTip = expr + "   " + ToHex(address) + (m_detours.Find(address) ? "   (hooked)" : "") + "\n";
+    ZydisDecoder dec = MakeDecoder(m_proc.Is64());
+    const ZydisFormatter fmt = MakeFormatter();
+    size_t off = 0;
+    for (int n = 0; n < 8 && off < got; n++)
+    {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, buf + off, got - off, &ins, ops))) break;
+        m_hoverTip += "\n  " + m_proc.Symbolize(address + off) + "   " + FormatInsn(fmt, ins, ops, address + off);
+        off += ins.length;
+        if (ins.meta.category == ZYDIS_CATEGORY_RET) break;
+    }
+    if (got == 0) m_hoverTip += "\n  (can't read memory there)";
+    return m_hoverTip;
 }
 
 bool App::EndIfNoProcess(const char* icon, const char* hint)
@@ -5098,9 +5252,13 @@ void App::DrawCppOutput()
             const char* e = m_cppLog.c_str() + lines[i].second;
             const std::string_view v(b, e - b);
             ImVec4 col = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-            if (v.find("error") != std::string_view::npos || v.find("[build failed]") != std::string_view::npos)
+            // Compiler / linker messages ("x.cpp(12): error C2065", "fatal error LNK1104") and our own
+            // failure notes are red; "[compiled OK, no errors ...]" is not an error.
+            if (v.find(": error") != std::string_view::npos || v.find("fatal error") != std::string_view::npos ||
+                v.find(" failed]") != std::string_view::npos)
                 col = kColErr;
-            else if (v.find("warning") != std::string_view::npos) col = kColChanged;
+            else if (v.find(": warning") != std::string_view::npos) col = kColChanged;
+            else if (v.rfind("[compiled OK", 0) == 0) col = kColOk;
             else if (!v.empty() && v[0] == '[') col = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
             ImGui::PushStyleColor(ImGuiCol_Text, col);
             ImGui::TextUnformatted(b, e);
@@ -5550,6 +5708,44 @@ void App::DrawPointerScanFrom(uint64_t target, const TraceHit& h)
                           (unsigned long long)(h.fieldOffset < 0 ? -h.fieldOffset : h.fieldOffset));
 }
 
+void App::PointerRescan()
+{
+    const size_t before = m_ptrScan.Results().size();
+    size_t left = 0;
+    if (m_ptrRescanBy == 0)
+    {
+        uint64_t nt = 0;
+        std::string err;
+        if (!EvaluateAddress(m_proc, m_ptrNewTarget, nt, &err))
+        {
+            m_ptrStatus = "Bad new address: " + err;
+            return;
+        }
+        left = m_ptrScan.Filter(m_proc, nt);
+        m_ptrStatus = std::to_string(left) + " of " + std::to_string(before) + " paths still reach " + ToHex(nt);
+    }
+    else
+    {
+        const ValueType t = m_ptrValueType;
+        const size_t size = ValueTypeSize(t);
+        const ParsedValue pv = ParseValue(t, m_ptrValue, false);
+        if (!IsNumeric(t) || !size || size > 8 || !pv.ok || pv.bytes.size() < size)
+        {
+            m_ptrStatus = std::string("Not a valid ") + ValueTypeName(t) + ": " + m_ptrValue;
+            return;
+        }
+        const double want = NumericAsDouble(t, pv.bytes.data());
+        left = m_ptrScan.FilterWhere(m_proc, [&](uint64_t a) {
+            uint8_t buf[8] = {};
+            if (!m_proc.ReadExact(a, buf, size)) return false;
+            if (IsFloat(t)) return std::fabs(NumericAsDouble(t, buf) - want) <= pv.floatTolerance;
+            return memcmp(buf, pv.bytes.data(), size) == 0;
+        });
+        m_ptrStatus = std::to_string(left) + " of " + std::to_string(before) + " paths end on " + m_ptrValue;
+    }
+    Log("Pointer scan: " + m_ptrStatus);
+}
+
 void App::DrawPointerScan()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(640), Px(460)), ImGuiCond_FirstUseEver);
@@ -5608,6 +5804,37 @@ void App::DrawPointerScan()
         }
     }
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button(ICON_OPEN " Load"))
+    {
+        std::wstring path;
+        std::string err;
+        if (PickFile(m_hwnd, false, L"Pointer paths (*.x90p)\0*.x90p\0All files\0*.*\0", L"x90p", path))
+        {
+            if (m_ptrScan.Load(path, err))
+            {
+                m_ptrSelected.clear(); // a different list: drop the old selection
+                m_ptrStatus = std::to_string(m_ptrScan.Results().size()) + " paths loaded";
+            }
+            else m_ptrStatus = "Could not load: " + err;
+        }
+    }
+    ImGui::SetItemTooltip("Open pointer paths saved earlier, to check which still work after a restart.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(m_ptrScan.Results().empty());
+    if (ImGui::Button(ICON_SAVE " Save"))
+    {
+        std::wstring path;
+        std::string err;
+        if (PickFile(m_hwnd, true, L"Pointer paths (*.x90p)\0*.x90p\0", L"x90p", path))
+            m_ptrStatus = m_ptrScan.Save(path, err) ? "Saved " + std::to_string(m_ptrScan.Results().size()) + " paths"
+                                                    : "Could not save: " + err;
+    }
+    ImGui::SetItemTooltip("Keep these paths in a file: after the game (or x90) restarts, Load them and\n"
+                          "Keep still-valid to see which ones survived.");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
     if (busy)
     {
         ImGui::SameLine();
@@ -5626,19 +5853,19 @@ void App::DrawPointerScan()
 
     // Keep the selection / display-order arrays in step with the current results.
     bool resultsChanged = false;
-    if (m_ptrSelected.size() != results.size())
-    {
+    auto syncToResults = [&] {
         m_ptrSelected.assign(results.size(), 0);
         m_ptrOrder.resize(results.size());
         for (int i = 0; i < (int)results.size(); i++) m_ptrOrder[i] = i;
         m_ptrAnchor = -1;
         resultsChanged = true;
-    }
+    };
+    if (m_ptrSelected.size() != results.size() || m_ptrOrder.size() != results.size()) syncToResults();
 
     auto addWatchFor = [&](const PointerChain& ch) {
         WatchEntry e;
         e.expression = ch.Expression();
-        e.type = ValueType::Int32;
+        e.type = m_ptrValueType;
         e.description = "Pointer";
         m_watches.push_back(std::move(e));
     };
@@ -5653,26 +5880,45 @@ void App::DrawPointerScan()
     ImGui::SameLine();
     ImGui::TextDisabled("from %llu pointers", (unsigned long long)m_ptrScan.PointerMapSize());
 
-    // Rescan after a restart: keep only paths that still resolve to a (new) target.
-    ImGui::SameLine(0, Px(20));
-    ImGui::SetNextItemWidth(Px(150));
-    ImGui::InputText("new target", m_ptrNewTarget, sizeof(m_ptrNewTarget));
+    // Rescan after a restart: keep only paths that still reach the value, by its new address or by what
+    // it holds (then nobody has to find the new address first).
+    ImGui::TextDisabled("After a restart, keep the paths that reach");
     ImGui::SameLine();
-    ImGui::BeginDisabled(results.empty() || !m_proc.IsOpen());
-    if (ImGui::Button("Filter to still-valid"))
+    ImGui::SetNextItemWidth(Px(120));
+    ImGui::Combo("##rescanby", &m_ptrRescanBy, "the address\0a value\0");
+    ImGui::SameLine();
+    if (m_ptrRescanBy == 0)
     {
-        uint64_t nt = 0;
-        std::string err;
-        if (!EvaluateAddress(m_proc, m_ptrNewTarget, nt, &err)) m_ptrStatus = "Bad new target: " + err;
-        else
+        ImGui::SetNextItemWidth(Px(170));
+        ImGui::InputTextWithHint("##newtarget", "new address", m_ptrNewTarget, sizeof(m_ptrNewTarget));
+    }
+    else
+    {
+        ImGui::SetNextItemWidth(Px(90));
+        if (ImGui::BeginCombo("##ptrvtype", ValueTypeName(m_ptrValueType)))
         {
-            size_t left = m_ptrScan.Filter(m_proc, nt);
-            m_ptrStatus = std::to_string(left) + " paths still resolve to the new target";
+            for (int t = (int)ValueType::Int8; t <= (int)ValueType::Double; t++)
+                if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_ptrValueType == t)) m_ptrValueType = (ValueType)t;
+            ImGui::EndCombo();
         }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(Px(110));
+        ImGui::InputTextWithHint("##ptrvalue", "value now", m_ptrValue, sizeof(m_ptrValue));
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(results.empty() || !m_proc.IsOpen() || busy);
+    if (ImGui::Button("Keep still-valid"))
+    {
+        PointerRescan();
+        syncToResults(); // fewer paths now: the table below must not use the old order this frame
     }
     ImGui::EndDisabled();
-    ImGui::SetItemTooltip("After the game restarts, attach again, find the value's new address, type it here,\n"
-                          "and keep only the paths that still reach it.");
+    ImGui::SetItemTooltip(m_ptrRescanBy == 0
+                              ? "After the game restarts, attach again, find the value's new address, type it here,\n"
+                                "and keep only the paths that still reach it."
+                              : "After the game restarts, attach again, type what the value is right now (e.g. your\n"
+                                "health), and keep only the paths that end on it. Change the value in the game and\n"
+                                "do it again to weed out the ones that matched by chance.");
 
     // Selection toolbar.
     int selN = selectedCount();
@@ -5788,7 +6034,7 @@ void App::DrawPointerScan()
                             e.kind = CtKind::Value;
                             e.name = c.module.empty() ? "Pointer" : c.module;
                             e.address = c.Expression();
-                            e.type = ValueType::Int32;
+                            e.type = m_ptrValueType;
                             m_table.entries.push_back(std::move(e));
                             m_table.dirty = true;
                         };
@@ -5797,7 +6043,7 @@ void App::DrawPointerScan()
                     }
                     if (ImGui::MenuItem(ICON_COPY "  Copy path")) ImGui::SetClipboardText(expr.c_str());
                     ImGui::Separator();
-                    DrawAddressTools(ch.resolved, ValueType::Int32, 4);
+                    if (ch.resolved) DrawAddressTools(ch.resolved, m_ptrValueType, (int)ValueTypeSize(m_ptrValueType));
                     ImGui::EndPopup();
                 }
 
@@ -5805,7 +6051,8 @@ void App::DrawPointerScan()
                 Syntax::Expression(expr.c_str());
 
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(ToHex(ch.resolved).c_str());
+                if (ch.resolved) ImGui::TextUnformatted(ToHex(ch.resolved).c_str());
+                else ImGui::TextDisabled("not checked yet"); // loaded from a file, before Keep still-valid
 
                 ImGui::PopID();
             }
@@ -5933,9 +6180,11 @@ void App::DrawAobNear()
             const AobPattern merged = AobWildcardDiffs(pat, m);
             if (fix)
             {
-                if (ImGui::MenuItem(ICON_FLASH "  Update the script with a new signature here"))
+                if (ImGui::MenuItem(ICON_FLASH "  Update the script with a new signature here", nullptr, false,
+                                    !m.shifted || pat.resultOffset == 0))
                 {
-                    const SigMakerResult sig = MakeSignature(m_proc, m.address, m_sigOpts);
+                    // The script's symbol is the pattern's '|' offset into the match, so the new one starts there.
+                    const SigMakerResult sig = MakeSignature(m_proc, m.address + pat.resultOffset, m_sigOpts);
                     if (sig.ok && sig.unique) updateScript(sig.pattern.ToIda());
                     else Log("Signature maker: " + (sig.error.empty() ? std::string("no unique signature here") : sig.error));
                 }

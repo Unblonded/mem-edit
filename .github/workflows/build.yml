@@ -28,7 +28,7 @@ jobs:
       # The project targets the VS 18 toolset (v145); hosted runners ship VS 2022, so build with v143.
       # Only the browser itself is built and shipped (not the TestTarget practice program).
       - name: Build (Release x64)
-        run: msbuild MemoryBrowser.sln /t:MemoryBrowser /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /v:minimal
+        run: msbuild x90.sln /t:x90 /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /v:minimal
 
       - name: Package
         shell: pwsh

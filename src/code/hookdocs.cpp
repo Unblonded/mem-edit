@@ -402,11 +402,28 @@ std::vector<HookDoc> Build()
         "HOOK, use it in OnRun.\n\n"
         "Every F5 loads a fresh DLL, so globals start over. The previous build's code is retired: the hooks "
         "switch to the new one at once and the old one stops writing to the Watch table.\n\n"
-        "To keep a value across builds, store it in game memory or recompute it (for example capture the "
-        "player pointer again on the next hit).",
+        "To keep a value across builds, use Keep<T>(\"name\") instead of a plain global.",
         "uint64_t g_player;   // set by the hook, used by OnRun\n"
         "HOOK(\"game.exe+4A2C0\") { g_player = ctx.rcx; }\n"
         "void OnRun(const char*) { Print(\"player at %p\\n\", (void*)g_player); }\n",
+        "");
+    Add(v, E, "Keep<T>(\"name\")", "keep persist survive rebuild hot reload state static counter save",
+        "template <class T> T& Keep(const char* name, const T& initial = T{});",
+        "A variable that keeps its value when you rebuild (F5 again).",
+        "The first call creates `name` with `initial`; every later call, in this build or any later one, gets "
+        "the same memory back, until the game exits. Hold the reference in a static so the lookup runs once "
+        "per build.\n\n"
+        "T must be plain data: numbers, structs of numbers, game addresses as uint64_t. Pointers into your own "
+        "code and std::string don't survive the old build being unloaded. A name is matched together with its "
+        "size, so changing a struct's layout starts it fresh. Each tab and each cheat-table script has its own "
+        "names.",
+        "HOOK(\"game.exe+4A2C0\") {\n"
+        "    static int& hits = Keep<int>(\"hits\");\n"
+        "    static uint64_t& player = Keep<uint64_t>(\"player\");\n"
+        "    hits++;\n"
+        "    player = ctx.rcx;   // still there after the next F5\n"
+        "    Watch(\"hits\", hits);\n"
+        "}\n",
         "");
 
     // ---------------------------------------------------------------- Recipes

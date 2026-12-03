@@ -29,7 +29,7 @@ if ($running) { Write-Warning "x90 is running from bin\${config}: close it first
 
 $target = if ($Clean) { 'Rebuild' } else { 'Build' }
 Write-Host "Building $config with $msbuild" -ForegroundColor Cyan
-& $msbuild (Join-Path $root 'MemoryBrowser.sln') "-t:$target" "-p:Configuration=$config" '-p:Platform=x64' -m -v:m -nologo
+& $msbuild (Join-Path $root 'x90.sln') "-t:$target" "-p:Configuration=$config" '-p:Platform=x64' -m -v:m -nologo
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Build failed ($LASTEXITCODE)" -ForegroundColor Red
     exit $LASTEXITCODE
