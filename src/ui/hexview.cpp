@@ -869,8 +869,8 @@ void HexView::DrawDisasm(Process& proc)
         if (ok)
             ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible, text, sizeof(text), a, nullptr);
 
-        std::string bytes = BytesToHex(buf, (size_t)len);
-        if (bytes.size() < 23) bytes.resize(23, ' '); // ~7 bytes wide, so the text column lines up
+        std::string hexText = BytesToHex(buf, (size_t)len);
+        if (hexText.size() < 23) hexText.resize(23, ' '); // ~7 bytes wide, so the text column lines up
 
         // Address and bytes in fixed-width columns, then the syntax-highlighted instruction.
         char head[128];
@@ -888,8 +888,8 @@ void HexView::DrawDisasm(Process& proc)
             ImVec2 p = ImGui::GetItemRectMin();
             dl->AddText(p, kColAddr, head);
             p.x += ImGui::CalcTextSize(head).x;
-            dl->AddText(p, IM_COL32(150, 150, 154, 255), bytes.c_str());
-            p.x += ImGui::CalcTextSize((bytes + "  ").c_str()).x;
+            dl->AddText(p, IM_COL32(150, 150, 154, 255), hexText.c_str());
+            p.x += ImGui::CalcTextSize((hexText + "  ").c_str()).x;
             if (ok) Syntax::DrawInstruction(dl, p, text);
             else dl->AddText(p, kColZero, "??");
         }

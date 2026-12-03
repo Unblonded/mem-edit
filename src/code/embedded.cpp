@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 #include "code/pattern.h"
+#include "core/target.h"
 
 // ---------------------------------------------------------------------------
 // EmbeddedDllPath — extract agent DLLs from resources
@@ -31,8 +32,7 @@ bool EmbeddedDllPath(int resourceId, const wchar_t* besideExe, const wchar_t* st
     const DWORD size = res ? SizeofResource(nullptr, res) : 0;
     if (!data || !size)
     {
-        std::wstring w(besideExe);
-        error = std::string(w.begin(), w.end()) + " is missing (not next to x90.exe and not embedded in it).";
+        error = WideToUtf8(besideExe) + " is missing (not next to x90.exe and not embedded in it).";
         return false;
     }
 

@@ -82,7 +82,7 @@ std::string BaseName(const std::wstring& path)
 {
     size_t s = path.find_last_of(L"\\/");
     std::wstring n = s == std::wstring::npos ? path : path.substr(s + 1);
-    return std::string(n.begin(), n.end());
+    return WideToUtf8(n.c_str());
 }
 } // namespace
 

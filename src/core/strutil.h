@@ -1,6 +1,8 @@
 #pragma once
 // Small string helpers shared across the app (one copy instead of one per file).
 #include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -36,6 +38,32 @@ inline std::string Trim(const std::string& s)
     if (a == std::string::npos) return {};
     size_t b = s.find_last_not_of(" \t\r\n");
     return s.substr(a, b - a + 1);
+}
+
+// A number typed by the user: decimal ("28") or hex with 0x ("0x1C"), optionally signed ("-5" is
+// stored as its 64-bit two's complement). A leading 0 is still decimal: "010" is 10, not octal 8.
+// False for anything else, including values that don't fit in 64 bits.
+inline bool ParseNumber(const char* s, uint64_t& out)
+{
+    std::string t = Trim(s ? s : "");
+    if (t.empty()) return false;
+    const bool neg = t[0] == '-';
+    if (neg || t[0] == '+') t.erase(0, 1);
+    int base = 10;
+    if (t.size() >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X'))
+    {
+        base = 16;
+        t.erase(0, 2);
+    }
+    // strtoull would also skip spaces and take its own sign: only digits may follow.
+    if (t.empty() || !isxdigit((unsigned char)t[0])) return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = strtoull(t.c_str(), &end, base);
+    if (*end || errno == ERANGE) return false;
+    if (neg && v > 0x8000000000000000ull) return false; // below INT64_MIN
+    out = neg ? (uint64_t)0 - v : (uint64_t)v;
+    return true;
 }
 
 inline std::string Lower(std::string s)

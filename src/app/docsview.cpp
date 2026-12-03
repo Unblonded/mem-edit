@@ -41,22 +41,6 @@ bool ParseHexBytes(const std::string& text, std::vector<uint8_t>& out)
     return true;
 }
 
-// "25", "-7", "0x1F" -> a 64-bit pattern.
-bool ParseNumber(const char* s, uint64_t& out)
-{
-    std::string t = Trim(s);
-    if (t.empty()) return false;
-    const bool neg = t[0] == '-';
-    if (neg) t.erase(0, 1);
-    int base = 10;
-    if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) { base = 16; t.erase(0, 2); }
-    char* end = nullptr;
-    const unsigned long long v = strtoull(t.c_str(), &end, base);
-    if (t.empty() || *end) return false;
-    out = neg ? (uint64_t)(-(int64_t)v) : v;
-    return true;
-}
-
 // C++ in a framed, tinted box sized to fit, coloured like the editor.
 void CodeBlock(const char* id, const std::string& code, ImFont* mono)
 {

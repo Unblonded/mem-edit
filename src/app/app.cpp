@@ -629,14 +629,6 @@ void App::DrainInjectResults()
 // ---------------------------------------------------------------------------
 // Settings: a [X90][Settings] section in config.ini, read and written with the window layout.
 
-static std::wstring Utf8ToWide(const std::string& s)
-{
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
-    return w;
-}
-
 void App::RegisterSettings()
 {
     ImGuiSettingsHandler h;
@@ -1357,7 +1349,7 @@ void App::DrawInjected()
         {
             InjectedDll& d = m_injected[i];
             const bool live = d.state == InjectedDll::Loaded;
-            const bool busy = d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading;
+            const bool rowBusy = d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading;
             ImGui::PushID(i);
             ImGui::TableNextRow();
 
@@ -1370,14 +1362,14 @@ void App::DrawInjected()
             ImGui::OpenPopupOnItemClick("##ctx", ImGuiPopupFlags_MouseButtonRight);
             ImGui::SameLine(0, 0);
             ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowMinY));
-            ImGui::PushStyleColor(ImGuiCol_Text, busy                                ? ImGui::GetStyleColorVec4(ImGuiCol_Text)
+            ImGui::PushStyleColor(ImGuiCol_Text, rowBusy                             ? ImGui::GetStyleColorVec4(ImGuiCol_Text)
                                                  : live                              ? kColOk
                                                  : d.state == InjectedDll::Failed    ? kColErr
                                                  : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::TextUnformatted(ICON_NEEDLE);
             ImGui::PopStyleColor();
             ImGui::SameLine(0, st.ItemInnerSpacing.x);
-            if (live || busy) ImGui::TextUnformatted(d.name.c_str());
+            if (live || rowBusy) ImGui::TextUnformatted(d.name.c_str());
             else ImGui::TextDisabled("%s", d.name.c_str());
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s%s%s%s", d.name.c_str(), d.folder.empty() ? "" : "\n", d.folder.c_str(),
@@ -1407,7 +1399,7 @@ void App::DrawInjected()
             if (!narrow)
             {
                 ImGui::TableNextColumn();
-                if (live || busy)
+                if (live || rowBusy)
                 {
                     ImGui::TextDisabled("%s", InjectMethodName(d.method));
                 }
@@ -1435,7 +1427,7 @@ void App::DrawInjected()
             }
 
             ImGui::TableNextColumn();
-            if (busy)
+            if (rowBusy)
             {
                 ImGui::BeginDisabled();
                 ImGui::SmallButton("...");
@@ -1473,7 +1465,7 @@ void App::DrawInjected()
                 if (!d.when.empty()) ImGui::TextDisabled("Last: %s", d.when.c_str());
                 if (!d.error.empty()) ImGui::TextColored(kColErr, "%s", d.error.c_str());
                 ImGui::Separator();
-                if (!busy)
+                if (!rowBusy)
                 {
                     if (live)
                     {
@@ -3810,22 +3802,6 @@ void App::DrawTraceWindows()
 }
 
 // ---------------------------------------------------------------------------
-
-// Parse a user-entered number: decimal, or hex with a 0x prefix; a leading - is allowed.
-static bool ParseNumber(const char* s, uint64_t& out)
-{
-    std::string t = s;
-    size_t a = t.find_first_not_of(" \t");
-    if (a == std::string::npos) return false;
-    size_t b = t.find_last_not_of(" \t");
-    t = t.substr(a, b - a + 1);
-    const char* p = t.c_str();
-    char* end = nullptr;
-    errno = 0;
-    if (t[0] == '-') out = (uint64_t)strtoll(p, &end, 0);
-    else out = strtoull(p, &end, 0);
-    return end && *end == '\0' && errno == 0;
-}
 
 // Parse space/comma separated hex byte pairs ("90 90", "DE,AD") into bytes.
 static bool ParseBytes(const char* s, std::vector<uint8_t>& out)
