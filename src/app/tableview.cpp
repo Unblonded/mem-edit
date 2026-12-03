@@ -261,6 +261,7 @@ void App::TablePoll()
             if (e.cpp->FinishApply(ok, log, thunks))
             {
                 if (!log.empty()) e.log += log;
+                e.errorLine = ok ? 0 : CppHook::FirstErrorLine(log);
                 if (ok)
                 {
                     for (size_t i = 0; i < e.hookEntries.size(); i++)
@@ -284,6 +285,20 @@ void App::TablePoll()
                     e.log += "[build failed]\n";
                     Log("Table: " + e.name + ": build failed");
                 }
+            }
+        }
+        else if (e.busy == 5)
+        {
+            bool ok = false;
+            std::string log;
+            std::vector<uint64_t> thunks;
+            if (e.cpp->FinishApply(ok, log, thunks))
+            {
+                if (!log.empty()) e.log += log;
+                e.errorLine = ok ? 0 : CppHook::FirstErrorLine(log);
+                e.log += ok ? "[compiled OK, no errors - switch it on to apply]\n" : "[compile failed]\n";
+                e.status = ok ? "" : "Compile failed - see the output below.";
+                e.busy = 0;
             }
         }
         else if (e.busy == 3 && !e.cpp->Running())
@@ -351,6 +366,7 @@ void App::TableOpenFile()
         t.fromFile = true;
     }
     m_table = std::move(t);
+    m_tableScriptWins.clear();
     TableSelectOnly(0);
     m_tableListing.clear();
     Log("Opened cheat table " + m_table.name);
@@ -548,6 +564,7 @@ void App::TableAdd(CtKind kind, int nearId)
     else m_table.entries.push_back(std::move(e));
     m_tableSel = m_table.nextId - 1;
     m_table.dirty = true;
+    if (kind == CtKind::Asm || kind == CtKind::Cpp) TableOpenScript(m_tableSel);
 }
 
 void App::TableAddDetourScript(uint64_t a)
@@ -652,6 +669,7 @@ void App::TableAddScript(const std::string& name, std::string script)
     m_tableSel = m_table.nextId - 1;
     m_table.dirty = true;
     OpenWindow(m_showTable, kWinTable);
+    TableOpenScript(m_tableSel);
 }
 
 void App::TableAddNopScript(uint64_t a)
@@ -910,7 +928,10 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
             else TableSelClick(e.id);
         }
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen())
-            TableStartRename(e.id);
+        {
+            if (e.kind == CtKind::Asm || e.kind == CtKind::Cpp) TableOpenScript(e.id);
+            else TableStartRename(e.id);
+        }
 
         // Drag to move; drop onto a group to put things in it, or between rows to reorder.
         if (!renaming && ImGui::BeginDragDropSource())
@@ -992,6 +1013,8 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
                     if (ImGui::MenuItem(KindName(k))) m_tableOp = { 4, e.id, k };
                 ImGui::EndMenu();
             }
+            if ((e.kind == CtKind::Asm || e.kind == CtKind::Cpp) && ImGui::MenuItem(ICON_CODE "  Edit script", "Double-click"))
+                TableOpenScript(e.id);
             if (ImGui::MenuItem(ICON_EDIT "  Rename", "F2")) TableStartRename(e.id);
             if (ImGui::MenuItem(ICON_COPY "  Duplicate", "Ctrl+D")) m_tableOp = { 3, e.id };
             if (ImGui::MenuItem(ICON_COPY "  Copy entry", "Ctrl+C")) TableCopySelected();
@@ -1658,6 +1681,86 @@ void App::TableEditor(CtEntry& e)
         }
     }
 
+    // The code itself lives in a pop-up editor window; here, a way to it.
+    const bool inWindow = std::find(m_tableScriptWins.begin(), m_tableScriptWins.end(), e.id) != m_tableScriptWins.end();
+    if (Glass::AccentButton(inWindow ? ICON_CODE "  Show editor" : ICON_CODE "  Open editor")) TableOpenScript(e.id);
+    ImGui::SetItemTooltip("Edit the script in its own window (double-click the entry does the same)");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(e.busy != 0 || !m_proc.IsOpen());
+    if (ImGui::Button(e.active ? ICON_STOP "  Switch off" : ICON_PLAY "  Switch on")) TableSetActive(e, !e.active);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    TableScriptBody(e, false); // toolbar and output only: the code is edited in the pop-up
+}
+
+void App::TableOpenScript(int id)
+{
+    CtEntry* e = FindEntry(m_table.entries, id);
+    if (!e || (e->kind != CtKind::Asm && e->kind != CtKind::Cpp)) return;
+    if (std::find(m_tableScriptWins.begin(), m_tableScriptWins.end(), id) == m_tableScriptWins.end())
+        m_tableScriptWins.push_back(id);
+    m_tableScriptFocus = id;
+}
+
+void App::DrawScriptEditors()
+{
+    for (size_t i = 0; i < m_tableScriptWins.size();)
+    {
+        const int id = m_tableScriptWins[i];
+        CtEntry* e = FindEntry(m_table.entries, id);
+        if (!e || (e->kind != CtKind::Asm && e->kind != CtKind::Cpp))
+        {
+            m_tableScriptWins.erase(m_tableScriptWins.begin() + i);
+            continue;
+        }
+        const std::string title = std::string(e->kind == CtKind::Asm ? ICON_CODE "  " : ICON_CODE "  C++: ") + e->name +
+                                  (m_table.dirty ? " *" : "") + "###ctscript" + std::to_string(id);
+        Glass::PrepareWindow(title.c_str());
+        ImGui::SetNextWindowSize(ImVec2(Px(760), Px(560)), ImGuiCond_FirstUseEver);
+        if (m_tableScriptFocus == id)
+        {
+            ImGui::SetNextWindowFocus();
+            ImGui::SetNextWindowCollapsed(false);
+            m_tableScriptFocus = 0;
+        }
+        bool open = true;
+        if (ImGui::Begin(title.c_str(), &open))
+        {
+            ImGui::PushID(id);
+            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+            {
+                if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) TableSave(false);
+                if (ImGui::IsKeyPressed(ImGuiKey_F5, false) && !e->busy && m_proc.IsOpen()) TableSetActive(*e, !e->active);
+            }
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Name");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(Px(260));
+            if (ImGui::InputText("##name", &e->name)) m_table.dirty = true;
+            ImGui::SameLine();
+            ImGui::BeginDisabled(e->busy != 0 || !m_proc.IsOpen());
+            if (Glass::AccentButton(e->active ? ICON_STOP "  Switch off" : ICON_PLAY "  Switch on")) TableSetActive(*e, !e->active);
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("F5. A C++ script is compiled when it's switched on (if the code changed).");
+            ImGui::SameLine();
+            if (ImGui::Button(ICON_SAVE "  Save table")) TableSave(false);
+            ImGui::SetItemTooltip("Ctrl+S");
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            if (e->busy) ImGui::TextColored(kColAccent, "Working...");
+            else if (e->active) ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  On");
+            else ImGui::TextDisabled("Off");
+            TableScriptBody(*e, true);
+            ImGui::PopID();
+        }
+        ImGui::End();
+        if (!open) m_tableScriptWins.erase(m_tableScriptWins.begin() + i);
+        else i++;
+    }
+}
+
+void App::TableScriptBody(CtEntry& e, bool window)
+{
     // Toolbar for the source.
     if (e.kind == CtKind::Asm)
     {
@@ -1674,15 +1777,52 @@ void App::TableEditor(CtEntry& e)
         }
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("Assemble without writing anything and show the bytes");
-        ImGui::SameLine();
-        ImGui::TextDisabled("aobscanmodule  alloc  define  label  name:  [ENABLE]/[DISABLE] optional");
+        if (window)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("aobscanmodule  alloc  define  label  name:  [ENABLE]/[DISABLE] optional");
+        }
     }
     else
     {
-        ImGui::TextDisabled(e.active ? "Switch it off to edit. Switching on rebuilds when the code changed."
-                                     : "Needs Visual Studio's C++ compiler. Print() output shows below.");
+        ImGui::BeginDisabled(e.busy != 0 || e.active);
+        if (ImGui::Button(e.busy == 5 ? ICON_CHECK "  Compiling..." : ICON_CHECK "  Compile"))
+        {
+            std::string err;
+            if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
+            if (!e.cpp->Available(err) || !e.cpp->StartCompile(e.script, err)) e.status = err;
+            else
+            {
+                e.busy = 5;
+                e.errorLine = 0;
+                e.status = "Compiling...";
+                e.log += "[compiling to check...]\n";
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Compile only, to check for errors: nothing changes in the game (F7).\n"
+                              "Switch it on to compile and apply.");
+        if (window && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+            ImGui::IsKeyPressed(ImGuiKey_F7, false) && !e.busy && !e.active)
+        {
+            std::string err;
+            if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
+            if (e.cpp->Available(err) && e.cpp->StartCompile(e.script, err))
+            {
+                e.busy = 5;
+                e.errorLine = 0;
+                e.status = "Compiling...";
+                e.log += "[compiling to check...]\n";
+            }
+        }
+        if (window)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled(e.active ? "Switch it off to edit. Switching on rebuilds when the code changed."
+                                         : "Needs Visual Studio's C++ compiler. Print() output shows below.");
+        }
         std::string whyNot;
-        if (!e.active && !m_cpp.Available(whyNot) && !CppHook::Searching())
+        if (!e.active && !m_cpp->Available(whyNot) && !CppHook::Searching())
         {
             ImGui::SameLine();
             ImGui::TextLinkOpenURL(ICON_WARNING " Not installed - download Build Tools", CppHook::kBuildToolsUrl);
@@ -1693,15 +1833,29 @@ void App::TableEditor(CtEntry& e)
     const bool showOut = (e.kind == CtKind::Asm && m_tableListingFor == e.id && !m_tableListing.empty()) ||
                          (e.kind == CtKind::Cpp && !e.log.empty());
     const float outH = showOut ? std::max(Px(90), ImGui::GetContentRegionAvail().y * 0.28f) : 0.0f;
+    if (window)
+    {
+        ImGui::BeginDisabled(e.kind == CtKind::Cpp && (e.active || e.busy));
+        // Fill the rest of the editor. A height of exactly 0 means ImGui's default (~8 lines), which left a
+        // short box and a big empty gap under it, so without the output pane use all the space.
+        const float srcH = showOut ? ImGui::GetContentRegionAvail().y - outH - ImGui::GetStyle().ItemSpacing.y
+                                   : ImGui::GetContentRegionAvail().y;
+        const int errLine = e.kind == CtKind::Cpp ? e.errorLine : 0;
+        bool changed;
+        if (m_mono && m_cppHighlight)
+            changed = Glass::CodeEditor("##src", e.script, ImVec2(-FLT_MIN, std::max(srcH, Px(80))),
+                                        e.kind == CtKind::Asm ? 1 : 0, m_mono, errLine);
+        else
+        {
+            if (m_mono) ImGui::PushFont(m_mono);
+            changed = ImGui::InputTextMultiline("##src", &e.script, ImVec2(-FLT_MIN, std::max(srcH, Px(80))),
+                                                ImGuiInputTextFlags_AllowTabInput);
+            if (m_mono) ImGui::PopFont();
+        }
+        if (changed) m_table.dirty = true;
+        ImGui::EndDisabled();
+    }
     if (m_mono) ImGui::PushFont(m_mono);
-    ImGui::BeginDisabled(e.kind == CtKind::Cpp && (e.active || e.busy));
-    // Fill the rest of the editor. A height of exactly 0 means ImGui's default (~8 lines), which left a
-    // short box and a big empty gap under it, so without the output pane use -FLT_MIN (all the space).
-    const float srcH = showOut ? -(outH + ImGui::GetStyle().ItemSpacing.y) : -FLT_MIN;
-    if (ImGui::InputTextMultiline("##src", &e.script, ImVec2(-FLT_MIN, srcH),
-                                  ImGuiInputTextFlags_AllowTabInput))
-        m_table.dirty = true;
-    ImGui::EndDisabled();
     if (showOut)
     {
         std::string& out = e.kind == CtKind::Asm ? m_tableListing : e.log;
@@ -1813,7 +1967,20 @@ void App::DrawTable()
     if (!sel && !batch) m_tableSel = 0;
     const bool bigEditor = sel && (sel->kind == CtKind::Asm || sel->kind == CtKind::Cpp);
     const float avail = ImGui::GetContentRegionAvail().y;
-    const float treeH = sel ? (bigEditor ? avail * 0.38f : avail - Px(150)) : batch ? avail - Px(130) : 0.0f;
+    // The panel under the tree: just tall enough for what it shows, or the height its splitter was dragged to.
+    const float splitH = Px(8);
+    float panelH = 0.f;
+    if (sel || batch)
+    {
+        const bool hasOut = sel && ((sel->kind == CtKind::Asm && m_tableListingFor == sel->id && !m_tableListing.empty()) ||
+                                    (sel->kind == CtKind::Cpp && !sel->log.empty()));
+        const float row = ImGui::GetFrameHeightWithSpacing();
+        float fit = batch ? Px(130) : bigEditor ? row * 3 + (hasOut ? Px(110) : 0.f) : row * 3;
+        if (sel && sel->kind == CtKind::Value) fit = row * 3 + Px(4);
+        panelH = m_tablePanelH > 0 ? Px((float)m_tablePanelH) : fit;
+        panelH = ImClamp(panelH, row, ImMax(row, avail - Px(140)));
+    }
+    const float treeH = (sel || batch) ? avail - panelH - splitH - ImGui::GetStyle().ItemSpacing.y * 2 : 0.0f;
     if (m_table.entries.empty())
     {
         Glass::EmptyState(ICON_PIN, "Empty table",
@@ -1914,16 +2081,30 @@ void App::DrawTable()
         TableMoveEntries(m_tableMove.ids, m_tableMove.target, m_tableMove.mode);
         m_tableMove = {};
     }
+    if (sel || batch)
+    {
+        // Splitter: drag to resize the panel, double-click to fit it to its contents again.
+        ImGui::InvisibleButton("##ctsplit", ImVec2(-FLT_MIN, splitH));
+        const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        if (ImGui::IsItemActive() && ImGui::GetIO().MouseDelta.y != 0.f)
+            m_tablePanelH = ImMax(1, (int)((panelH - ImGui::GetIO().MouseDelta.y) / Px(1.f)));
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) m_tablePanelH = 0;
+        ImGui::SetItemTooltip("Drag to resize, double-click to fit");
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        const float y = (a.y + b.y) * 0.5f;
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(a.x, y), ImVec2(b.x, y),
+                                            ImGui::GetColorU32(hot ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator),
+                                            hot ? Px(2) : 1.f);
+    }
     if (sel)
     {
-        ImGui::Separator();
         ImGui::BeginChild("##editor", ImVec2(0, 0));
         TableEditor(*sel);
         ImGui::EndChild();
     }
     else if (batch)
     {
-        ImGui::Separator();
         ImGui::BeginChild("##batch", ImVec2(0, 0));
         TableBatchPanel();
         ImGui::EndChild();
@@ -1987,6 +2168,7 @@ void App::DrawTable()
     {
         TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
         m_table = CheatTable{};
+        m_tableScriptWins.clear();
         if (m_proc.IsOpen()) m_table.game = m_proc.Name();
         TableSelectOnly(0);
         m_tableConfirm = 0;
@@ -2028,4 +2210,38 @@ void App::DrawTable()
         ImGui::EndPopup();
     }
     ImGui::End();
+}
+
+void App::RequestQuit()
+{
+    if (m_table.dirty) m_quitAsk = true;
+    else m_quit = true;
+}
+
+void App::DrawQuitPrompt()
+{
+    if (m_quitAsk)
+    {
+        ImGui::OpenPopup("Unsaved cheat table");
+        m_quitAsk = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Unsaved cheat table", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::Text(ICON_WARNING "  \"%s\" has unsaved changes.", m_table.name.c_str());
+    ImGui::TextDisabled("Save them before x90 closes?");
+    ImGui::Spacing();
+    if (Glass::AccentButton(ICON_SAVE "  Save and exit"))
+    {
+        if (TableSave(false)) m_quit = true; // a cancelled Save As keeps x90 open
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Exit without saving"))
+    {
+        m_quit = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }

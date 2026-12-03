@@ -456,7 +456,14 @@ void App::Detach()
     m_tracer.Shutdown();
     m_veh.Shutdown();
     m_codeFilter.Stop();
-    m_cpp.Detach();
+    for (int i = 0; i < (int)m_cppTabs.size(); i++)
+        CppWithTab(i, [&] {
+            m_cpp->Detach();
+            m_cppHooked.clear();
+            m_cppAppliedSites.clear();
+            m_cppRunPending = false;
+        });
+    m_cpp->Detach();
     m_cppHooked.clear();
     m_cppAppliedSites.clear();
     m_graphs.clear();
@@ -658,6 +665,25 @@ void App::RegisterSettings()
         else if (sscanf(line, "KeepUndo=%d", &v) == 1) app->m_scanner.SetKeepUndo(v != 0);
         else if (sscanf(line, "TempFile=%d", &v) == 1) app->m_scanner.SetUseTempFile(v != 0);
         else if (strncmp(line, "LastProcess=", 12) == 0) app->m_lastProcName = line + 12;
+        else if (strncmp(line, "CppTab=", 7) == 0)
+        {
+            // name|file - the file is a bare name inside the data folder
+            const char* bar = strrchr(line + 7, '|');
+            if (bar && bar[1] && !strpbrk(bar + 1, "\\/:") && !strstr(bar + 1, ".."))
+            {
+                CppTab t;
+                t.name.assign(line + 7, bar - (line + 7));
+                t.file = bar + 1;
+                t.uid = app->m_cppNextUid++;
+                bool dup = false;
+                for (const auto& o : app->m_cppTabs) dup |= _stricmp(o.file.c_str(), t.file.c_str()) == 0;
+                if (!dup) app->m_cppTabs.push_back(std::move(t));
+            }
+        }
+        else if (sscanf(line, "CppTabActive=%d", &v) == 1) app->m_cppActive = app->m_cppCur = v;
+        else if (strncmp(line, "CppIncludeDirs=", 15) == 0) app->m_cppIncludeDirs = line + 15;
+        else if (strncmp(line, "CppLibDirs=", 11) == 0) app->m_cppLibDirs = line + 11;
+        else if (strncmp(line, "CppLibs=", 8) == 0) app->m_cppLibs = line + 8;
         else if (strncmp(line, "PtrMaxOffset=", 13) == 0)
             snprintf(app->m_ptrMaxOffset, sizeof(app->m_ptrMaxOffset), "%s", line + 13);
         else if (const char* eq = strchr(line, '='))
@@ -692,6 +718,10 @@ void App::RegisterSettings()
         out->appendf("TempFile=%d\n", app->m_scanner.UseTempFile() ? 1 : 0);
         out->appendf("PtrMaxOffset=%s\n", app->m_ptrMaxOffset);
         if (!app->m_lastProcName.empty()) out->appendf("LastProcess=%s\n", app->m_lastProcName.c_str());
+        for (const auto& t : app->m_cppTabs) out->appendf("CppTab=%s|%s\n", t.name.c_str(), t.file.c_str());
+        if (!app->m_cppTabs.empty()) out->appendf("CppTabActive=%d\n", app->m_cppActive);
+        out->appendf("CppIncludeDirs=%s\nCppLibDirs=%s\nCppLibs=%s\n", app->m_cppIncludeDirs.c_str(),
+                     app->m_cppLibDirs.c_str(), app->m_cppLibs.c_str());
         for (const SavedSetting& s : const_cast<App*>(app)->SettingsTable())
             out->appendf("%s=%d\n", s.key, s.b ? (*s.b ? 1 : 0) : *s.i);
         out->append("\n");
@@ -729,7 +759,8 @@ std::vector<App::SavedSetting> App::SettingsTable()
         B("SigWildcardRelative", m_sigOpts.wildcardRelative), B("SigWildcardWide", m_sigOpts.wildcardWide),
         B("SigWholeProcess", m_sigOpts.wholeProcess), I("SigMaxBytes", m_sigOpts.maxBytes, 8, 512),
         // Editors
-        B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex),
+        B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex), B("CppOutputWindow", m_cppOutputOut),
+        I("TablePanelHeight", m_tablePanelH, 0, 4000),
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
         I("UiZoom", m_uiZoom, 75, 150), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
@@ -746,6 +777,18 @@ uint64_t App::SettingsHash()
     mix(m_scanner.UseTempFile());
     for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
     for (char c : m_lastProcName) mix((uint8_t)c);
+    for (const auto& t : m_cppTabs)
+    {
+        for (char c : t.name) mix((uint8_t)c);
+        mix('|');
+        for (char c : t.file) mix((uint8_t)c);
+    }
+    mix((uint64_t)m_cppActive);
+    for (const std::string* s : { &m_cppIncludeDirs, &m_cppLibDirs, &m_cppLibs })
+    {
+        for (char c : *s) mix((uint8_t)c);
+        mix(';');
+    }
     return h;
 }
 
@@ -778,7 +821,8 @@ void App::DrawSettings()
     static const char* const kPages[] = { ICON_SETTINGS "  General",  ICON_EYE "  Appearance",
                                           ICON_CHIP "  Memory View",  ICON_SEARCH "  Scanner",
                                           ICON_PULSE "  Debugger",    ICON_NEEDLE "  Injection",
-                                          ICON_LINK "  Pointers & AOB", ICON_SAVE "  Files" };
+                                          ICON_LINK "  Pointers & AOB", ICON_CODE "  C++ Hooks",
+                                          ICON_SAVE "  Files" };
     const int pageCount = (int)IM_ARRAYSIZE(kPages);
 
     // Page list: as wide as its longest entry, within reason.
@@ -956,7 +1000,44 @@ void App::DrawSettings()
         sliderInt("Max bytes", &m_sigOpts.maxBytes, 8, 512, "%d");
         break;
 
-    case 7: // Files
+    case 7: // C++ Hooks
+    {
+        auto folderButton = [&](const char* id, const wchar_t* sub) {
+            ImGui::PushID(id);
+            if (ImGui::SmallButton(ICON_OPEN "  Open"))
+            {
+                const std::wstring dir = DataDir() + sub;
+                CreateDirectoryW(dir.c_str(), nullptr);
+                ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            ImGui::PopID();
+        };
+        ImGui::SeparatorText("Headers");
+        note("#include <Windows.h> and the rest of the Windows SDK and C++ standard library just work.\n"
+             "Your own headers: drop them in the x90 include folder, or list their folders below.");
+        ImGui::TextUnformatted(ICON_LAYERS "  %APPDATA%\\x90\\include");
+        ImGui::SameLine();
+        folderButton("inc", L"\\include");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputTextWithHint("##cppinc", "More include folders, ';'-separated  (C:\\libs\\imgui; D:\\sdk\\include)",
+                                 &m_cppIncludeDirs);
+        ImGui::SeparatorText("Libraries");
+        note("Always linked: user32 gdi32 advapi32 shell32 ole32 oleaut32 uuid winmm ws2_32 psapi shlwapi version.\n"
+             "#pragma comment(lib, \"name.lib\") in the code also works.");
+        ImGui::TextUnformatted(ICON_LAYERS "  %APPDATA%\\x90\\lib");
+        ImGui::SameLine();
+        folderButton("lib", L"\\lib");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputTextWithHint("##cpplibdirs", "More library folders, ';'-separated", &m_cppLibDirs);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputTextWithHint("##cpplibs", "Extra libraries to link  (d3d11.lib dxgi.lib mylib)", &m_cppLibs);
+        ImGui::TextDisabled("Libraries must be 64-bit and built with /MT (static CRT) or have no CRT dependency.");
+        ImGui::SeparatorText("Editor");
+        ImGui::Checkbox("Colour C++ Hooks source##set", &m_cppHighlight);
+        break;
+    }
+
+    case 8: // Files
     {
         ImGui::SeparatorText("Where x90 keeps its files");
         const std::string dir = WideToUtf8(DataDir().c_str());
@@ -967,7 +1048,7 @@ void App::DrawSettings()
         if (ImGui::Button(ICON_COPY "  Copy path")) ImGui::SetClipboardText(dir.c_str());
         ImGui::Spacing();
         note("config.ini - layout and these settings\nhotkeys.txt - hotkeys\nstructs.txt - structures\n"
-             "hooks.cpp - the C++ Hooks source");
+             "hooks.cpp, hooks-2.cpp, ... - the C++ Hooks tabs\ninclude, lib - your headers and libraries for C++ Hooks");
         break;
     }
     }
@@ -1651,8 +1732,9 @@ void App::Frame()
     if (m_showCalc) DrawCalculator();
     if (m_showOpcodes) DrawOpcodes();
     if (m_showHookGuide) DrawHookGuide();
-    CppPoll();
+    CppPollAll();
     if (m_showCppHook) DrawCppHooks();
+    if (m_showCppHook && m_cppOutputOut) DrawCppOutputWindow();
     if (m_showStructs) DrawStructures();
     if (m_showGraph) DrawGraph();
     if (m_showSpeed) DrawSpeedhack();
@@ -1662,6 +1744,8 @@ void App::Frame()
     if (m_showHotkeys) DrawHotkeys();
     TablePoll();
     if (m_showTable) DrawTable();
+    DrawScriptEditors();
+    DrawQuitPrompt();
     if (m_showPtrScan) DrawPointerScan();
     if (m_showAob) DrawAobScan();
     DrawTraceWindows();
@@ -1740,7 +1824,7 @@ void App::DrawMenuBar()
         ImGui::Separator();
         DrawSettingsMenu();
         ImGui::Separator();
-        if (ImGui::MenuItem("Exit", "Alt+F4")) m_quit = true;
+        if (ImGui::MenuItem("Exit", "Alt+F4")) RequestQuit();
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Process", m_proc.IsOpen()))
@@ -1871,7 +1955,7 @@ void App::DrawMenuBar()
     };
     if (captionButton(0, ICON_WIN_MIN, "##capmin", false)) ShowWindow(hwnd, SW_MINIMIZE);
     captionButton(1, IsZoomed(hwnd) ? ICON_WIN_RESTORE : ICON_WIN_MAX, nullptr, false);
-    if (captionButton(2, ICON_WIN_CLOSE, "##capclose", true)) m_quit = true;
+    if (captionButton(2, ICON_WIN_CLOSE, "##capclose", true)) RequestQuit();
 
     // Quick attach pill left of the window buttons, with a status light that pulses while attached.
     const char* label = m_proc.IsOpen() ? m_proc.Name().c_str() : "No process";
@@ -4491,7 +4575,7 @@ bool App::CppPrepareSites(const std::string& source, const char* kind, std::vect
 
 namespace
 {
-// The editor's contents are kept here between sessions (next to the layout .ini, in %APPDATA%\x90).
+// The first tab's code is kept here between sessions (next to the layout .ini, in %APPDATA%\x90).
 const std::wstring& CppSourceFile()
 {
     static const std::wstring path = DataPath(L"hooks.cpp", L"x90_hooks.cpp");
@@ -4499,10 +4583,134 @@ const std::wstring& CppSourceFile()
 }
 }
 
+std::wstring App::CppTabPath(const CppTab& t) const
+{
+    if (_stricmp(t.file.c_str(), "hooks.cpp") == 0) return CppSourceFile();
+    return DataDir() + L"\\" + Utf8ToWide(t.file.c_str());
+}
+
+void App::CppSwap(CppTab& t)
+{
+    using std::swap;
+    swap(m_cpp, t.hook);
+    swap(m_cppEntry, t.entry);
+    swap(m_cppHooked, t.hooked);
+    swap(m_cppAppliedSites, t.appliedSites);
+    swap(m_cppBuildSites, t.buildSites);
+    swap(m_cppAppliedSource, t.appliedSource);
+    swap(m_cppBuildSource, t.buildSource);
+    swap(m_cppSource, t.source);
+    swap(m_cppLog, t.log);
+    swap(m_cppErrorLine, t.errorLine);
+    swap(m_cppScrollToError, t.scrollToError);
+    swap(m_cppScrollLog, t.scrollLog);
+    swap(m_cppRunPending, t.runPending);
+    swap(m_cppInit, t.init);
+    swap(m_cppSaveAt, t.saveAt);
+    swap(m_cppRunArgs, t.runArgs);
+}
+
+void App::CppWithTab(int i, const std::function<void()>& fn)
+{
+    if (i == m_cppCur || i < 0 || i >= (int)m_cppTabs.size())
+    {
+        if (i == m_cppCur) fn();
+        return;
+    }
+    const int was = m_cppCur;
+    CppSwap(m_cppTabs[i]);
+    m_cppCur = i;
+    fn();
+    CppSwap(m_cppTabs[i]);
+    m_cppCur = was;
+}
+
+void App::CppEnsureTabs()
+{
+    if (m_cppTabs.empty())
+    {
+        CppTab t;
+        t.name = "Hooks";
+        t.file = "hooks.cpp";
+        t.uid = m_cppNextUid++;
+        m_cppTabs.push_back(std::move(t));
+    }
+    if (m_cppActive < 0 || m_cppActive >= (int)m_cppTabs.size()) m_cppActive = m_cppCur = 0;
+    // The m_cpp* members hold the active tab; every other tab owns its hook (its own DLL channel).
+    for (int i = 0; i < (int)m_cppTabs.size(); i++)
+        if (i != m_cppActive && !m_cppTabs[i].hook) m_cppTabs[i].hook = std::make_unique<CppHook>(m_cppNextChannel++);
+}
+
+void App::CppSwitchTab(int i)
+{
+    if (i == m_cppActive || i < 0 || i >= (int)m_cppTabs.size()) return;
+    CppSwap(m_cppTabs[m_cppActive]); // active state back into its slot
+    CppSwap(m_cppTabs[i]);           // and the new one's out of it
+    m_cppActive = m_cppCur = i;
+    CppLoadSource();
+}
+
+int App::CppNewTab(const std::string& name)
+{
+    // A file no other tab uses and that isn't on disk already.
+    std::string file;
+    for (int n = 2;; n++)
+    {
+        file = "hooks-" + std::to_string(n) + ".cpp";
+        bool used = false;
+        for (const auto& t : m_cppTabs) used |= _stricmp(t.file.c_str(), file.c_str()) == 0;
+        if (used) continue;
+        CppTab probe;
+        probe.file = file;
+        if (GetFileAttributesW(CppTabPath(probe).c_str()) == INVALID_FILE_ATTRIBUTES) break;
+    }
+    CppTab t;
+    t.name = name;
+    t.file = file;
+    t.uid = m_cppNextUid++;
+    t.hook = std::make_unique<CppHook>(m_cppNextChannel++);
+    m_cppTabs.push_back(std::move(t));
+    const int i = (int)m_cppTabs.size() - 1;
+    CppSwitchTab(i);
+    m_cppSelectTab = i;
+    return i;
+}
+
+void App::CppCloseTab(int i)
+{
+    if (m_cppTabs.size() < 2 || i < 0 || i >= (int)m_cppTabs.size()) return;
+    const std::wstring path = CppTabPath(m_cppTabs[i]);
+    // Unhook what it hooked and unload its DLL.
+    CppWithTab(i, [&] {
+        for (uint64_t a : m_cppHooked)
+            if (m_proc.IsOpen() && m_detours.Find(a)) m_detours.Remove(m_proc, a);
+        m_cppHooked.clear();
+        m_cpp->Detach();
+        m_cppSaveAt = 0;
+    });
+    if (i == m_cppActive) CppSwitchTab(i + 1 < (int)m_cppTabs.size() ? i + 1 : i - 1);
+    // The closed tab's slot holds its (now detached) state either way; drop it.
+    m_cppTabs.erase(m_cppTabs.begin() + i);
+    if (m_cppActive > i) m_cppActive--;
+    m_cppCur = m_cppActive;
+    DeleteFileW(path.c_str());
+    m_cppSelectTab = m_cppActive;
+}
+
+void App::CppPollAll()
+{
+    CppEnsureTabs();
+    const CppHook::BuildOptions bo = CppHook::GetBuildOptions();
+    if (bo.includeDirs != m_cppIncludeDirs || bo.libDirs != m_cppLibDirs || bo.libs != m_cppLibs)
+        CppHook::SetBuildOptions({ m_cppIncludeDirs, m_cppLibDirs, m_cppLibs });
+    for (int i = 0; i < (int)m_cppTabs.size(); i++) CppWithTab(i, [&] { CppPoll(); });
+}
+
 void App::CppLoadSource()
 {
     if (m_cppInit) return;
-    std::ifstream f(CppSourceFile(), std::ios::binary);
+    CppEnsureTabs();
+    std::ifstream f(CppTabPath(m_cppTabs[m_cppCur]), std::ios::binary);
     if (f) m_cppSource.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     if (m_cppSource.empty()) m_cppSource = CppStarter();
     m_cppInit = true;
@@ -4510,19 +4718,20 @@ void App::CppLoadSource()
 
 void App::CppSaveSource()
 {
-    std::ofstream f(CppSourceFile(), std::ios::binary | std::ios::trunc);
+    CppEnsureTabs();
+    std::ofstream f(CppTabPath(m_cppTabs[m_cppCur]), std::ios::binary | std::ios::trunc);
     if (f) f.write(m_cppSource.data(), (std::streamsize)m_cppSource.size());
     m_cppSaveAt = 0;
 }
 
 void App::CppApply()
 {
-    if (m_cpp.Busy() || !m_proc.IsOpen()) return;
+    if (m_cpp->Busy() || !m_proc.IsOpen()) return;
     CppSaveSource();
     std::vector<CppHook::Site> sites;
     std::string err;
     if (!CppPrepareSites(m_cppSource, "C++ hook", m_cppHooked, sites, err) ||
-        !m_cpp.StartApply(m_proc, sites, m_cppSource, err))
+        !m_cpp->StartApply(m_proc, sites, m_cppSource, err))
     {
         m_cppErrorLine = err.rfind("line ", 0) == 0 ? atoi(err.c_str() + 5) : 0;
         m_cppScrollToError = m_cppErrorLine > 0;
@@ -4535,10 +4744,26 @@ void App::CppApply()
     m_cppErrorLine = 0;
 }
 
+void App::CppCompile()
+{
+    if (m_cpp->Busy()) return;
+    CppSaveSource();
+    std::string err;
+    if (!m_cpp->StartCompile(m_cppSource, err))
+    {
+        m_cppLog += "[" + err + "]\n";
+        m_cppScrollLog = true;
+        return;
+    }
+    m_cppErrorLine = 0;
+    m_cppLog += "[compiling to check...]\n";
+    m_cppScrollLog = true;
+}
+
 void App::CppRun()
 {
     std::string err;
-    if (m_cpp.StartRun(m_cppRunArgs, err)) m_cppRunPending = true;
+    if (m_cpp->StartRun(m_cppRunArgs, err)) m_cppRunPending = true;
     else
     {
         m_cppLog += "[" + err + "]\n";
@@ -4551,10 +4776,18 @@ void App::CppPoll()
     bool ok = false;
     std::string log;
     std::vector<uint64_t> thunks;
-    if (m_cpp.FinishApply(ok, log, thunks))
+    if (m_cpp->FinishApply(ok, log, thunks))
     {
-        if (ok)
+        if (m_cpp->CheckOnly())
         {
+            m_cppErrorLine = ok ? 0 : CppHook::FirstErrorLine(log);
+            m_cppScrollToError = m_cppErrorLine > 0;
+            if (!log.empty()) m_cppLog += log;
+            m_cppLog += ok ? "[compiled OK, no errors - F5 to apply it]\n" : "[compile failed]\n";
+        }
+        else if (ok)
+        {
+            m_cppErrorLine = 0;
             // Point each HOOK's detour at its new thunk.
             int armed = 0;
             for (size_t i = 0; i < m_cppBuildSites.size(); i++)
@@ -4577,10 +4810,10 @@ void App::CppPoll()
             m_cppAppliedSites = m_cppBuildSites;
             m_cppAppliedSource = m_cppBuildSource;
             if (!log.empty()) m_cppLog += log; // warnings
-            m_cppLog += "[build " + std::to_string(m_cpp.LoadGen()) + " is live" +
+            m_cppLog += "[build " + std::to_string(m_cpp->LoadGen()) + " is live" +
                         (armed ? ", " + std::to_string(armed) + (armed == 1 ? " HOOK active" : " HOOKs active") : std::string()) +
                         "]\n";
-            Log("C++ hook build " + std::to_string(m_cpp.LoadGen()) + " applied.");
+            Log("C++ hook build " + std::to_string(m_cpp->LoadGen()) + " applied.");
         }
         else
         {
@@ -4591,13 +4824,13 @@ void App::CppPoll()
         }
         m_cppScrollLog = true;
     }
-    if (m_cpp.Attached())
+    if (m_cpp->Attached())
     {
         const size_t before = m_cppLog.size();
-        m_cpp.DrainOutput(m_cppLog);
+        m_cpp->DrainOutput(m_cppLog);
         if (m_cppLog.size() != before) m_cppScrollLog = true;
     }
-    if (m_cppRunPending && !m_cpp.Running()) m_cppRunPending = false;
+    if (m_cppRunPending && !m_cpp->Running()) m_cppRunPending = false;
     // Keep the output bounded: a chatty HOOK can print thousands of lines a second.
     if (m_cppLog.size() > (512u << 10))
     {
@@ -4623,7 +4856,7 @@ void App::DrawCppHooks()
     }
 
     std::string whyNot;
-    if (!m_cpp.Available(whyNot) && CppHook::Searching())
+    if (!m_cpp->Available(whyNot) && CppHook::Searching())
         ImGui::TextDisabled("%s", whyNot.c_str());
     else if (!whyNot.empty())
     {
@@ -4633,25 +4866,31 @@ void App::DrawCppHooks()
         ImGui::TextLinkOpenURL("Download Visual Studio Build Tools", CppHook::kBuildToolsUrl);
     }
 
+    DrawCppTabBar();
+
     // A HOOK whose detour was removed elsewhere (Detours tab) is re-hooked by the next apply.
     m_cppHooked.erase(std::remove_if(m_cppHooked.begin(), m_cppHooked.end(),
                                      [&](uint64_t e) { return !m_detours.Find(e); }),
                       m_cppHooked.end());
 
-    const bool busy = m_cpp.Busy();
-    const bool loaded = m_cpp.Loaded() && m_cpp.LoadGen() > 0;
+    const bool busy = m_cpp->Busy();
+    const bool loaded = m_cpp->Loaded() && m_cpp->LoadGen() > 0;
     const bool dirty = loaded && m_cppSource != m_cppAppliedSource;
 
     // Shortcuts while this window (or the editor in it) has focus.
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
     {
         if (ImGui::IsKeyPressed(ImGuiKey_F5, false) || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) CppApply();
+        if (ImGui::IsKeyPressed(ImGuiKey_F7, false)) CppCompile();
         if (ImGui::IsKeyPressed(ImGuiKey_F6, false) && loaded && !busy) CppRun();
         if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) OpenHookGuide();
     }
 
     // --- Toolbar: build, run, status ---
     ImGui::BeginDisabled(busy);
+    if (ImGui::Button(ICON_CHECK "  Compile")) CppCompile();
+    ImGui::SetItemTooltip("Compile only, to check for errors: nothing changes in the game (F7).");
+    ImGui::SameLine();
     if (Glass::AccentButton(ICON_REFRESH "  Compile & Apply")) CppApply();
     ImGui::EndDisabled();
     ImGui::SetItemTooltip("Compile the code, hook every HOOK(\"...\") address in it, and hot-swap it into the\n"
@@ -4669,12 +4908,12 @@ void App::DrawCppHooks()
     if (busy)
     {
         static const char* dots[] = { "", ".", "..", "..." };
-        ImGui::TextColored(kColAccent, "%s%s", m_cpp.Stage(), dots[(int)(ImGui::GetTime() * 3) % 4]);
+        ImGui::TextColored(kColAccent, "%s%s", m_cpp->Stage(), dots[(int)(ImGui::GetTime() * 3) % 4]);
     }
     else if (m_cppRunPending) ImGui::TextColored(kColAccent, ICON_PLAY "  OnRun running...");
     else if (m_cppErrorLine) ImGui::TextColored(kColErr, ICON_WARNING "  Error on line %d", m_cppErrorLine);
     else if (dirty) ImGui::TextColored(kColChanged, ICON_EDIT "  Edited - F5 to apply");
-    else if (loaded) ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  Build %u live", m_cpp.LoadGen());
+    else if (loaded) ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  Build %u live", m_cpp->LoadGen());
     else ImGui::TextDisabled("Not built yet");
 
     // --- Insert a HOOK for an address ---
@@ -4758,7 +4997,7 @@ void App::DrawCppHooks()
             if (m_mono) ImGui::PopFont();
             ImGui::SetItemTooltip("%s", m_proc.Symbolize(a).c_str());
             ImGui::SameLine();
-            if (live >= 0) ImGui::TextDisabled("%lld hits", (long long)m_cpp.Hits(live));
+            if (live >= 0) ImGui::TextDisabled("%lld hits", (long long)m_cpp->Hits(live));
             else ImGui::TextColored(kColChanged, "F5 to hook");
         }
         ImGui::PopID();
@@ -4767,8 +5006,8 @@ void App::DrawCppHooks()
     ImGui::Separator();
 
     // --- Editor (top) and output (bottom) ---
-    const float outH = Px(150);
-    float editH = ImGui::GetContentRegionAvail().y - outH - ImGui::GetFrameHeightWithSpacing();
+    const float outH = m_cppOutputOut ? 0.f : Px(150) + ImGui::GetFrameHeightWithSpacing();
+    float editH = ImGui::GetContentRegionAvail().y - outH;
     if (editH < Px(100)) editH = Px(100);
     bool edited;
     if (m_cppHighlight && m_mono)
@@ -4784,13 +5023,150 @@ void App::DrawCppHooks()
     m_cppScrollToError = false;
     if (edited) m_cppSaveAt = ImGui::GetTime() + 1.0;
 
-    DrawCppWatches(m_cpp);
+    DrawCppWatches(*m_cpp);
+    if (!m_cppOutputOut) DrawCppOutput();
+
+    ImGui::End();
+}
+
+void App::DrawCppTabBar()
+{
+    if (!ImGui::BeginTabBar("##cpptabs", ImGuiTabBarFlags_AutoSelectNewTabs | ImGuiTabBarFlags_FittingPolicyScroll |
+                                             ImGuiTabBarFlags_TabListPopupButton))
+        return;
+    const int sel = m_cppSelectTab == -2 ? m_cppActive : m_cppSelectTab;
+    m_cppSelectTab = -1;
+    const bool canClose = m_cppTabs.size() > 1;
+    int pick = -1, rename = -1, close = -1;
+    bool created = false;
+    for (int i = 0; i < (int)m_cppTabs.size(); i++)
+    {
+        const CppTab& t = m_cppTabs[i];
+        const std::string label = t.name + "###cpptab" + std::to_string(t.uid);
+        bool open = true;
+        if (ImGui::BeginTabItem(label.c_str(), canClose ? &open : nullptr, sel == i ? ImGuiTabItemFlags_SetSelected : 0))
+        {
+            pick = i;
+            ImGui::EndTabItem();
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) rename = i;
+        ImGui::SetItemTooltip("%s\nDouble-click to rename. Each tab is its own DLL with its own HOOKs and output.",
+                              t.file.c_str());
+        if (ImGui::BeginPopupContextItem())
+        {
+            if (ImGui::MenuItem(ICON_EDIT "  Rename")) rename = i;
+            if (ImGui::MenuItem(ICON_ADD "  New tab")) created = true;
+            ImGui::Separator();
+            if (ImGui::MenuItem(ICON_DELETE "  Close", nullptr, false, canClose)) close = i;
+            ImGui::EndPopup();
+        }
+        if (!open) close = i;
+    }
+    if (ImGui::TabItemButton(ICON_ADD, ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) created = true;
+    ImGui::SetItemTooltip("New tab: separate code, HOOKs and output");
+    ImGui::EndTabBar();
+
+    if (created)
+    {
+        // "Hooks 2", "Hooks 3", ... the first number no tab has.
+        std::string name;
+        for (int n = (int)m_cppTabs.size() + 1;; n++)
+        {
+            name = "Hooks " + std::to_string(n);
+            bool used = false;
+            for (const auto& t : m_cppTabs) used |= t.name == name;
+            if (!used) break;
+        }
+        CppNewTab(name);
+    }
+    // While a selection is being forced the old tab still reports selected for a frame: ignore it.
+    else if (sel < 0 && pick >= 0 && pick != m_cppActive) CppSwitchTab(pick);
+
+    if (rename >= 0)
+    {
+        m_cppRenameTab = rename;
+        snprintf(m_cppRenameBuf, sizeof(m_cppRenameBuf), "%s", m_cppTabs[rename].name.c_str());
+        ImGui::OpenPopup("##cpprename");
+    }
+    if (close >= 0)
+    {
+        m_cppCloseTab = close;
+        ImGui::OpenPopup("##cppclose");
+    }
+    if (ImGui::BeginPopup("##cpprename"))
+    {
+        if (m_cppRenameTab < 0 || m_cppRenameTab >= (int)m_cppTabs.size()) ImGui::CloseCurrentPopup();
+        else
+        {
+            ImGui::TextUnformatted("Tab name");
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(Px(200));
+            const bool enter = ImGui::InputText("##name", m_cppRenameBuf, sizeof(m_cppRenameBuf),
+                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+            ImGui::SameLine();
+            if (ImGui::Button("OK") || enter)
+            {
+                std::string n = Trim(m_cppRenameBuf);
+                n.erase(std::remove(n.begin(), n.end(), '#'), n.end()); // '#' would change the tab's id
+                if (!n.empty()) m_cppTabs[m_cppRenameTab].name = n;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopup("##cppclose"))
+    {
+        if (m_cppCloseTab < 0 || m_cppCloseTab >= (int)m_cppTabs.size()) ImGui::CloseCurrentPopup();
+        else
+        {
+            ImGui::Text("Close \"%s\"?", m_cppTabs[m_cppCloseTab].name.c_str());
+            ImGui::TextDisabled("Its HOOKs are unhooked, its DLL is unloaded and its code (%s) is deleted.",
+                                m_cppTabs[m_cppCloseTab].file.c_str());
+            if (Glass::AccentButton(ICON_DELETE "  Close tab"))
+            {
+                CppCloseTab(m_cppCloseTab);
+                m_cppCloseTab = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void App::DrawCppOutputWindow()
+{
+    Glass::PrepareWindow(kWinCppOutput);
+    ImGui::SetNextWindowSize(ImVec2(Px(620), Px(280)), ImGuiCond_FirstUseEver);
+    std::string title = ICON_LOG "  C++ Output";
+    if (m_cppTabs.size() > 1 && m_cppActive < (int)m_cppTabs.size()) title += " - " + m_cppTabs[m_cppActive].name;
+    title += "###C++ Output";
+    bool open = true;
+    if (ImGui::Begin(title.c_str(), &open)) DrawCppOutput();
+    ImGui::End();
+    if (!open) m_cppOutputOut = false; // closing it puts the output back in C++ Hooks
+}
+
+void App::DrawCppOutput()
+{
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Output");
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear")) m_cppLog.clear();
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(m_cppLog.c_str());
+    ImGui::SameLine();
+    if (!m_cppOutputOut)
+    {
+        if (ImGui::SmallButton(ICON_FORWARD "  Pop out")) m_cppOutputOut = true;
+        ImGui::SetItemTooltip("Show the output in its own window: drag it anywhere, dock it, or out of x90");
+    }
+    else
+    {
+        if (ImGui::SmallButton(ICON_BACK "  Put back")) m_cppOutputOut = false;
+        ImGui::SetItemTooltip("Back under the editor in C++ Hooks");
+    }
 
     ImGui::BeginChild("##cppout", ImVec2(-FLT_MIN, -FLT_MIN), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     if (m_mono) ImGui::PushFont(m_mono);
@@ -4828,8 +5204,6 @@ void App::DrawCppHooks()
     }
     if (m_mono) ImGui::PopFont();
     ImGui::EndChild();
-
-    ImGui::End();
 }
 
 void App::DrawCppWatches(const CppHook& hook)

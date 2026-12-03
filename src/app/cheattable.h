@@ -97,7 +97,8 @@ struct CtEntry
     // Runtime (not saved)
     bool active = false;      // value: frozen; script: enabled
     bool open = true;         // group expanded
-    int busy = 0;             // C++: 1 enabling (building), 2 disabling, 3 OnRun; asm: 4 worker job
+    int busy = 0;             // C++: 1 enabling (building), 2 disabling, 3 OnRun, 5 compile check; asm: 4 worker job
+    int errorLine = 0;        // C++: first error of the last compile (marked in the editor), 0 = none
     std::string status;       // last error / note shown next to the entry
     AsmState asmState;
     std::shared_ptr<CtJob> job; // asm: running enable / disable / check

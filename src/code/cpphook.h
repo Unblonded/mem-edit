@@ -47,6 +47,10 @@ public:
     // order ParseHooks returned them). Poll with FinishApply each frame.
     bool StartApply(const Process& proc, const std::vector<Site>& sites, const std::string& source,
                     std::string& error);
+    // Compile only, to check the code: nothing is injected and no process is needed. Finishes through
+    // FinishApply like a build; CheckOnly() tells the two apart.
+    bool StartCompile(const std::string& source, std::string& error);
+    bool CheckOnly() const { return m_checkOnly; }
     bool Busy() const { return m_busy.load(); }
     const char* Stage() const { return m_stage.load(); } // what the background build is doing
     // Once a build finishes: returns true (once) with its result. thunks[i] is where site i's detour
@@ -70,6 +74,13 @@ public:
     // First "line N:" in a tidied compiler log, or 0.
     static int FirstErrorLine(const std::string& log);
 
+    // Extra folders and libraries for every build, ';'-separated (Settings > C++ Hooks). The common
+    // Windows libraries (user32, gdi32, ...) are always linked, and %APPDATA%\x90\include and \lib are
+    // always searched.
+    struct BuildOptions { std::string includeDirs, libDirs, libs; };
+    static void SetBuildOptions(const BuildOptions& o);
+    static BuildOptions GetBuildOptions();
+
 private:
     void ApplyWorker(std::vector<Site> sites, std::string source);
     bool Compile(const std::string& source, std::string& dllPath, std::string& log);
@@ -91,6 +102,7 @@ private:
     std::atomic<const char*> m_stage{ "" };
     std::mutex m_resultMutex;
     bool m_haveResult = false;
+    bool m_checkOnly = false; // the running / last finished job was StartCompile
     bool m_resultOk = false;
     std::string m_resultLog;
     std::vector<uint64_t> m_resultThunks;

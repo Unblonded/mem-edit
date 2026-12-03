@@ -342,6 +342,15 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0; // disable ALT application menu
         break;
+    case WM_CLOSE:
+        // Alt+F4 / taskbar close: let the app ask about an unsaved cheat table first. It posts
+        // WM_CLOSE again (with WantsQuit set) once it's OK to go.
+        if (g_app && !g_app->WantsQuit())
+        {
+            g_app->RequestQuit();
+            return 0;
+        }
+        break;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;

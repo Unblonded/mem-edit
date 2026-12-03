@@ -1,5 +1,6 @@
 #include "code/cpphook.h"
 #include "code/embedded.h"
+#include "core/paths.h"
 
 #include <windows.h>
 
@@ -253,6 +254,37 @@ void CppHook::Detach()
 
 namespace
 {
+std::mutex g_optionsMutex;
+CppHook::BuildOptions g_options;
+
+// "a; b ;c" -> {"a","b","c"}, without quotes or trailing slashes (a trailing \ would escape the quote).
+std::vector<std::string> SplitList(const std::string& s, bool spacesToo)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&] {
+        size_t a = cur.find_first_not_of(" \t\"");
+        size_t b = cur.find_last_not_of(" \t\"\\/");
+        if (a != std::string::npos && b != std::string::npos && b >= a) out.push_back(cur.substr(a, b - a + 1));
+        cur.clear();
+    };
+    for (char c : s)
+    {
+        if (c == ';' || c == '\n' || c == '\r' || (spacesToo && c == ' ')) flush();
+        else cur += c;
+    }
+    flush();
+    return out;
+}
+
+std::string Narrow(const std::wstring& w)
+{
+    int n = WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
 // cl output -> something readable: drop the echoed file name and linker chatter, and turn
 // "user_7.cpp(12): error C2065: ..." into "line 12: error C2065: ...".
 std::string TidyLog(const std::string& raw)
@@ -303,6 +335,18 @@ int CppHook::FirstErrorLine(const std::string& log)
     return 0;
 }
 
+void CppHook::SetBuildOptions(const BuildOptions& o)
+{
+    std::lock_guard<std::mutex> lock(g_optionsMutex);
+    g_options = o;
+}
+
+CppHook::BuildOptions CppHook::GetBuildOptions()
+{
+    std::lock_guard<std::mutex> lock(g_optionsMutex);
+    return g_options;
+}
+
 bool CppHook::Compile(const std::string& source, std::string& dllPath, std::string& log)
 {
     if (!EnsureEnv(log)) return false;
@@ -323,10 +367,24 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
 
     // cl.exe directly with the cached toolchain environment: no cmd, no window, no vcvars re-run.
     // /MT links the CRT statically, so the DLL loads in any target without the VC++ runtime DLLs.
-    std::string args = "/nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I. /DMEMHOOK_CHANNEL=" + std::to_string(m_channel) +
-                       " \"" + cpp + "\" "
+    // Your own headers and libraries: %APPDATA%\x90\include and \lib, plus the folders in Settings.
+    // #pragma comment(lib, "foo.lib") in the code works too.
+    const BuildOptions opt = GetBuildOptions();
+    std::string incs, libPaths;
+    const std::string data = Narrow(DataDir());
+    for (const std::string& d : SplitList(data + "\\include;" + opt.includeDirs, false)) incs += " /I\"" + d + "\"";
+    for (const std::string& d : SplitList(data + "\\lib;" + opt.libDirs, false)) libPaths += " /LIBPATH:\"" + d + "\"";
+    std::string libs = " user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib winmm.lib"
+                       " ws2_32.lib psapi.lib shlwapi.lib version.lib";
+    for (std::string l : SplitList(opt.libs, true))
+    {
+        if (l.size() < 4 || _stricmp(l.c_str() + l.size() - 4, ".lib") != 0) l += ".lib";
+        libs += " \"" + l + "\"";
+    }
+    std::string args = "/nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I." + incs + " /DMEMHOOK_CHANNEL=" +
+                       std::to_string(m_channel) + " \"" + cpp + "\" "
                        "/Fe:\"" + dll + "\" /Fo:\"user_" + std::to_string(n) + ".obj\" "
-                       "/link /INCREMENTAL:NO";
+                       "/link /INCREMENTAL:NO" + libPaths + libs;
     std::string raw;
     RunExe(m_clPath, args, m_buildDir, m_envBlock, raw);
     log = TidyLog(raw);
@@ -335,6 +393,11 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     dllPath = m_buildDir + "\\" + dll;
     if (GetFileAttributesA(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES)
     {
+        if (log.find("LNK2019") != std::string::npos || log.find("LNK2001") != std::string::npos)
+            log += "\nAn unresolved external means a library is missing: add it in Settings > C++ Hooks, or write\n"
+                   "#pragma comment(lib, \"name.lib\") in the code (put your .lib files in %APPDATA%\\x90\\lib).\n";
+        else if (log.find("C1083") != std::string::npos)
+            log += "\nA header wasn't found: put it in %APPDATA%\\x90\\include, or add its folder in Settings > C++ Hooks.\n";
         if (log.empty()) log = "The compiler produced no DLL.";
         return false;
     }
@@ -425,9 +488,34 @@ bool CppHook::StartApply(const Process& proc, const std::vector<Site>& sites, co
         std::lock_guard<std::mutex> lock(m_resultMutex);
         m_haveResult = false;
     }
+    m_checkOnly = false;
     m_busy = true;
     m_stage = "Compiling";
     m_thread = std::thread(&CppHook::ApplyWorker, this, sites, source);
+    return true;
+}
+
+bool CppHook::StartCompile(const std::string& source, std::string& error)
+{
+    if (m_busy) { error = "A build is already running."; return false; }
+    if (m_buildDir.empty())
+    {
+        // Not attached yet: build in a scratch folder of our own.
+        char tmp[MAX_PATH];
+        GetTempPathA(MAX_PATH, tmp);
+        CreateDirectoryA((std::string(tmp) + "memedit_cpphook").c_str(), nullptr);
+        m_buildDir = std::string(tmp) + "memedit_cpphook\\check_" + std::to_string(m_channel);
+        CreateDirectoryA(m_buildDir.c_str(), nullptr);
+    }
+    if (m_thread.joinable()) m_thread.join();
+    {
+        std::lock_guard<std::mutex> lock(m_resultMutex);
+        m_haveResult = false;
+    }
+    m_checkOnly = true;
+    m_busy = true;
+    m_stage = "Compiling";
+    m_thread = std::thread(&CppHook::ApplyWorker, this, std::vector<Site>{}, source);
     return true;
 }
 
@@ -453,6 +541,13 @@ void CppHook::ApplyWorker(std::vector<Site> sites, std::string source)
             log += "\nOnCall(int site, Regs* r) was replaced by HOOK(\"address\") { ... }: put the address in the\n"
                    "code and use `ctx` instead of `r` - e.g.  HOOK(\"game.exe+1A2B30\") { Mem<int>(ctx.rax) -= 20; ctx.Skip(); }\n"
                    "Press New to see a fresh example.\n";
+        finish();
+        return;
+    }
+    if (m_checkOnly)
+    {
+        DeleteFileA(dll.c_str()); // only wanted to know it compiles
+        ok = true;
         finish();
         return;
     }

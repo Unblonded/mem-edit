@@ -25,6 +25,7 @@
 #include <future>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <mutex>
 #include <thread>
@@ -86,6 +87,8 @@ public:
     void Init(void* hwnd, ImFont* uiFont, ImFont* monoFont);
     void Frame();
     bool WantsQuit() const { return m_quit; }
+    // Exit asked for (menu, close button, Alt+F4): asks first when the cheat table has unsaved changes.
+    void RequestQuit();
     // Every pass of the message loop, drawn or not: global hotkeys, and freezes while minimized.
     void Background();
 
@@ -163,6 +166,8 @@ private:
     void* m_hwnd = nullptr;
     ImFont* m_mono = nullptr;
     bool m_quit = false;
+    bool m_quitAsk = false;                // "save the cheat table?" before exiting
+    void DrawQuitPrompt();
     bool m_layoutInit = false;
     bool m_forceLayout = false;
     bool m_elevated = false;
@@ -262,7 +267,47 @@ private:
     bool m_focusDetourTarget = false; // put the cursor in "redirect to" when the Detours tab opens
 
     // C++ Hooks: compile typed C++ to a DLL, inject it, and run it live at the HOOK()s it declares.
-    CppHook m_cpp;
+    // Each tab has its own hook DLL, code file and output. The tab being worked on (shown, or polled)
+    // has its state in the m_cpp* members below; CppSwap trades them with its CppTab slot.
+    std::unique_ptr<CppHook> m_cpp = std::make_unique<CppHook>();
+    struct CppTab
+    {
+        std::string name;                  // shown on the tab
+        std::string file;                  // file name in %APPDATA%\x90
+        uint32_t uid = 0;                  // stable ImGui id
+        // Swapped with the m_cpp* members while this tab is current.
+        std::unique_ptr<CppHook> hook;
+        char entry[256] = "";
+        std::vector<uint64_t> hooked;
+        std::vector<CppHook::Site> appliedSites, buildSites;
+        std::string appliedSource, buildSource, source, log;
+        int errorLine = 0;
+        bool scrollToError = false, scrollLog = false, runPending = false, init = false;
+        double saveAt = 0;
+        char runArgs[512] = "";
+    };
+    std::vector<CppTab> m_cppTabs;
+    int m_cppActive = 0;                   // tab shown in the window
+    int m_cppCur = 0;                      // tab whose state is in the m_cpp* members right now
+    uint32_t m_cppNextUid = 1;
+    uint32_t m_cppNextChannel = 0x40000001; // hook channels for tabs after the first (0)
+    int m_cppSelectTab = -2;               // select this tab in the tab bar next frame (-2: the active one)
+    int m_cppCloseTab = -1;                // tab waiting for "close?" confirmation
+    int m_cppRenameTab = -1;               // tab being renamed
+    char m_cppRenameBuf[64] = "";
+    bool m_cppOutputOut = false;           // output shown in its own (dockable) window
+    std::string m_cppIncludeDirs, m_cppLibDirs, m_cppLibs; // extra build folders/libraries (';'-separated)
+    void CppSwap(CppTab& t);
+    void CppWithTab(int i, const std::function<void()>& fn); // run fn with tab i's state current
+    void CppEnsureTabs();
+    void CppSwitchTab(int i);
+    int CppNewTab(const std::string& name);
+    void CppCloseTab(int i);
+    void CppPollAll();
+    std::wstring CppTabPath(const CppTab& t) const;
+    void DrawCppTabBar();
+    void DrawCppOutput();                  // the output list, in whichever window it lives
+    void DrawCppOutputWindow();
     bool m_showCppHook = false;
     char m_cppEntry[256] = "";            // address/expression for Insert HOOK
     std::vector<uint64_t> m_cppHooked;     // detours this window installed (one per HOOK it has applied)
@@ -274,6 +319,7 @@ private:
     bool m_cppRunPending = false;          // Run pressed; waiting for OnRun to finish
     double m_cppSaveAt = 0;                // when to write the editor to disk (debounced), 0 = saved
     void CppApply();                       // start Compile & Apply
+    void CppCompile();                     // compile only, to check for errors (F7)
     void CppRun();
     void CppSaveSource();
     void CppPoll();                        // every frame: collect build results and live output
@@ -422,6 +468,11 @@ private:
     void DrawTable();
     void TableRows(std::vector<CtEntry>& v, int depth);
     void TableEditor(CtEntry& e);
+    void TableScriptBody(CtEntry& e, bool window); // toolbar, code editor and output of a script entry
+    std::vector<int> m_tableScriptWins;     // script entries open in their own editor window
+    int m_tableScriptFocus = 0;             // bring this one's editor window to the front
+    void TableOpenScript(int id);
+    void DrawScriptEditors();
     void TableSetActive(CtEntry& e, bool on);
     void TablePoll();                       // every frame: script jobs, C++ builds and their output
     void TableStartAsmJob(CtEntry& e, int mode); // CtJob::Mode on a worker thread
@@ -456,6 +507,7 @@ private:
     std::vector<int> m_tableVisible;        // row order as drawn (for Shift ranges)
     enum { TableBatchNone, TableBatchDelete, TableBatchDuplicate, TableBatchGroup };
     int m_tableBatch = 0;                   // batch action to run after the rows are drawn
+    int m_tablePanelH = 0;                  // height of the panel under the tree (unscaled px), 0 = fit it
     int m_tableSortCol = -1;                // view sort: column (-1 = the table's own order)
     bool m_tableSortDesc = false;
     bool m_tableClearSort = false;          // drop the view sort next frame (after "Keep this order")
