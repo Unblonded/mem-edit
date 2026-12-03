@@ -605,9 +605,11 @@ bool InAnyModule(const std::vector<ModuleInfo>& mods, uint64_t v)
 }
 } // namespace
 
-SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMakerOptions& opts)
+SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMakerOptions& opts, uint64_t coverUntil)
 {
     SigMakerResult res;
+    const size_t cover = coverUntil > address ? (size_t)std::min<uint64_t>(coverUntil - address, 4096) : 0;
+    const int maxBytes = std::max(opts.maxBytes, (int)cover);
     if (!proc.IsOpen()) { res.error = "No process attached."; return res; }
 
     // Scope: the module's code, or every executable region. The address's own region always counts.
@@ -637,7 +639,7 @@ SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMak
     }
 
     // The code to describe.
-    std::vector<uint8_t> code((size_t)opts.maxBytes + ZYDIS_MAX_INSTRUCTION_LENGTH);
+    std::vector<uint8_t> code((size_t)maxBytes + ZYDIS_MAX_INSTRUCTION_LENGTH);
     size_t got = proc.Read(address, code.data(), code.size());
     if (!got) { res.error = "Couldn't read the code at that address."; return res; }
 
@@ -649,7 +651,7 @@ SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMak
     std::vector<Cand> cands;
 
     size_t off = 0;
-    while (off < got && (int)pat.Size() < opts.maxBytes)
+    while (off < got && (int)pat.Size() < maxBytes)
     {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
@@ -694,7 +696,7 @@ SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMak
         // shrink the set, so just re-check the survivors.
         if (!haveCandidates)
         {
-            if (pat.SolidBytes() < 2 && (int)pat.Size() < opts.maxBytes) continue; // too vague to search yet
+            if (pat.SolidBytes() < 2 && (int)pat.Size() < maxBytes) continue; // too vague to search yet
             const int anchor = ChooseAnchor(pat);
             for (size_t b = 0; b < snap.blocks.size(); b++)
             {
@@ -715,7 +717,7 @@ SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMak
                                        }),
                         cands.end());
         }
-        if (cands.size() <= 1) break;
+        if (cands.size() <= 1 && off >= cover) break; // unique, and the picked range is all in
     }
 
     // Trailing wildcards add nothing.

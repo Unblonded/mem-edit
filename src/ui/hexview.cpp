@@ -185,6 +185,7 @@ void HexView::DrawToolbar(Process& proc)
         if (ImGui::Button(ICON_CODE "##disasm"))
         {
             m_disasm = !m_disasm;
+            m_selAnchor = m_cursor; // a byte selection isn't a range of instructions (or the other way round)
             if (m_disasm) m_top = m_cursor, m_syncTop = true;
         }
         if (on) ImGui::PopStyleColor();
@@ -877,7 +878,8 @@ void HexView::DrawDisasm(Process& proc)
         snprintf(head, sizeof(head), "%-20s ", proc.Symbolize(a).c_str());
 
         ImGui::PushID((void*)(uintptr_t)a);
-        bool sel = (a == m_cursor);
+        // Picked: the clicked instruction, or every one from the first click to a shift-click.
+        bool sel = a >= SelMin() && a <= SelMax();
         if (ImGui::Selectable("##dline", sel, ImGuiSelectableFlags_SpanAllColumns, ImVec2(0, ImGui::GetTextLineHeight())))
         {
             clicked = a;
@@ -895,7 +897,7 @@ void HexView::DrawDisasm(Process& proc)
         }
         if (ImGui::BeginPopupContextItem("##dctx"))
         {
-            m_cursor = m_selAnchor = a;
+            if (a < SelMin() || a > SelMax()) m_cursor = m_selAnchor = a; // inside a picked range: keep it
             if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(ToHex(a).c_str());
             if (ImGui::MenuItem("Copy as module+offset")) ImGui::SetClipboardText(proc.Symbolize(a).c_str());
             ImGui::Separator();
@@ -920,7 +922,9 @@ void HexView::DrawDisasm(Process& proc)
 
     if (didClick)
     {
-        m_cursor = m_selAnchor = clicked;
+        // Shift-click extends from the first instruction clicked (it stays the "home" one).
+        m_cursor = clicked;
+        if (!ImGui::GetIO().KeyShift) m_selAnchor = clicked;
         snprintf(m_addrInput, sizeof(m_addrInput), "%llX", (unsigned long long)clicked);
     }
 
@@ -962,6 +966,9 @@ void HexView::DrawDisasm(Process& proc)
             m_cursor = PrevInstr(proc, m_cursor);
             if (m_cursor < m_top) m_top = m_cursor;
         }
+        // Shift + arrows extend the picked instructions from the home one; plain arrows just move.
+        if (!io.KeyShift && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow)))
+            m_selAnchor = m_cursor;
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G)) m_focusAddress = true;
     }
 

@@ -756,6 +756,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // Editors
         B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex), B("CppOutputWindow", m_cppOutputOut),
         I("CppHookStyle", m_cppHookStyle, 0, 3), B("CppHookOwnTab", m_cppHookOwnTab),
+        B("CppWarnings", m_cppWarnings),
         B("TableAutoLoad", m_tableAutoLoad),
         I("TablePanelHeight", m_tablePanelH, 0, 4000),
         // Settings window
@@ -1038,6 +1039,9 @@ void App::DrawSettings()
         ImGui::SetNextItemWidth(-FLT_MIN);
         ImGui::InputTextWithHint("##cpplibs", "Extra libraries to link  (d3d11.lib dxgi.lib mylib)", &m_cppLibs);
         ImGui::TextDisabled("Libraries must be 64-bit and built with /MT (static CRT) or have no CRT dependency.");
+        ImGui::Checkbox("Show compiler warnings", &m_cppWarnings);
+        hint("Off: the compiler's warnings about your code (unused variables, conversions...) are left out of\n"
+             "the output, for C++ Hooks and C++ cheat-table scripts. Errors are always shown.");
         ImGui::SeparatorText("Editor");
         ImGui::Checkbox("Colour C++ Hooks source##set", &m_cppHighlight);
         ImGui::SeparatorText("Hook with C++ here");
@@ -4728,8 +4732,9 @@ void App::CppPollAll()
 {
     CppEnsureTabs();
     const CppHook::BuildOptions bo = CppHook::GetBuildOptions();
-    if (bo.includeDirs != m_cppIncludeDirs || bo.libDirs != m_cppLibDirs || bo.libs != m_cppLibs)
-        CppHook::SetBuildOptions({ m_cppIncludeDirs, m_cppLibDirs, m_cppLibs });
+    if (bo.includeDirs != m_cppIncludeDirs || bo.libDirs != m_cppLibDirs || bo.libs != m_cppLibs ||
+        bo.warnings != m_cppWarnings)
+        CppHook::SetBuildOptions({ m_cppIncludeDirs, m_cppLibDirs, m_cppLibs, m_cppWarnings });
     for (int i = 0; i < (int)m_cppTabs.size(); i++) CppWithTab(i, [&] { CppPoll(); });
 }
 
@@ -6321,6 +6326,18 @@ void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, b
     if (text && *text && ImGui::MenuItem(ICON_HELP "  Explain this instruction")) OpenOpcodes(text);
     if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(function ? function : address);
     if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(address);
+    uint64_t home = 0, first = 0, last = 0;
+    if (inMemoryView && m_hex.CodeRange(home, first, last) && address >= first && address <= last)
+    {
+        // Instructions picked with click + shift-click: one pattern over all of them, and the offset from
+        // where it's found back to the first one clicked.
+        const AobInsn end = AobDecode(m_proc, last);
+        if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature from the picked instructions", nullptr, false, end.ok))
+            OpenSigMaker(first, home, last + end.length);
+        ImGui::SetItemTooltip("Covers %s to %s, and gives the offset from each match back to %s\n"
+                              "(the instruction clicked first).",
+                              m_proc.Symbolize(first).c_str(), m_proc.Symbolize(last).c_str(), m_proc.Symbolize(home).c_str());
+    }
     DrawDetourMenu(address);
     if (inMemoryView) return;
     ImGui::Separator();
@@ -6329,16 +6346,17 @@ void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, b
     if (ImGui::MenuItem(ICON_COPY "  Copy as module+offset")) ImGui::SetClipboardText(m_proc.Symbolize(address).c_str());
 }
 
-void App::OpenSigMaker(uint64_t address)
+void App::OpenSigMaker(uint64_t address, uint64_t home, uint64_t coverUntil)
 {
-    snprintf(m_sigAddress, sizeof(m_sigAddress), "%s", m_proc.Symbolize(address).c_str());
+    snprintf(m_sigAddress, sizeof(m_sigAddress), "%s", m_proc.Symbolize(home ? home : address).c_str());
     m_showAob = true;
     m_aobTabRequest = 1;
     ImGui::SetWindowFocus(kWinAob);
     auto t0 = std::chrono::steady_clock::now();
-    m_sigResult = MakeSignature(m_proc, address, m_sigOpts);
+    m_sigResult = MakeSignature(m_proc, address, m_sigOpts, coverUntil);
     m_sigMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     m_sigAt = address;
+    m_sigHome = home > address ? home : 0; // home == address: the plain case, offset 0
     m_sigHave = true;
 }
 
@@ -6347,10 +6365,12 @@ void App::DrawAobScan()
     ImGui::SetNextWindowSize(ImVec2(Px(900), Px(580)), ImGuiCond_FirstUseEver);
     if (!Glass::BeginPanel(kWinAob, &m_showAob)) return;
     if (EndIfNoProcess(ICON_FLASH, "Attach to a process to search its memory for byte patterns.")) return;
+    // A tab asked for while the tabs draw (a button inside one) applies next frame, so only clear the one used.
+    const int tabRequest = m_aobTabRequest;
     if (ImGui::BeginTabBar("##aobtabs"))
     {
         auto tab = [&](const char* label, int idx) {
-            return ImGui::BeginTabItem(label, nullptr, m_aobTabRequest == idx ? ImGuiTabItemFlags_SetSelected : 0);
+            return ImGui::BeginTabItem(label, nullptr, tabRequest == idx ? ImGuiTabItemFlags_SetSelected : 0);
         };
         if (tab(ICON_SEARCH "  Scan", 0))
         {
@@ -6369,7 +6389,7 @@ void App::DrawAobScan()
         }
         ImGui::EndTabBar();
     }
-    m_aobTabRequest = -1;
+    if (m_aobTabRequest == tabRequest) m_aobTabRequest = -1;
     ImGui::End();
 }
 
@@ -6726,13 +6746,35 @@ void App::DrawSigMakerTab()
     field("Bytes", code, "##sigcode");
     field("Mask", mask, "##sigmask");
 
-    if (Glass::AccentButton(ICON_SEARCH "  Scan for it")) OpenAobScan(ida, true);
+    // Picked range: the instruction clicked first isn't where the pattern starts.
+    const int homeOff = m_sigHome ? (int)(m_sigHome - m_sigAt) : 0;
+    std::string homeIda = ida;
+    if (homeOff > 0 && homeOff <= (int)p.Size())
+    {
+        AobPattern hp = p;
+        hp.resultOffset = homeOff;
+        homeIda = hp.ToIda();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Offset");
+        ImGui::SameLine(Px(70));
+        if (m_mono) ImGui::PushFont(m_mono);
+        ImGui::TextColored(kColAccent, "result + 0x%X", homeOff);
+        if (m_mono) ImGui::PopFont();
+        ImGui::SameLine();
+        ImGui::TextDisabled("= %s (the instruction clicked first; the pattern starts %d bytes before it)",
+                            m_proc.Symbolize(m_sigHome).c_str(), homeOff);
+        field("With |", homeIda, "##sighome");
+        ImGui::SetItemTooltip("The same pattern with a '|' at the home instruction: scans (and aobscan) using it\n"
+                              "give the home address directly, no offset to add.");
+    }
+
+    if (Glass::AccentButton(ICON_SEARCH "  Scan for it")) OpenAobScan(homeIda, true);
     ImGui::SameLine();
     if (ImGui::Button(ICON_ADD "  Add to signature list"))
     {
         SigEntry e;
-        e.name = m_proc.Symbolize(m_sigAt);
-        e.pattern = ida;
+        e.name = m_proc.Symbolize(m_sigHome ? m_sigHome : m_sigAt);
+        e.pattern = homeIda;
         m_sigList.push_back(e);
         m_aobTabRequest = 2;
     }
@@ -6757,7 +6799,8 @@ void App::DrawSigMakerTab()
             if (!insn.ok || insn.length <= 0) break;
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", m_proc.Symbolize(at).c_str());
+            if (m_sigHome && at == m_sigHome) ImGui::TextColored(kColAccent, "home > %s", m_proc.Symbolize(at).c_str());
+            else ImGui::TextDisabled("%s", m_proc.Symbolize(at).c_str());
             ImGui::TableNextColumn();
             for (int k = 0; k < insn.length && pos < p.Size(); k++, pos++)
             {

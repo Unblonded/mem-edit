@@ -141,7 +141,9 @@ private:
     void OpenAobRefind(const std::string& pattern, const std::string& module, int entryId, const std::string& name);
     void StartAobNear();
     void DrawAobNear();
-    void OpenSigMaker(uint64_t address);                     // "Make AOB signature here"
+    // "Make AOB signature here". With home: the pattern covers [address, coverUntil) (instructions picked with
+    // shift-click) and home - address is the offset from a match back to the first instruction clicked.
+    void OpenSigMaker(uint64_t address, uint64_t home = 0, uint64_t coverUntil = 0);
     void SaveSigList();
     void LoadSigList();
     void StartDecompile(uint64_t address);
@@ -299,6 +301,7 @@ private:
     char m_cppRenameBuf[64] = "";
     bool m_cppOutputOut = false;           // output shown in its own (dockable) window
     std::string m_cppIncludeDirs, m_cppLibDirs, m_cppLibs; // extra build folders/libraries (';'-separated)
+    bool m_cppWarnings = true;      // Settings > C++ Hooks: compile with /W3 (on) or /W0 (off)
     void CppSwap(CppTab& t);
     void CppWithTab(int i, const std::function<void()>& fn); // run fn with tab i's state current
     void CppEnsureTabs();
@@ -620,6 +623,7 @@ private:
     SigMakerResult m_sigResult;
     bool m_sigHave = false;
     uint64_t m_sigAt = 0;                // address the current signature was made for
+    uint64_t m_sigHome = 0;              // picked range: the first instruction clicked (0 = m_sigAt)
     double m_sigMs = 0;
     struct SigEntry
     {

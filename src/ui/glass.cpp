@@ -438,6 +438,133 @@ std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart,
     return out;
 }
 
+// Line commands, like other code editors. They work on every line the selection touches (or the caret's).
+enum LineOp { OpNone, OpCopyLine, OpCutLine, OpDuplicate, OpDeleteLine, OpMoveUp, OpMoveDown, OpComment };
+
+void ApplyLineOp(ImGuiInputTextCallbackData* d, int op)
+{
+    const int len = d->BufTextLen;
+    const char* b = d->Buf;
+    const int s0 = d->HasSelection() ? ImMin(d->SelectionStart, d->SelectionEnd) : d->CursorPos;
+    const int s1 = d->HasSelection() ? ImMax(d->SelectionStart, d->SelectionEnd) : d->CursorPos;
+    auto lineStart = [&](int i) { while (i > 0 && b[i - 1] != '\n') i--; return i; };
+    auto lineEnd = [&](int i) { while (i < len && b[i] != '\n') i++; return i; };
+    const int bs = lineStart(s0);
+    // A selection that ends at the start of a line doesn't take that line along.
+    const int be = lineEnd(s1 > s0 && b[s1 - 1] == '\n' ? s1 - 1 : s1);
+    const std::string block(b + bs, b + be);
+    // Caret and selection relative to the block, to put them back after it moves.
+    const int rc = d->CursorPos - bs, ra = d->SelectionStart - bs, rb = d->SelectionEnd - bs;
+    auto replace = [&](int at, int n, const std::string& with) {
+        if (n > 0) d->DeleteChars(at, n);
+        if (!with.empty()) d->InsertChars(at, with.c_str());
+    };
+    auto place = [&](int base) {
+        d->CursorPos = base + rc;
+        d->SelectionStart = base + ra;
+        d->SelectionEnd = base + rb;
+    };
+    switch (op)
+    {
+    case OpCopyLine:
+        ImGui::SetClipboardText((block + "\n").c_str());
+        break;
+    case OpCutLine:
+    case OpDeleteLine:
+    {
+        if (op == OpCutLine) ImGui::SetClipboardText((block + "\n").c_str());
+        int caret = bs;
+        if (be < len) replace(bs, be + 1 - bs, "");      // the lines and their newline
+        else if (bs > 0)
+        {
+            caret = lineStart(bs - 1);                       // the last line: take the newline before it
+            replace(bs - 1, be - bs + 1, "");
+        }
+        else replace(bs, be - bs, "");
+        d->CursorPos = d->SelectionStart = d->SelectionEnd = caret;
+        break;
+    }
+    case OpDuplicate:
+        replace(be, 0, "\n" + block);
+        place(be + 1);                                       // onto the copy, like other editors
+        break;
+    case OpMoveUp:
+    {
+        if (bs == 0) break;
+        const int ps = lineStart(bs - 1);
+        const std::string prev(b + ps, b + bs - 1);
+        replace(ps, be - ps, block + "\n" + prev);
+        place(ps);
+        break;
+    }
+    case OpMoveDown:
+    {
+        if (be >= len) break;
+        const int ne = lineEnd(be + 1);
+        const std::string next(b + be + 1, b + ne);
+        replace(bs, ne - bs, next + "\n" + block);
+        place(bs + (int)next.size() + 1);
+        break;
+    }
+    case OpComment:
+    {
+        // Comment out every line with `// ` at the smallest indent, or take it off if they all have it.
+        std::vector<std::string> lines;
+        for (size_t i = 0, j; i <= block.size(); i = j + 1)
+        {
+            j = block.find('\n', i);
+            if (j == std::string::npos) j = block.size();
+            lines.push_back(block.substr(i, j - i));
+        }
+        size_t indent = std::string::npos;
+        bool all = true, any = false;
+        for (const std::string& l : lines)
+        {
+            const size_t t = l.find_first_not_of(" \t");
+            if (t == std::string::npos) continue;
+            any = true;
+            indent = ImMin(indent, t);
+            all &= l.compare(t, 2, "//") == 0;
+        }
+        if (!any) break;
+        std::string out;
+        for (size_t k = 0; k < lines.size(); k++)
+        {
+            std::string l = lines[k];
+            const size_t t = l.find_first_not_of(" \t");
+            if (t != std::string::npos)
+            {
+                if (all) l.erase(t, l.compare(t, 3, "// ") == 0 ? 3 : 2);
+                else l.insert(indent, "// ");
+            }
+            out += l;
+            if (k + 1 < lines.size()) out += '\n';
+        }
+        replace(bs, be - bs, out);
+        const int delta = (int)out.size() - (int)block.size();
+        if (s1 > s0) // a selection: keep the whole block selected
+        {
+            d->SelectionStart = bs;
+            d->SelectionEnd = d->CursorPos = bs + (int)out.size();
+        }
+        else d->CursorPos = d->SelectionStart = d->SelectionEnd = ImClamp(bs + rc + delta, bs, bs + (int)out.size());
+        break;
+    }
+    default: break;
+    }
+}
+
+// A right-click menu choice, carried out once the editor has the keyboard again (the menu took it).
+enum MenuAct { ActNone, ActUndo, ActRedo, ActCut, ActCopy, ActPaste, ActDelete, ActSelectAll, ActLine };
+struct MenuRequest
+{
+    ImGuiID id = 0;
+    int act = ActNone;
+    int lineOp = OpNone;
+    int frames = 0;
+};
+MenuRequest g_menuReq;
+
 // The bracket at or just before `cur` and its partner (by counting; strings aren't skipped).
 bool MatchBracket(const std::string& t, int cur, int& a, int& b)
 {
@@ -560,6 +687,86 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) { g_comp.sel = (g_comp.sel + n - 1) % n; nav = true; }
         if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) { g_comp.sel = (g_comp.sel + 1) % n; nav = true; }
     }
+    // Editor keys ImGui's text box doesn't have (or does differently): Ctrl+X / Ctrl+C with nothing selected
+    // cut / copy the line instead of the whole text, Ctrl+D duplicates, Ctrl+Shift+K deletes, Alt+Up/Down
+    // move, Ctrl+/ comments. The key is taken from the text box so it doesn't act on it as well.
+    int lineOp = OpNone;
+    const ImGuiIO& kio = ImGui::GetIO();
+    const ImGuiInputTextState* pre = wasActive ? ImGui::GetInputTextState(editId) : nullptr;
+    const bool preSel = pre && pre->HasSelection();
+    // The text box still sees some keys (it re-claims Up / Down every frame), so a line command puts the
+    // caret and selection back to where they were before it runs.
+    int preCur = -1, preA = -1, preB = -1;
+    if (pre)
+    {
+        preCur = ImClamp(pre->Stb->cursor, 0, (int)text.size());
+        preA = ImClamp(pre->Stb->select_start, 0, (int)text.size());
+        preB = ImClamp(pre->Stb->select_end, 0, (int)text.size());
+    }
+    auto take = [&](ImGuiKey k, bool repeat, int op) {
+        if (lineOp == OpNone && ImGui::IsKeyPressed(k, repeat))
+        {
+            lineOp = op;
+            ImGui::SetKeyOwner(k, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+        }
+    };
+    if (wasActive)
+    {
+        // Alt belongs to the editor while typing (Alt+Up/Down), not to ImGui's Alt-to-menu navigation, which
+        // could otherwise take the keyboard away after an Alt combo.
+        ImGui::SetKeyOwner(ImGuiMod_Alt, editId);
+        if (kio.KeyCtrl && !kio.KeyShift && !kio.KeyAlt)
+        {
+            if (!preSel) take(ImGuiKey_X, false, OpCutLine);
+            if (!preSel) take(ImGuiKey_C, false, OpCopyLine);
+            take(ImGuiKey_D, true, OpDuplicate);
+            take(ImGuiKey_Slash, false, OpComment);
+            take(ImGuiKey_KeypadDivide, false, OpComment);
+        }
+        if (kio.KeyCtrl && kio.KeyShift && !kio.KeyAlt) take(ImGuiKey_K, false, OpDeleteLine);
+        if (kio.KeyAlt && !kio.KeyCtrl && !kio.KeyShift)
+        {
+            take(ImGuiKey_UpArrow, true, OpMoveUp);
+            take(ImGuiKey_DownArrow, true, OpMoveDown);
+        }
+    }
+    // A right-click menu choice: get the keyboard back first, then do it like the key would.
+    if (g_menuReq.id == editId && g_menuReq.act != ActNone)
+    {
+        if (!wasActive)
+        {
+            if (g_menuReq.frames++ == 0)
+            {
+                ImGui::FocusWindow(ImGui::GetCurrentWindow());
+                GImGui->NavNextActivateId = editId;
+                GImGui->NavNextActivateFlags = ImGuiActivateFlags_PreferInput | ImGuiActivateFlags_TryToPreserveState;
+            }
+            else if (g_menuReq.frames > 10) g_menuReq = MenuRequest{}; // it didn't come back: drop it
+        }
+        else
+        {
+            ImGuiIO& io = ImGui::GetIO();
+            auto press = [&](ImGuiKey k, bool ctrl) {
+                if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, true);
+                io.AddKeyEvent(k, true);
+                io.AddKeyEvent(k, false);
+                if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, false);
+            };
+            switch (g_menuReq.act)
+            {
+            case ActUndo: press(ImGuiKey_Z, true); break;
+            case ActRedo: press(ImGuiKey_Y, true); break;
+            case ActCut: if (preSel) press(ImGuiKey_X, true); else lineOp = OpCutLine; break;
+            case ActCopy: if (preSel) press(ImGuiKey_C, true); else lineOp = OpCopyLine; break;
+            case ActPaste: press(ImGuiKey_V, true); break;
+            case ActDelete: press(ImGuiKey_Delete, false); break;
+            case ActSelectAll: press(ImGuiKey_A, true); break;
+            case ActLine: lineOp = g_menuReq.lineOp; break;
+            default: break;
+            }
+            g_menuReq = MenuRequest{};
+        }
+    }
     bool typedWord = false, typedDot = false;
     for (ImWchar c : ImGui::GetIO().InputQueueCharacters)
     {
@@ -583,13 +790,28 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         int curBefore, wordStart;
         const std::string* insert;
         bool done;
+        int lineOp;
+        int preCur, preA, preB;
     } ed{ ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter), false, lang, accept, nav,
           curBefore, g_comp.wordStart, listOpen ? &g_comp.items[ImClamp(g_comp.sel, 0, (int)g_comp.items.size() - 1)].insert : nullptr,
-          false };
+          false, lineOp, preCur, preA, preB };
     for (ImWchar c : ImGui::GetIO().InputQueueCharacters) ed.brace |= c == '}';
     auto editCb = [](ImGuiInputTextCallbackData* d) -> int {
         Edit& in = *(Edit*)d->UserData;
         if (d->EventFlag != ImGuiInputTextFlags_CallbackAlways) return 0;
+        if (in.lineOp != OpNone)
+        {
+            if (in.preCur >= 0 && in.preCur <= d->BufTextLen && in.preA <= d->BufTextLen && in.preB <= d->BufTextLen)
+            {
+                d->CursorPos = in.preCur;
+                d->SelectionStart = in.preA;
+                d->SelectionEnd = in.preB;
+            }
+            ApplyLineOp(d, in.lineOp);
+            in.lineOp = OpNone; // once: the callback can run again this frame
+            in.done = true;     // and the completion list closes
+            return 0;
+        }
         if (in.accept && in.insert && in.curBefore >= in.wordStart && in.wordStart >= 0)
         {
             // Enter already typed a newline at the caret: take it back, then swap the word for the choice.
@@ -650,6 +872,38 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         changed = true;
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
+
+    // Right-click menu, like other editors.
+    if (ImGui::BeginPopupContextItem("##codectx"))
+    {
+        const ImGuiInputTextState* s = ImGui::GetInputTextState(editId);
+        const bool sel = s && s->HasSelection();
+        auto item = [&](const char* label, const char* keys, int act, int op = OpNone, bool enabled = true) {
+            if (ImGui::MenuItem(label, keys, false, enabled))
+            {
+                g_menuReq = MenuRequest{};
+                g_menuReq.id = editId;
+                g_menuReq.act = act;
+                g_menuReq.lineOp = op;
+            }
+        };
+        item("Undo", "Ctrl+Z", ActUndo);
+        item("Redo", "Ctrl+Y", ActRedo);
+        ImGui::Separator();
+        item(sel ? "Cut" : "Cut line", "Ctrl+X", ActCut);
+        item(sel ? "Copy" : "Copy line", "Ctrl+C", ActCopy);
+        const char* clip = ImGui::GetClipboardText();
+        item("Paste", "Ctrl+V", ActPaste, OpNone, clip && *clip);
+        item("Delete", "Del", ActDelete, OpNone, sel);
+        item("Select all", "Ctrl+A", ActSelectAll);
+        ImGui::Separator();
+        item("Duplicate line", "Ctrl+D", ActLine, OpDuplicate);
+        item("Delete line", "Ctrl+Shift+K", ActLine, OpDeleteLine);
+        item("Move line up", "Alt+Up", ActLine, OpMoveUp);
+        item("Move line down", "Alt+Down", ActLine, OpMoveDown);
+        item("Toggle comment", "Ctrl+/", ActLine, OpComment);
+        ImGui::EndPopup();
+    }
 
     // ImGui's double-click selects up to the next space, so `500;` or `(200)` came with their punctuation.
     // Select just the name or number under the mouse instead, like other editors.

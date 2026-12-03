@@ -376,7 +376,7 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
         if (l.size() < 4 || _stricmp(l.c_str() + l.size() - 4, ".lib") != 0) l += ".lib";
         libs += " \"" + l + "\"";
     }
-    std::string args = "/nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I." + incs + " /DMEMHOOK_CHANNEL=" +
+    std::string args = "/nologo /LD /std:c++20 /EHsc /O1 /MT " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs + " /DMEMHOOK_CHANNEL=" +
                        std::to_string(m_channel) + " \"" + cpp + "\" "
                        "/Fe:\"" + dll + "\" /Fo:\"user_" + std::to_string(n) + ".obj\" "
                        "/link /INCREMENTAL:NO" + libPaths + libs;

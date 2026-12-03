@@ -143,4 +143,6 @@ struct SigMakerResult
     std::string scope;              // "game.exe code" / "all executable memory"
     std::string error;
 };
-SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMakerOptions& opts);
+// coverUntil: the pattern spans at least [address, coverUntil) (a picked range of instructions), then grows
+// past it only if that isn't unique yet. 0 = just as far as uniqueness needs.
+SigMakerResult MakeSignature(const Process& proc, uint64_t address, const SigMakerOptions& opts, uint64_t coverUntil = 0);

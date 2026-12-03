@@ -77,7 +77,7 @@ public:
     // Extra folders and libraries for every build, ';'-separated (Settings > C++ Hooks). The common
     // Windows libraries (user32, gdi32, ...) are always linked, and %APPDATA%\x90\include and \lib are
     // always searched.
-    struct BuildOptions { std::string includeDirs, libDirs, libs; };
+    struct BuildOptions { std::string includeDirs, libDirs, libs; bool warnings = true; }; // warnings off: /W0
     static void SetBuildOptions(const BuildOptions& o);
     static BuildOptions GetBuildOptions();
 

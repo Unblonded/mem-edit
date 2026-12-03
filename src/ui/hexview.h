@@ -18,6 +18,16 @@ public:
     void FocusEdit(uint64_t address, uint64_t selectLen); // byte-edit mode, cursor + region highlighted
     void FocusDisasm(uint64_t address);                   // instruction view at address (for assembling)
     uint64_t Cursor() const { return m_cursor; }
+    // Instruction view: the instructions picked with click + shift-click. home is the first one clicked,
+    // first / last the lowest and highest picked instruction starts. False when only one is picked.
+    bool CodeRange(uint64_t& home, uint64_t& first, uint64_t& last) const
+    {
+        if (!m_disasm || m_cursor == m_selAnchor) return false;
+        home = m_selAnchor;
+        first = SelMin();
+        last = SelMax();
+        return true;
+    }
     // Saved with the app's settings.
     bool* DisasmSetting() { return &m_disasm; }
     int* BytesPerRowSetting() { return &m_bytesPerRow; }
