@@ -81,6 +81,14 @@ public:
     bool FindModule(const std::string& name, ModuleInfo& out) const;
     bool ModuleFromAddress(uint64_t address, ModuleInfo& out) const;
 
+    // One anchor per thread, in creation order (main thread first): the stack slot holding the outermost
+    // return address into kernel32 (where the thread's own frames begin, a fixed distance above its
+    // locals in every run), or the stack top (TEB StackBase) when there is none. Pointer paths name these
+    // THREADSTACK0, THREADSTACK1, ...
+    std::vector<uint64_t> ThreadStackTops() const;
+    // The same for one thread, cached for a second so address expressions can use it every frame.
+    bool ThreadStackTop(int index, uint64_t& out) const;
+
     bool Suspend();
     bool Resume();
     bool IsSuspended() const { return m_suspended; }
@@ -96,6 +104,10 @@ private:
 
     mutable std::mutex m_modMutex;
     std::vector<ModuleInfo> m_modules; // sorted by base
+
+    mutable std::mutex m_stackMutex;
+    mutable std::vector<uint64_t> m_stackTops;
+    mutable ULONGLONG m_stackTopsTick = 0;
 };
 
 // Address expressions such as:  game.exe+1F00   [[game.exe+1F00]+10]+8   7FF6A0001000

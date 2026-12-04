@@ -69,6 +69,28 @@ static_assert(offsetof(Inventory, weapon) == 0x08 && offsetof(Actor, hp) == 0x18
 static World* volatile g_world = nullptr;
 static int g_rebuilds = 0;
 
+// Harder pointer-scanner practice (and what tests/pointerscan_test.cpp checks):
+//   deep value (depth 6, a pointer into the middle of an object, so it needs negative offsets):
+//       [[[[[[TestTarget.exe+g_deep]+10]+18]+8]-20]+0]+2C
+//   big value (an offset larger than the default max offset 1000):
+//       [[TestTarget.exe+g_big]+1A40]+4
+//   stack hero (main()'s local, a thread-stack base):  [THREADSTACK0-xxx]+18 = hero HP
+// Both values are 0x5EED0000 + (pid & FFFF), different every run, for "rescan by value".
+struct Deep6 { char pad[0x2C]; int32_t value; };             // value at +0x2C
+struct Deep5 { Deep6* leaf; };                                // +0x00 -> Deep6
+struct Deep4 { char pad[0x10]; Deep5* next; char pad2[0x28]; };// +0x10 -> Deep5; Deep3 points at +0x30 of this
+struct Deep3 { char pad[0x08]; char* inner; };               // +0x08 -> Deep4 + 0x30 (interior pointer)
+struct Deep2 { char pad[0x18]; Deep3* next; };               // +0x18 -> Deep3
+struct Deep1 { char pad[0x10]; Deep2* next; };               // +0x10 -> Deep2
+struct BigObject { char pad[0x1A40]; struct BigLeaf* leaf; };// +0x1A40 -> leaf
+struct BigLeaf { int32_t tag; int32_t value; };              // value at +0x4
+static_assert(offsetof(Deep6, value) == 0x2C && offsetof(Deep5, leaf) == 0 && offsetof(Deep4, next) == 0x10 && offsetof(Deep3, inner) == 0x08 &&
+              offsetof(Deep2, next) == 0x18 && offsetof(Deep1, next) == 0x10 && offsetof(BigObject, leaf) == 0x1A40 &&
+              offsetof(BigLeaf, value) == 0x4, "pointer-scanner chain offsets shown above");
+static Deep1* volatile g_deep = nullptr;
+static BigObject* volatile g_big = nullptr;
+static Actor* volatile* g_stackHero = nullptr; // where main()'s local lives (for the answers file)
+
 // Allocate the whole World -> Actor -> Inventory -> Weapon graph fresh on the heap, scattering a
 // padding block between each so the objects land at new, unrelated addresses every time.
 static Actor* NewActor(const char* name, int32_t hp, int32_t gold, int32_t ammo)
@@ -110,6 +132,90 @@ static World* BuildWorld()
     w->hero = NewActor("Hero", 100, 250, 30);
     w->enemy = NewActor("Goblin", 40, 15, 6);
     return w;
+}
+
+template <class T> static T* NewScattered()
+{
+    static void* pad[256];
+    static int pi = 0;
+    pad[pi++ % 256] = malloc(1024 + (pi * 389) % 5000);
+    return (T*)calloc(1, sizeof(T));
+}
+
+static void BuildDeep()
+{
+    const int32_t v = (int32_t)(0x5EED0000u | (GetCurrentProcessId() & 0xFFFF));
+    Deep6* d6 = NewScattered<Deep6>();
+    d6->value = v;
+    Deep5* d5 = NewScattered<Deep5>();
+    d5->leaf = d6;
+    Deep4* d4 = NewScattered<Deep4>();
+    d4->next = d5;
+    Deep3* d3 = NewScattered<Deep3>();
+    d3->inner = (char*)d4 + 0x30;
+    Deep2* d2 = NewScattered<Deep2>();
+    d2->next = d3;
+    Deep1* d1 = NewScattered<Deep1>();
+    d1->next = d2;
+    g_deep = d1;
+    BigLeaf* leaf = NewScattered<BigLeaf>();
+    leaf->tag = 0x0B16;
+    leaf->value = v;
+    BigObject* big = NewScattered<BigObject>();
+    big->leaf = leaf;
+    g_big = big;
+}
+
+// --answers <file>: write where everything is (for tests), and poll <file>.cmd for key presses.
+static const char* g_answersPath = nullptr;
+static void WriteAnswers()
+{
+    if (!g_answersPath) return;
+    char tmp[MAX_PATH + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_answersPath);
+    FILE* f = fopen(tmp, "w");
+    if (!f) return;
+    wchar_t modPath[MAX_PATH];
+    GetModuleFileNameW(nullptr, modPath, MAX_PATH);
+    const wchar_t* slash = wcsrchr(modPath, L'\\');
+    char mod[MAX_PATH];
+    WideCharToMultiByte(CP_UTF8, 0, slash ? slash + 1 : modPath, -1, mod, sizeof(mod), nullptr, nullptr);
+    const uint64_t base = (uint64_t)GetModuleHandleW(nullptr);
+    Actor* hero = g_world->hero;
+    Deep6* d5 = ((Deep4*)(g_deep->next->next->inner - 0x30))->next->leaf;
+    fprintf(f, "pid=%lu\nptrsize=%d\nmodule=%s\nbase=%llX\n", GetCurrentProcessId(), (int)sizeof(void*), mod,
+            (unsigned long long)base);
+    fprintf(f, "world_rva=%llX\ndeep_rva=%llX\nbig_rva=%llX\n", (unsigned long long)((uint64_t)&g_world - base),
+            (unsigned long long)((uint64_t)&g_deep - base), (unsigned long long)((uint64_t)&g_big - base));
+    fprintf(f, "hero_hp=%llX\nweapon_ammo=%llX\nhero_hp_value=%d\n", (unsigned long long)(uint64_t)&hero->hp,
+            (unsigned long long)(uint64_t)&hero->inv->weapon->ammo, hero->hp);
+    fprintf(f, "deep_value_addr=%llX\nbig_value_addr=%llX\nunique_value=%d\n", (unsigned long long)(uint64_t)&d5->value,
+            (unsigned long long)(uint64_t)&g_big->leaf->value, d5->value);
+    fprintf(f, "stack_slot=%llX\nrebuilds=%d\nend=1\n", (unsigned long long)(uint64_t)g_stackHero, g_rebuilds);
+    fclose(f);
+    DWORD lastErr = 0;
+    for (int i = 0; i < 500; i++) // a reader (or a virus scanner) may hold the file for a moment
+    {
+        if (MoveFileExA(tmp, g_answersPath, MOVEFILE_REPLACE_EXISTING)) return;
+        lastErr = GetLastError();
+        Sleep(10);
+    }
+    char errPath[MAX_PATH + 8];
+    snprintf(errPath, sizeof(errPath), "%s.err", g_answersPath);
+    if (FILE* e = fopen(errPath, "w")) { fprintf(e, "MoveFileEx failed: %lu\n", lastErr); fclose(e); }
+}
+
+static int PollCommandFile()
+{
+    if (!g_answersPath) return 0;
+    char cmd[MAX_PATH + 8];
+    snprintf(cmd, sizeof(cmd), "%s.cmd", g_answersPath);
+    FILE* f = fopen(cmd, "r");
+    if (!f) return 0;
+    const int c = fgetc(f);
+    fclose(f);
+    DeleteFileA(cmd);
+    return c == EOF ? 0 : c;
 }
 
 static void FreeWorld(World* w)
@@ -225,8 +331,10 @@ static void Draw(double t)
     (void)t;
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    for (int i = 1; i + 1 < argc; i++)
+        if (strcmp(argv[i], "--answers") == 0) g_answersPath = argv[i + 1];
     SetConsoleTitleW(L"TestTarget - practice target for x90");
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     CONSOLE_CURSOR_INFO ci = { 1, FALSE };
@@ -235,7 +343,12 @@ int main()
 
     g_player = NewPlayer(nullptr);
     g_world = BuildWorld();
+    BuildDeep();
+    // A pointer kept in main()'s own frame: found as [THREADSTACK0-xxx]+18 with thread stacks on.
+    Actor* volatile stackHero = g_world->hero;
+    g_stackHero = &stackHero;
     g_counter = (Counter*)calloc(1, sizeof(Counter));
+    WriteAnswers();
     ULONGLONG start = GetTickCount64(), lastPoison = start;
 
     for (;;)
@@ -257,9 +370,11 @@ int main()
         }
         if (!g_poison) lastPoison = now;
 
-        while (_kbhit())
+        int fileKey = PollCommandFile();
+        while (fileKey || _kbhit())
         {
-            int c = _getch();
+            int c = fileKey ? fileKey : _getch();
+            fileKey = 0;
             if (c == 0 || c == 0xE0) { _getch(); continue; }
             switch (toupper(c))
             {
@@ -294,8 +409,10 @@ int main()
                 fresh->hero->inv->gold = old->hero->inv->gold;
                 fresh->hero->inv->weapon->ammo = old->hero->inv->weapon->ammo;
                 g_world = fresh;
+                stackHero = fresh->hero;
                 FreeWorld(old);
                 g_rebuilds++;
+                WriteAnswers();
                 break;
             }
             case 'Q':

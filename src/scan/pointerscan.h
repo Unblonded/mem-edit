@@ -10,97 +10,158 @@
 #include <thread>
 #include <vector>
 
-// A multi-level pointer path:  [[["module"+baseOffset]+off0]+off1]... that resolves to a target.
-// A static base (inside a module) is what makes the path survive a restart - the module reloads at
-// a new address, but module+baseOffset still names the same slot, and the offset chain is stable.
+// A multi-level pointer path that resolves to a target:
+//     [[[base]+off0]+off1]...+offLast
+// The base is a slot whose address is stable across restarts: inside a module image ("game.exe"+1F08,
+// the module may load elsewhere but the offset into it stays), or near the top of a thread's stack
+// (THREADSTACK0-1A8, the n-th thread's stack top minus a fixed amount). Absolute bases only come from
+// old files and are only meaningful in the run of the game that produced them.
 struct PointerChain
 {
-    bool staticBase = false;         // base sits in a module (survives restarts)
-    std::string module;              // module name when staticBase
-    uint64_t baseOffset = 0;         // offset of the base within that module
-    uint64_t base = 0;               // absolute static base address at scan time
-    std::vector<int64_t> offsets;    // forward order: [base]+off0, then +off1, ... last is the add
-    uint64_t resolved = 0;           // what it resolved to (== target when found / after a filter)
+    enum class Base : uint8_t { Module, ThreadStack, Absolute };
+    Base kind = Base::Module;
+    std::string module;            // Base::Module: module name ("game.exe")
+    int thread = 0;                // Base::ThreadStack: index into the thread list (creation order)
+    int64_t baseOffset = 0;        // from the module base (>= 0) or from the stack top (< 0)
+    uint64_t base = 0;             // absolute address of the base slot, at the scan / last rescan
+    std::vector<int64_t> offsets;  // forward order: [base]+off0, then +off1, ... the last one is added, not read
+    uint64_t resolved = 0;         // where the path led at the scan / last rescan (0 = not checked yet)
 
-    // "[[\"mod\"+X]+o0]+o1" - an expression EvaluateAddress understands, for the address list.
+    bool Static() const { return kind != Base::Absolute; }
+    // "game.exe+1F08", "THREADSTACK0-1A8" or "7FF6A0001000"
+    std::string BaseText() const;
+    // An expression EvaluateAddress understands, for the address list / cheat table:
+    //   [["game.exe"+1F08]+10]+48     [THREADSTACK0-1A8]+20
     std::string Expression() const;
 };
 
 struct PointerScanOptions
 {
     uint64_t target = 0;
-    int maxDepth = 4;                // number of offsets (pointer hops); depth 1 = [base]+off
-    uint64_t maxOffset = 0x800;      // largest +offset added at each hop
-    bool allowNegative = false;      // also try offsets down to -maxOffset
-    bool staticOnly = true;          // only keep paths whose base is in a module
-    // The last offset is already known (from the instruction that writes the value, e.g. the 0x48 in
-    // [rcx+0x48]): the first hop then only looks for pointers to target - lastOffset.
+    int maxDepth = 5;                // pointer reads per path; depth 1 = [base]+off
+    uint64_t maxOffset = 0x1000;     // largest offset added at each level
+    bool allowNegative = false;      // also offsets down to -maxOffset (pointers into the middle of an object)
+    // The last offset is known (from the instruction that writes the value, e.g. the 0x48 in [rcx+0x48]):
+    // only paths ending with it are searched, which is much faster and finds far fewer junk paths.
     bool knownLastOffset = false;
     int64_t lastOffset = 0;
-    size_t maxResults = 20000;
+    size_t maxResults = 100000;      // paths kept (shortest first); the total is still counted
 
-    // Which regions to mine for pointer values (the "pointer map").
-    bool includeImage = true;
-    bool includePrivate = true;
-    bool includeMapped = false;
+    // Bases
+    bool threadStacks = false;       // also accept slots near the top of a thread's stack as bases
+    int stackThreads = 4;            // ... of the first N threads (main thread first)
+    uint64_t stackSize = 0x1000;     // ... within this many bytes of the stack top
+    // A path is not continued through a static slot: [["game.exe"+A]+8]+10 where "game.exe"+A points into
+    // the module is just a longer spelling of a shorter static path. Off = every path, many more of them.
+    bool stopAtStatic = true;
+
+    // Memory
+    bool skipCode = true;            // read-only code pages neither hold nor are pointed to by chain links
+    bool includeMapped = false;      // also look for pointers in mapped (file / shared) memory
+    bool pauseTarget = false;        // suspend the game while its memory is read: one consistent snapshot
+    uint64_t maxNodes = 60000000;    // safety cap on the search tree (16 bytes each); deeper levels stop there
 };
 
-// Finds pointer paths to an address by reverse-walking a snapshot of every pointer in the target,
-// then verifies each path against the live process so there are no false positives.
+// What the last scan found, for the UI.
+struct PointerScanStats
+{
+    uint64_t mapSize = 0;            // pointers in the snapshot
+    uint64_t bytesRead = 0;
+    std::vector<uint64_t> levelNodes;// slots that reach the target in exactly k reads (index k-1)
+    int depthReached = 0;            // < maxDepth when the node cap stopped the search
+    double totalPaths = 0;           // every path within the limits (can exceed maxResults by far)
+    uint64_t kept = 0;               // paths collected (<= maxResults)
+    uint64_t droppedLive = 0;        // collected but no longer resolving when checked against the live game
+    bool truncatedResults = false;   // more paths than maxResults
+    bool truncatedNodes = false;     // node cap hit
+    bool paused = false;             // the snapshot was taken with the game suspended
+    int threadStacks = 0;            // stacks used as bases
+};
+
+// Finds pointer paths to an address: snapshot every pointer in the target, then walk backwards one
+// level at a time ("which slots point near an address that reaches the target in k-1 reads?") up to the
+// static slots, and collect the paths shortest first. Every path is re-checked against the live game.
 class PointerScanner
 {
 public:
     ~PointerScanner();
 
+    // Scans the process `proc` is attached to. The scan opens its own handle, so the caller may detach
+    // while it runs (it is better to Cancel first).
     bool Start(const Process& proc, const PointerScanOptions& opts, std::string& error);
+    // Background rescan: re-resolves every path in the live process (modules and thread stacks
+    // re-anchored to where they are now) and keeps those whose end address passes `keep`. `keep` runs on
+    // worker threads, so it must only capture by value and use the Process it is given.
+    using Keep = std::function<bool(const Process& proc, uint64_t resolved)>;
+    bool StartRescan(const Process& proc, Keep keep, std::string& error, uint64_t newTarget = 0);
+    // Convenience: keep the paths that now lead exactly to newTarget.
+    bool StartRescanAddress(const Process& proc, uint64_t newTarget, std::string& error);
+
     void Cancel();
-    void Update();                   // commit a finished scan; call once per frame from the UI
-    void Reset();
+    // Call once per frame. Returns true on the frame a job (scan or rescan) finished and its results
+    // were committed; Busy() turns false on that same frame.
+    bool Update();
+    void Reset();                    // cancel, wait, and forget every result
 
     bool Busy() const { return m_busy; }
+    bool LastWasRescan() const { return m_lastWasRescan; }
     float Progress() const;
+    std::string Phase() const;
     double LastDurationMs() const { return m_lastMs; }
     const std::string& LastError() const { return m_lastError; }
-    const char* Phase() const { return m_phase.load(); }
 
     const std::vector<PointerChain>& Results() const { return m_results; }
-    uint64_t PointerMapSize() const { return m_mapSize; }
+    // Bumped every time Results() changes (scan, rescan, load, reset), so views can re-sync.
+    uint64_t Generation() const { return m_generation; }
+    const PointerScanStats& Stats() const { return m_stats; }
+    uint64_t PointerMapSize() const { return m_stats.mapSize; }
     uint64_t LastTarget() const { return m_lastTarget; }
+    size_t RescanBefore() const { return m_rescanBefore; }
 
-    // Re-resolve every current path against the live process and keep only those that now equal
-    // newTarget. This is the "rescan after a restart" step that proves which paths are stable.
-    // Returns how many paths remain.
+    // Synchronous rescans on the calling thread (small lists, tests).
     size_t Filter(const Process& proc, uint64_t newTarget);
-    // The same, keeping the paths whose end address passes `keep` (e.g. "holds the value 100"), so the
-    // value's new address doesn't have to be found first. A path whose module isn't loaded is dropped.
-    size_t FilterWhere(const Process& proc, const std::function<bool(uint64_t resolved)>& keep);
+    size_t FilterWhere(const Process& proc, const Keep& keep);
 
-    // The paths as a text file, to check them again after x90 itself was closed.
+    // The paths as a text file, to check them again after the game or x90 restarted.
     bool Save(const std::wstring& path, std::string& error) const;
     bool Load(const std::wstring& path, std::string& error);
 
+    // Re-resolve one path in `proc` (re-anchoring its base). False when a read fails or a module /
+    // thread is gone. `base` receives the base slot's current address.
+    static bool Resolve(const Process& proc, const PointerChain& ch, uint64_t& resolved, uint64_t* base = nullptr,
+                        const std::vector<uint64_t>* stackTops = nullptr);
+
 private:
-    void Run(const Process* proc, PointerScanOptions opts);
+    void Run(DWORD pid, PointerScanOptions opts);
+    void RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep keep);
+    void SetPhase(const std::string& p);
+    void Finish(std::unique_ptr<std::vector<PointerChain>> res, const PointerScanStats* stats, double ms,
+                const std::string& error, uint64_t target);
 
     std::vector<PointerChain> m_results;
-    uint64_t m_mapSize = 0;
+    PointerScanStats m_stats;
     uint64_t m_lastTarget = 0;
+    uint64_t m_generation = 0;
+    size_t m_rescanBefore = 0;
+    bool m_lastWasRescan = false;
 
     std::atomic<bool> m_busy{ false };
     std::atomic<bool> m_cancel{ false };
     std::atomic<uint64_t> m_done{ 0 };
     std::atomic<uint64_t> m_total{ 1 };
-    std::atomic<const char*> m_phase{ "" };
 
     std::thread m_thread;
     double m_lastMs = 0;
     std::string m_lastError;
 
-    std::mutex m_mutex;
-    std::unique_ptr<std::vector<PointerChain>> m_pending;
+    mutable std::mutex m_mutex;      // guards everything below
+    std::string m_phase;
+    bool m_jobRescan = false;
     bool m_pendingReady = false;
+    std::unique_ptr<std::vector<PointerChain>> m_pending;
+    PointerScanStats m_pendingStats;
+    bool m_pendingHasStats = false;
     std::string m_pendingError;
     double m_pendingMs = 0;
-    uint64_t m_pendingMapSize = 0;
     uint64_t m_pendingTarget = 0;
 };
