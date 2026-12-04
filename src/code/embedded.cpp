@@ -218,17 +218,21 @@ static bool Inject_ThreadHijack(HANDLE proc, const std::wstring& dll, unsigned w
 
     auto loadLib = (uint64_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
 
-    // Write a small shellcode stub:
-    //   sub rsp, 0x28           ; shadow space
-    //   mov rcx, <dllPath>      ; arg1 = path
-    //   mov rax, <LoadLibraryW> ; function
-    //   call rax
-    //   add rsp, 0x28           ; restore
-    //   mov rax, <originalRip>  ; resume address
-    //   jmp rax                 ; return to where we hijacked
-    uint8_t stub[64];
+    // Write a shellcode stub that saves all volatile registers, calls LoadLibraryW,
+    // restores the registers, and jumps back to the original RIP via an indirect jump
+    // so that no register is left clobbered.
+    uint8_t stub[128];
     int p = 0;
-    // sub rsp, 0x28
+    // Save flags and all volatile registers (the call would trash them)
+    stub[p++] = 0x9C;                                     // pushfq
+    stub[p++] = 0x50;                                     // push rax
+    stub[p++] = 0x51;                                     // push rcx
+    stub[p++] = 0x52;                                     // push rdx
+    stub[p++] = 0x41; stub[p++] = 0x50;                   // push r8
+    stub[p++] = 0x41; stub[p++] = 0x51;                   // push r9
+    stub[p++] = 0x41; stub[p++] = 0x52;                   // push r10
+    stub[p++] = 0x41; stub[p++] = 0x53;                   // push r11
+    // sub rsp, 0x28 (shadow space)
     stub[p++] = 0x48; stub[p++] = 0x83; stub[p++] = 0xEC; stub[p++] = 0x28;
     // mov rcx, imm64 (dll path)
     stub[p++] = 0x48; stub[p++] = 0xB9;
@@ -240,12 +244,21 @@ static bool Inject_ThreadHijack(HANDLE proc, const std::wstring& dll, unsigned w
     stub[p++] = 0xFF; stub[p++] = 0xD0;
     // add rsp, 0x28
     stub[p++] = 0x48; stub[p++] = 0x83; stub[p++] = 0xC4; stub[p++] = 0x28;
-    // mov rax, imm64 (original RIP)
-    stub[p++] = 0x48; stub[p++] = 0xB8;
+    // Restore all volatile registers and flags
+    stub[p++] = 0x41; stub[p++] = 0x5B;                   // pop r11
+    stub[p++] = 0x41; stub[p++] = 0x5A;                   // pop r10
+    stub[p++] = 0x41; stub[p++] = 0x59;                   // pop r9
+    stub[p++] = 0x41; stub[p++] = 0x58;                   // pop r8
+    stub[p++] = 0x5A;                                     // pop rdx
+    stub[p++] = 0x59;                                     // pop rcx
+    stub[p++] = 0x58;                                     // pop rax
+    stub[p++] = 0x9D;                                     // popfq
+    // jmp qword ptr [rip+0] — indirect jump through the 8-byte address that follows,
+    // so we return to the original RIP without clobbering any register.
+    stub[p++] = 0xFF; stub[p++] = 0x25;
+    stub[p++] = 0x00; stub[p++] = 0x00; stub[p++] = 0x00; stub[p++] = 0x00;
     uint64_t origRip = ctx.Rip;
     memcpy(&stub[p], &origRip, 8); p += 8;
-    // jmp rax
-    stub[p++] = 0xFF; stub[p++] = 0xE0;
 
     void* stubMem = VirtualAllocEx(proc, nullptr, (SIZE_T)p, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!stubMem)
@@ -256,11 +269,27 @@ static bool Inject_ThreadHijack(HANDLE proc, const std::wstring& dll, unsigned w
         CloseHandle(thread);
         return false;
     }
-    WriteProcessMemory(proc, stubMem, stub, (SIZE_T)p, nullptr);
+    if (!WriteProcessMemory(proc, stubMem, stub, (SIZE_T)p, nullptr))
+    {
+        error = "Could not write the hijack stub to the target.";
+        VirtualFreeEx(proc, stubMem, 0, MEM_RELEASE);
+        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+        ResumeThread(thread);
+        CloseHandle(thread);
+        return false;
+    }
 
     // Redirect RIP to our stub and resume.
     ctx.Rip = (DWORD64)(uintptr_t)stubMem;
-    SetThreadContext(thread, &ctx);
+    if (!SetThreadContext(thread, &ctx))
+    {
+        error = "SetThreadContext failed (error " + std::to_string(GetLastError()) + ").";
+        VirtualFreeEx(proc, stubMem, 0, MEM_RELEASE);
+        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+        ResumeThread(thread);
+        CloseHandle(thread);
+        return false;
+    }
     ResumeThread(thread);
 
     // Wait for LoadLibrary to run by polling for the module to appear.
@@ -357,7 +386,7 @@ struct MMapData
 __declspec(safebuffers)
 static void __stdcall MMapShellcode(MMapData* pData)
 {
-    if (!pData) { pData->hMod = (HINSTANCE)0x404040; return; }
+    if (!pData) return;
 
     BYTE* pBase = pData->pbase;
     auto* pOpt = &reinterpret_cast<IMAGE_NT_HEADERS*>(
@@ -671,11 +700,21 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
     }
 #endif
 
-    // Write PE header (first 0x1000 bytes)
-    if (!WriteProcessMemory(proc, pTargetBase, pSrcData, 0x1000, nullptr))
+    // Helper: free the stubs we allocated in the target on any failure path.
+    auto freeStubs = [&]() {
+#ifdef _WIN64
+        if (data.pCxxThrowStub)   VirtualFreeEx(proc, data.pCxxThrowStub, 0, MEM_RELEASE);
+        if (data.pRtlPcTrampoline) VirtualFreeEx(proc, data.pRtlPcTrampoline, 0, MEM_RELEASE);
+#endif
+    };
+
+    // Write PE header
+    DWORD headerSize = std::min<DWORD>(pOldOptHeader->SizeOfHeaders, fileSize);
+    if (!WriteProcessMemory(proc, pTargetBase, pSrcData, headerSize, nullptr))
     {
         error = "Could not write PE header to target (error " + std::to_string(GetLastError()) + ").";
         VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
+        freeStubs();
         return false;
     }
 
@@ -691,6 +730,7 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
             {
                 error = "Could not map section to target (error " + std::to_string(GetLastError()) + ").";
                 VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
+                freeStubs();
                 return false;
             }
         }
@@ -703,6 +743,7 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
     {
         error = "Could not allocate mapping data in target.";
         VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
+        freeStubs();
         return false;
     }
     if (!WriteProcessMemory(proc, pMappingAlloc, &data, sizeof(MMapData), nullptr))
@@ -710,6 +751,7 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
         error = "Could not write mapping data to target.";
         VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
         VirtualFreeEx(proc, pMappingAlloc, 0, MEM_RELEASE);
+        freeStubs();
         return false;
     }
 
@@ -721,6 +763,7 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
         error = "Could not allocate shellcode in target.";
         VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
         VirtualFreeEx(proc, pMappingAlloc, 0, MEM_RELEASE);
+        freeStubs();
         return false;
     }
     if (!WriteProcessMemory(proc, pShellcode, MMapShellcode, 0x1000, nullptr))
@@ -729,6 +772,7 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
         VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
         VirtualFreeEx(proc, pMappingAlloc, 0, MEM_RELEASE);
         VirtualFreeEx(proc, pShellcode, 0, MEM_RELEASE);
+        freeStubs();
         return false;
     }
 
@@ -740,6 +784,7 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
         VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
         VirtualFreeEx(proc, pMappingAlloc, 0, MEM_RELEASE);
         VirtualFreeEx(proc, pShellcode, 0, MEM_RELEASE);
+        freeStubs();
         return false;
     }
     CloseHandle(hThread);
@@ -772,6 +817,7 @@ static bool Inject_ManualMap(HANDLE proc, const std::wstring& dll, unsigned wait
             VirtualFreeEx(proc, pTargetBase, 0, MEM_RELEASE);
             VirtualFreeEx(proc, pMappingAlloc, 0, MEM_RELEASE);
             VirtualFreeEx(proc, pShellcode, 0, MEM_RELEASE);
+            freeStubs();
             return false;
         }
         if (hCheck == (HINSTANCE)0x505050)
