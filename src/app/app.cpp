@@ -6120,7 +6120,11 @@ void App::DrawPointerScan()
     if (ImGui::BeginCombo("##ptrvtype", ValueTypeName(m_ptrValueType)))
     {
         for (int t = (int)ValueType::Int8; t <= (int)ValueType::Double; t++)
-            if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_ptrValueType == t)) m_ptrValueType = (ValueType)t;
+            if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_ptrValueType == t))
+            {
+                m_ptrValueType = (ValueType)t;
+                m_ptrViewDirty = true;
+            }
         ImGui::EndCombo();
     }
     ImGui::SetItemTooltip("The value's type: for the Value column, rescans by value, and entries added to the list.");
@@ -6375,6 +6379,10 @@ void App::DrawPointerScan()
     if (ImGui::Button("Select all")) std::fill(m_ptrSelected.begin(), m_ptrSelected.end(), (char)1);
     ImGui::SameLine();
     if (ImGui::Button("Clear")) { std::fill(m_ptrSelected.begin(), m_ptrSelected.end(), (char)0); m_ptrAnchor = -1; }
+    ImGui::SameLine();
+    if (ImGui::Button("Re-sort")) m_ptrViewDirty = true;
+    ImGui::SetItemTooltip("Click a column header to sort by it. Sorting by Value uses the values at that moment;\n"
+                          "this sorts again by what the paths lead to now.");
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("%d selected  -  shift/ctrl-click to multi-select", selN);
@@ -6387,16 +6395,50 @@ void App::DrawPointerScan()
         ImGui::TableSetupColumn("Base", ImGuiTableColumnFlags_WidthFixed, Px(190), 0);
         ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 0, 1);
         ImGui::TableSetupColumn("Points to", ImGuiTableColumnFlags_WidthFixed, Px(130), 2);
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort, Px(100), 3);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending,
+                                Px(100), 3);
         ImGui::TableHeadersRow();
 
         // (Re)sort the display order when the user clicks a header or the results change.
         if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs())
         {
-            if (specs->SpecsDirty || resultsChanged)
+            if (specs->SpecsDirty || resultsChanged || m_ptrViewDirty)
             {
                 const int col = specs->SpecsCount > 0 ? specs->Specs[0].ColumnUserID : -1;
                 const bool asc = specs->SpecsCount == 0 || specs->Specs[0].SortDirection != ImGuiSortDirection_Descending;
+                m_ptrViewDirty = false;
+
+                // Sorting by value: read where every path leads now, once (a snapshot; values that change
+                // later don't move rows until the next sort). Paths that are broken or don't read sort last.
+                std::vector<double> vals;
+                std::vector<char> has;
+                if (col == 3)
+                {
+                    const size_t n = results.size();
+                    const ValueType vt = m_ptrValueType;
+                    const size_t vs = ValueTypeSize(vt);
+                    vals.assign(n, 0.0);
+                    has.assign(n, 0);
+                    if (attached && vs && vs <= 8 && n)
+                    {
+                        const unsigned nt = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+                        const size_t per = (n + nt - 1) / nt;
+                        std::vector<std::thread> workers;
+                        for (size_t lo = 0; lo < n; lo += per)
+                            workers.emplace_back([&, lo] {
+                                const size_t hi = std::min(n, lo + per);
+                                for (size_t i = lo; i < hi; i++)
+                                {
+                                    uint64_t a = 0;
+                                    uint8_t b[8] = {};
+                                    if (!PointerScanner::Resolve(m_proc, results[i], a) || !m_proc.ReadExact(a, b, vs)) continue;
+                                    const double v = NumericAsDouble(vt, b);
+                                    if (v == v) { vals[i] = v; has[i] = 1; } // NaN sorts with the unreadable ones
+                                }
+                            });
+                        for (std::thread& w : workers) w.join();
+                    }
+                }
                 auto baseLess = [](const PointerChain& x, const PointerChain& y) {
                     if (x.kind != y.kind) return x.kind < y.kind;
                     if (x.kind == PointerChain::Base::Module && x.module != y.module)
@@ -6416,7 +6458,13 @@ void App::DrawPointerScan()
                     if (col == 2) return x.resolved < y.resolved;
                     return pathLess(x, y);
                 };
-                if (col >= 0) // no sort column = the scan's own order (shortest first)
+                if (col == 3)
+                    std::stable_sort(m_ptrOrder.begin(), m_ptrOrder.end(), [&](int a, int b) {
+                        if (has[a] != has[b]) return has[a] > has[b]; // unreadable last either way
+                        if (has[a] && vals[a] != vals[b]) return asc ? vals[a] < vals[b] : vals[a] > vals[b];
+                        return pathLess(results[a], results[b]); // equal values: shortest path first
+                    });
+                else if (col >= 0) // no sort column = the scan's own order (shortest first)
                     std::stable_sort(m_ptrOrder.begin(), m_ptrOrder.end(), [&](int a, int b) {
                         return asc ? cmp(results[a], results[b]) : cmp(results[b], results[a]);
                     });

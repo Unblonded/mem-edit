@@ -650,6 +650,7 @@ private:
     std::vector<char> m_ptrSelected; // per-result selection flag (index-aligned to results)
     std::vector<int> m_ptrOrder;     // display order (sorted) into results
     int m_ptrAnchor = -1;            // last-clicked display row, for shift-range select
+    bool m_ptrViewDirty = false;     // re-sort on the next frame (value type changed, Refresh clicked)
 
     // AOB (array of bytes) scan, signature maker and signature list
     AobScanner m_aob;
