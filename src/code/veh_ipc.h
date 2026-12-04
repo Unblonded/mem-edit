@@ -10,7 +10,7 @@
 namespace vehipc
 {
 constexpr uint32_t kMagic = 0x31484556;   // 'VEH1'
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
 constexpr int kSlots = 4;                 // DR0-DR3
 constexpr uint32_t kMaxHits = 16384;      // ring buffer of recent hits
 
@@ -30,7 +30,7 @@ struct Hit
     uint64_t gp[16];    // rax rcx rdx rbx rsp rbp rsi rdi r8..r15
     uint64_t flags;
     uint32_t slot;      // which watch fired
-    uint32_t _pad;
+    volatile uint32_t seq; // hitSeq value of this hit, stored last: the entry is complete once it matches
 };
 
 struct Block

@@ -155,7 +155,20 @@ void VehTracer::PollLoop()
             if (seq - m_tail > kMaxHits) m_tail = seq - kMaxHits;
             while (m_tail != seq && !m_stop)
             {
-                Hit h = m_block->hits[m_tail % kMaxHits]; // copy out
+                const Hit& src = m_block->hits[m_tail % kMaxHits];
+                const uint32_t want = m_tail + 1;
+                // hitSeq is bumped before the agent fills the entry: wait (next poll) until it has
+                // published this one.
+                if (src.seq != want) break;
+                MemoryBarrier();
+                Hit h = src; // copy out
+                MemoryBarrier();
+                if (src.seq != want)
+                {
+                    // Overwritten by a later lap while copying: we fell a full ring behind.
+                    m_tail++;
+                    continue;
+                }
                 if (h.slot < (uint32_t)kSlots)
                 {
                     TraceRegs r;

@@ -250,6 +250,7 @@ void UnityDumper::Run(DWORD pid)
     b->cancel = 0;
     b->progress = 0;
     b->total = 0;
+    b->status = kRunning; // not the previous dump's kDone: "handled == req" alone must not look finished
     MemoryBarrier();
     const uint32_t req = b->request + 1;
     b->request = req;

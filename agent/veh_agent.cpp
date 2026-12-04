@@ -312,6 +312,9 @@ static void RecordHit(int slot, CONTEXT* c)
     for (int g = 0; g < 16; g++) h.gp[g] = gp[g];
     h.flags = c->EFlags;
     h.slot = (uint32_t)slot;
+    // Publish: the host takes an entry only once its seq matches, so it never copies a half-written
+    // hit (or a stale one from the previous lap of the ring).
+    InterlockedExchange((volatile LONG*)&h.seq, (LONG)seq);
 }
 
 static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep)

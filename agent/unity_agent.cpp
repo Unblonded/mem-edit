@@ -420,6 +420,8 @@ DWORD WINAPI Worker(LPVOID)
     {
         if (g_blk->request != g_blk->handled)
         {
+            g_blk->status = kRunning; // before handled, so the host never sees the last dump's kDone
+            MemoryBarrier();
             g_blk->handled = g_blk->request;
             RunDump();
         }

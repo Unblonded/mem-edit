@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <cstring>
+#include <algorithm>
 #include <vector>
 #include "code/pattern.h"
 #include "core/target.h"
@@ -86,7 +87,9 @@ static void* WriteDllPath(HANDLE proc, const std::wstring& dll, std::string& err
     return remote;
 }
 
-static bool WaitAndCheck(HANDLE th, void* remote, HANDLE proc, unsigned waitMs, std::string& error)
+static HMODULE FindModuleByName(HANDLE proc, const wchar_t* dllName);
+
+static bool WaitAndCheck(HANDLE th, void* remote, HANDLE proc, const std::wstring& dll, unsigned waitMs, std::string& error)
 {
     bool finished = WaitForSingleObject(th, waitMs) == WAIT_OBJECT_0;
     DWORD code = 0;
@@ -94,6 +97,13 @@ static bool WaitAndCheck(HANDLE th, void* remote, HANDLE proc, unsigned waitMs, 
     CloseHandle(th);
     if (finished && remote) VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
     if (!finished) { error = "The target did not finish loading the DLL (frozen, or paused in a debugger?)."; return false; }
+    // The exit code is only the low 32 bits of the HMODULE, which are 0 for a DLL loaded at a
+    // 4 GB-aligned base: check the module list before calling that a failure.
+    if (!code)
+    {
+        const size_t sep = dll.find_last_of(L"\\/");
+        if (FindModuleByName(proc, sep == std::wstring::npos ? dll.c_str() : dll.c_str() + sep + 1)) return true;
+    }
     if (!code) { error = "LoadLibrary failed inside the target (blocked by the game or anti-cheat, or a missing dependency)."; return false; }
     return true;
 }
@@ -114,7 +124,7 @@ static bool Inject_CreateRemoteThread(HANDLE proc, const std::wstring& dll, unsi
         VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
         return false;
     }
-    return WaitAndCheck(th, remote, proc, waitMs, error);
+    return WaitAndCheck(th, remote, proc, dll, waitMs, error);
 }
 
 // ---------------------------------------------------------------------------
@@ -150,7 +160,7 @@ static bool Inject_NtCreateThreadEx(HANDLE proc, const std::wstring& dll, unsign
         VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
         return false;
     }
-    return WaitAndCheck(th, remote, proc, waitMs, error);
+    return WaitAndCheck(th, remote, proc, dll, waitMs, error);
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +273,7 @@ static bool Inject_ThreadHijack(HANDLE proc, const std::wstring& dll, unsigned w
         DWORD needed = 0;
         if (EnumProcessModules(proc, mods, sizeof(mods), &needed))
         {
-            int count = (int)(needed / sizeof(HMODULE));
+            int count = (int)(std::min<DWORD>(needed, sizeof(mods)) / sizeof(HMODULE)); // needed can exceed the array
             // Check if the DLL basename is now loaded.
             const wchar_t* dllSlash = wcsrchr(dll.c_str(), L'\\');
             const wchar_t* dllBase = dllSlash ? dllSlash + 1 : dll.c_str();
@@ -875,7 +885,7 @@ static HMODULE FindModuleByName(HANDLE proc, const wchar_t* dllName)
     HMODULE mods[1024];
     DWORD needed = 0;
     if (!EnumProcessModules(proc, mods, sizeof(mods), &needed)) return nullptr;
-    int count = (int)(needed / sizeof(HMODULE));
+    int count = (int)(std::min<DWORD>(needed, sizeof(mods)) / sizeof(HMODULE)); // needed can exceed the array
     for (int i = 0; i < count; i++)
     {
         wchar_t name[MAX_PATH];
