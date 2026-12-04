@@ -322,6 +322,7 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
     FillRegContext(rc, regs);
 
     int bestScore = -1, bestLen = 0;
+    std::vector<int> tied; // every length with bestScore
     ZydisDecodedInstruction best{};
     ZydisDecodedOperand bestOps[ZYDIS_MAX_OPERAND_COUNT];
     for (size_t k = 1; k <= span; k++)
@@ -348,6 +349,55 @@ TraceHit DecodeTraceHit(HANDLE process, bool is64, uint64_t ipAfter, const Trace
             bestLen = (int)k;
             best = ins;
             memcpy(bestOps, ops, sizeof(ops));
+            tied.clear();
+        }
+        if (score == bestScore) tied.push_back((int)k);
+    }
+
+    // Several instructions can end at ipAfter and touch the same memory: with and without a prefix
+    // (48 89 05 .. "mov qword [rip+x], rax" vs 89 05 .. "mov dword [rip+x], eax"). Decode forward from
+    // further back, where instruction boundaries resynchronise, and keep the start those walks land
+    // on; if that can't be read, the longest (the prefix belongs to the instruction far more often).
+    if (tied.size() > 1)
+    {
+        int pick = tied.back();
+        uint8_t pre[96];
+        const uint64_t pf = ipAfter >= sizeof(pre) ? ipAfter - sizeof(pre) : 0;
+        const size_t pn = (size_t)(ipAfter - pf);
+        SIZE_T pg = 0;
+        if (pn > 32 && ReadProcessMemory(process, (LPCVOID)pf, pre, pn, &pg) && pg == pn)
+        {
+            std::vector<int> votes(tied.size(), 0);
+            for (size_t o = 0; o < 32; o++)
+            {
+                std::vector<size_t> starts;
+                size_t at = o;
+                while (at < pn)
+                {
+                    ZydisDecodedInstruction t;
+                    if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, pre + at, pn - at, &t))) break;
+                    starts.push_back(at);
+                    at += t.length;
+                }
+                if (at != pn) continue; // didn't stay in step with the real stream up to ipAfter
+                for (size_t c = 0; c < tied.size(); c++)
+                    if (std::find(starts.begin(), starts.end(), pn - (size_t)tied[c]) != starts.end()) votes[c]++;
+            }
+            size_t bi = tied.size() - 1;
+            for (size_t c = 0; c < tied.size(); c++)
+                if (votes[c] > votes[bi]) bi = c;
+            pick = tied[bi];
+        }
+        if (pick != bestLen)
+        {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, buf + span - pick, (size_t)pick, &ins, ops)))
+            {
+                bestLen = pick;
+                best = ins;
+                memcpy(bestOps, ops, sizeof(ops));
+            }
         }
     }
 

@@ -388,17 +388,20 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep)
 static void ApplyConfig()
 {
     DWORD newMode = g_block->mode;
+    bool clearDr = false;
     EnterCriticalSection(&g_cs);
     if (newMode != g_mode)
     {
         // Switching methods: tear down the old one first.
         if (g_mode == 1) ClearGuards();
+        else clearDr = true; // leaving hardware mode: the threads still hold its debug registers
         g_mode = newMode;
         if (g_mode == 0) { LeaveCriticalSection(&g_cs); ArmAllThreads(); return; }
     }
     if (g_mode == 1) SetupGuards();
     LeaveCriticalSection(&g_cs);
-    if (g_mode == 0) ArmAllThreads(); // hardware mode also needs new threads armed
+    // Hardware mode also needs new threads armed; in page-guard mode the same pass clears the DRs.
+    if (g_mode == 0 || clearDr) ArmAllThreads();
 }
 
 static DWORD WINAPI AgentMain(LPVOID)
