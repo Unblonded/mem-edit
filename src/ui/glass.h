@@ -1,7 +1,9 @@
 #pragma once
 #include "imgui.h"
+#include "code/headerindex.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -76,6 +78,8 @@ struct CodeAssist
 {
     std::vector<std::string> names;                          // extra words, e.g. the game's module names
     std::function<std::string(const std::string& line)> hover; // tooltip for a hovered line ("" = none)
+    std::shared_ptr<const HeaderIndex::Data> headers;          // what the code's #includes declare (HeaderIndex)
+    std::string headerStatus;                                  // HeaderIndex::Status(), shown under the list
 };
 bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine = 0,
                 bool scrollToMark = false, const CodeAssist* assist = nullptr);

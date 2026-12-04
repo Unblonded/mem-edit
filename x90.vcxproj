@@ -115,6 +115,7 @@
     <ClCompile Include="src\code\opcodes.cpp" />
     <ClCompile Include="src\code\hookdocs.cpp" />
     <ClCompile Include="src\code\onlinedocs.cpp" />
+    <ClCompile Include="src\code\headerindex.cpp" />
     <ClCompile Include="src\app\docsview.cpp" />
     <ClCompile Include="src\code\asmline.cpp" />
     <ClCompile Include="src\scan\pointerscan.cpp" />
@@ -193,6 +194,7 @@
     <ClInclude Include="src\code\opcodes.h" />
     <ClInclude Include="src\code\hookdocs.h" />
     <ClInclude Include="src\code\onlinedocs.h" />
+    <ClInclude Include="src\code\headerindex.h" />
     <ClInclude Include="src\code\docmodel.h" />
     <ClInclude Include="src\code\asmline.h" />
     <ClInclude Include="src\scan\pointerscan.h" />

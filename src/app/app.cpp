@@ -5157,6 +5157,11 @@ bool App::CodeBox(const char* id, std::string& text, const ImVec2& size, int lan
                 for (const ModuleInfo& m : m_proc.Modules()) m_codeAssist.names.push_back(m.name);
             if (!m_codeAssist.hover) m_codeAssist.hover = [this](const std::string& line) { return CodeHoverTip(line); };
         }
+        // And whatever its #includes declare, read in the background (searched like a build does).
+        static const std::string userInclude = WideToUtf8(DataDir().c_str()) + "\\include";
+        HeaderIndex::Watch(id, text, userInclude + ";" + m_cppIncludeDirs, CppHook::SystemIncludeDirs());
+        m_codeAssist.headers = HeaderIndex::Current();
+        m_codeAssist.headerStatus = HeaderIndex::Status();
         return Glass::CodeEditor(id, text, size, lang, m_mono, markLine, scrollToMark, &m_codeAssist);
     }
     if (m_mono) ImGui::PushFont(m_mono);

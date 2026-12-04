@@ -42,6 +42,9 @@ public:
     bool Available(std::string& whyNot) const; // is a C++ compiler (cl.exe via vswhere) reachable? Never blocks.
     static void WarmUp();    // start looking for the compiler in the background (x90 calls it at startup)
     static bool Searching(); // the first search hasn't finished yet
+    // The compiler's own header folders (MSVC, then the Windows SDK's ucrt / um / shared / winrt),
+    // ';'-separated, for the editor's completion. "" until the compiler has been found. Never blocks.
+    static std::string SystemIncludeDirs();
     // Where to get it: the free Build Tools installer (pick "Desktop development with C++").
     static constexpr const char* kBuildToolsUrl = "https://visualstudio.microsoft.com/visual-cpp-build-tools/";
 

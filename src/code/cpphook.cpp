@@ -110,6 +110,105 @@ void CppHook::WarmUp()
     std::thread([] { FinishSearch(SearchVcvars()); }).detach();
 }
 
+namespace
+{
+std::string ReadFirstLine(const std::string& path)
+{
+    std::string s;
+    if (!ReadTextFile(path, s)) return {};
+    const size_t e = s.find_first_of("\r\n");
+    if (e != std::string::npos) s.resize(e);
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    return s;
+}
+
+// Highest-numbered subfolder of `dir` (version folders like 10.0.22621.0 / 14.40.33807).
+std::string HighestVersionDir(const std::string& dir, const char* mustHave)
+{
+    std::string best;
+    std::vector<int> bestKey;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    do
+    {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !isdigit((unsigned char)fd.cFileName[0])) continue;
+        if (mustHave && GetFileAttributesA((dir + "\\" + fd.cFileName + "\\" + mustHave).c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        std::vector<int> key;
+        for (const char* p = fd.cFileName; *p;)
+        {
+            key.push_back(atoi(p));
+            while (*p && *p != '.') p++;
+            if (*p) p++;
+        }
+        if (best.empty() || key > bestKey) { best = fd.cFileName; bestKey = key; }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return best;
+}
+
+std::string FindSystemIncludeDirs(const std::string& vcvars)
+{
+    std::vector<std::string> dirs;
+    // ...\VC\Auxiliary\Build\vcvars64.bat  ->  ...\VC\Tools\MSVC\<default version>\include
+    const size_t aux = vcvars.rfind("\\Auxiliary\\Build\\");
+    if (aux != std::string::npos)
+    {
+        const std::string vc = vcvars.substr(0, aux);
+        std::string ver = ReadFirstLine(vc + "\\Auxiliary\\Build\\Microsoft.VCToolsVersion.default.txt");
+        if (ver.empty()) ver = HighestVersionDir(vc + "\\Tools\\MSVC", "include");
+        if (!ver.empty()) dirs.push_back(vc + "\\Tools\\MSVC\\" + ver + "\\include");
+    }
+    // Windows SDK: HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots\KitsRoot10 + Include\<highest>
+    char root[MAX_PATH] = {};
+    DWORD size = sizeof(root);
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", "KitsRoot10",
+                     RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, nullptr, root, &size) != ERROR_SUCCESS)
+    {
+        size = sizeof(root);
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", "KitsRoot10",
+                         RRF_RT_REG_SZ, nullptr, root, &size) != ERROR_SUCCESS)
+            root[0] = 0;
+    }
+    if (root[0])
+    {
+        std::string inc = root;
+        while (!inc.empty() && inc.back() == '\\') inc.pop_back();
+        inc += "\\Include";
+        const std::string ver = HighestVersionDir(inc, "um\\windows.h");
+        if (!ver.empty())
+            for (const char* sub : { "ucrt", "um", "shared", "winrt" }) dirs.push_back(inc + "\\" + ver + "\\" + sub);
+    }
+    std::string out;
+    for (const std::string& d : dirs)
+        if (GetFileAttributesA(d.c_str()) != INVALID_FILE_ATTRIBUTES) out += (out.empty() ? "" : ";") + d;
+    return out;
+}
+} // namespace
+
+std::string CppHook::SystemIncludeDirs()
+{
+    static std::mutex m;
+    static std::string cached, cachedFor;
+    std::string vc;
+    {
+        std::lock_guard<std::mutex> lock(g_compilerMutex);
+        vc = g_vcvars;
+    }
+    if (vc.empty())
+    {
+        WarmUp();
+        return {};
+    }
+    std::lock_guard<std::mutex> lock(m);
+    if (cachedFor != vc)
+    {
+        cached = FindSystemIncludeDirs(vc);
+        cachedFor = vc;
+    }
+    return cached;
+}
+
 bool CppHook::Searching()
 {
     std::lock_guard<std::mutex> lock(g_compilerMutex);

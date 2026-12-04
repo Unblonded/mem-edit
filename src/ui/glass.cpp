@@ -13,6 +13,7 @@ namespace ImStb
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 
 namespace
 {
@@ -392,15 +393,63 @@ struct Completion
 Completion g_comp;
 
 // What can complete the word text[wordStart, cur).
+// A header / code symbol as a completion entry.
+Syntax::CodeWord WordOf(const HeaderIndex::Symbol& s)
+{
+    using K = HeaderIndex::Kind;
+    Syntax::CodeWord w{ s.name, s.name, s.detail, Syntax::WordKind::Name, s.file };
+    switch (s.kind)
+    {
+    case K::Function:
+    case K::Method: w.kind = Syntax::WordKind::Function; w.insert += "("; break;
+    case K::Macro:
+        if (s.detail.size() > 8 + s.name.size() && s.detail[8 + s.name.size()] == '(')
+        {
+            w.kind = Syntax::WordKind::Function;
+            w.insert += "(";
+        }
+        break;
+    case K::Type: w.kind = Syntax::WordKind::Type; break;
+    case K::Field: w.kind = Syntax::WordKind::Member; break;
+    default: break;
+    }
+    return w;
+}
+
+// What the code being edited declares itself (its structs' members, typedefs), re-read when it changes.
+const HeaderIndex::FileResult& ParsedCode(const std::string& text)
+{
+    static std::string last;
+    static HeaderIndex::FileResult parsed;
+    static bool once = false;
+    if (!once || text != last)
+    {
+        parsed = HeaderIndex::FileResult{};
+        HeaderIndex::ParseSource(text, parsed, false, "");
+        last = text;
+        once = true;
+    }
+    return parsed;
+}
+
 std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart, int cur, const CodeAssist* assist)
 {
     std::vector<Syntax::CodeWord> out;
+    std::unordered_set<std::string> have;
     const std::string prefix = text.substr(wordStart, cur - wordStart);
     auto consider = [&](const Syntax::CodeWord& w) {
         if (w.text.size() <= prefix.size() || _strnicmp(w.text.c_str(), prefix.c_str(), prefix.size()) != 0) return;
-        for (const auto& o : out)
-            if (o.text == w.text) return;
+        if (!have.insert(w.text).second) return;
         out.push_back(w);
+    };
+    auto finish = [&](size_t cap) {
+        // Exact-case matches first, then the rest, each in the order found.
+        std::stable_sort(out.begin(), out.end(), [&](const Syntax::CodeWord& x, const Syntax::CodeWord& y) {
+            const bool ex = x.text.compare(0, prefix.size(), prefix) == 0, ey = y.text.compare(0, prefix.size(), prefix) == 0;
+            return ex && !ey;
+        });
+        if (out.size() > cap) out.resize(cap);
+        return out;
     };
     // After `ctx.`: the registers and what a HOOK can do with them.
     const bool afterCtx = wordStart >= 4 && text.compare(wordStart - 4, 4, "ctx.") == 0 &&
@@ -410,12 +459,49 @@ std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart,
         for (const auto& w : Syntax::CtxMembers()) consider(w);
         return out;
     }
-    if (prefix.size() < 2 || isdigit((unsigned char)prefix[0])) return out;
-    if (wordStart > 0 && (text[wordStart - 1] == '.' || (wordStart > 1 && text[wordStart - 1] == '>' && text[wordStart - 2] == '-')))
-        return out; // a member of something we know nothing about
+    if (!prefix.empty() && isdigit((unsigned char)prefix[0])) return out;
+    const HeaderIndex::Data* headers = assist ? assist->headers.get() : nullptr;
+
+    // After `.` / `->`: the members of what's before it, when its type can be worked out
+    // ("POINT p; p." / "auto* e = (Entity*)base; e->"), from the headers and the code's own structs.
+    int dot = wordStart;
+    while (dot > 0 && (text[dot - 1] == ' ' || text[dot - 1] == '\t')) dot--;
+    const bool member = dot > 0 && (text[dot - 1] == '.' || (dot > 1 && text[dot - 1] == '>' && text[dot - 2] == '-'));
+    const bool scope = dot > 1 && text[dot - 1] == ':' && text[dot - 2] == ':';
+    if (member || scope)
+    {
+        const HeaderIndex::FileResult& code = ParsedCode(text);
+        const int end = dot - (text[dot - 1] == '.' ? 1 : 2);
+        std::string type;
+        if (member) type = HeaderIndex::ExpressionType(text, end, headers, &code);
+        else
+        {
+            int a = end;
+            while (a > 0 && IsWordChar(text[a - 1])) a--;
+            type = text.substr(a, end - a); // Enum:: / Struct::
+        }
+        if (const std::vector<HeaderIndex::Symbol>* ms = type.empty() ? nullptr : HeaderIndex::MembersOf(type, headers, &code))
+        {
+            for (const HeaderIndex::Symbol& s : *ms)
+                if (!scope || s.kind == HeaderIndex::Kind::Constant || s.kind == HeaderIndex::Kind::Method) consider(WordOf(s));
+            return finish(400);
+        }
+        if (member) return out; // a member of something we know nothing about
+        // std:: and other namespaces: the names themselves (the scanner doesn't track namespaces)
+        if (prefix.empty()) return out;
+    }
+    else if (prefix.size() < 2) return out;
+
     for (const auto& w : Syntax::CppWords()) consider(w);
     if (assist)
         for (const auto& n : assist->names) consider({ n, n, "module", Syntax::WordKind::Name });
+    // The code's own functions, types and globals, with their signatures.
+    for (const HeaderIndex::Symbol& s : ParsedCode(text).symbols)
+    {
+        Syntax::CodeWord w = WordOf(s);
+        w.source.clear();
+        consider(w);
+    }
     // Names already in the code.
     for (size_t i = 0; i < text.size();)
     {
@@ -429,13 +515,13 @@ std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart,
         }
         i = j;
     }
-    // Exact-case matches first, then the rest, each in the order found.
-    std::stable_sort(out.begin(), out.end(), [&](const Syntax::CodeWord& x, const Syntax::CodeWord& y) {
-        const bool ex = x.text.compare(0, prefix.size(), prefix) == 0, ey = y.text.compare(0, prefix.size(), prefix) == 0;
-        return ex && !ey;
-    });
-    if (out.size() > 60) out.resize(60);
-    return out;
+    // Everything the #included headers declare (<windows.h>, your own .h files ...).
+    if (headers)
+    {
+        const auto range = headers->PrefixRange(prefix);
+        for (size_t k = range.first, n = 0; k < range.second && n < 400; k++, n++) consider(WordOf(headers->symbols[k]));
+    }
+    return finish(400);
 }
 
 // Line commands, like other code editors. They work on every line the selection touches (or the caret's).
@@ -771,7 +857,7 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
     for (ImWchar c : ImGui::GetIO().InputQueueCharacters)
     {
         typedWord |= c < 128 && IsWordChar((char)c);
-        typedDot |= c == '.';
+        typedDot |= c == '.' || c == '>' || c == ':'; // member / scope access (Candidates checks for -> and ::)
     }
 
     // Transparent text box over the coloured text: editing happens here, the glyphs are invisible.
@@ -947,14 +1033,13 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         }
         int ws = cur;
         while (ws > 0 && IsWordChar(text[ws - 1])) ws--;
-        const bool afterCtx = ws >= 4 && text.compare(ws - 4, 4, "ctx.") == 0;
         if (ed.done) g_comp.open = false;
         else if (escPressed && g_comp.open)
         {
             g_comp.open = false;
             g_comp.dismissedAt = ws;
         }
-        else if (ws != g_comp.dismissedAt && ((changed && (typedWord || (typedDot && afterCtx))) || (g_comp.open && changed)))
+        else if (ws != g_comp.dismissedAt && ((changed && (typedWord || typedDot)) || (g_comp.open && changed)))
         {
             if (ws != g_comp.wordStart || typedWord) g_comp.sel = 0;
             g_comp.items = Candidates(text, ws, cur, assist);
@@ -1041,8 +1126,15 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
                     ImGui::TextDisabled("%s", it.detail.c_str());
                 }
             }
-            if (n > shown) ImGui::TextDisabled("%d more", n - shown);
+            const std::string& from = g_comp.items[g_comp.sel].source;
+            if (n > shown || !from.empty())
+            {
+                std::string line = n > shown ? std::to_string(n - shown) + " more" : "";
+                if (!from.empty()) line += (line.empty() ? "" : "   ") + std::string("from ") + from;
+                ImGui::TextDisabled("%s", line.c_str());
+            }
             ImGui::TextDisabled("Tab / Enter insert   Up / Down choose   Esc close");
+            if (assist && !assist->headerStatus.empty()) ImGui::TextDisabled("#includes: %s", assist->headerStatus.c_str());
             ImGui::EndTooltip();
         }
     }

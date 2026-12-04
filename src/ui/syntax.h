@@ -49,6 +49,7 @@ struct CodeWord
 {
     std::string text, insert, detail;
     WordKind kind = WordKind::Name;
+    std::string source; // header it came from ("winuser.h"), shown for the selected entry
 };
 const std::vector<CodeWord>& CppWords();   // keywords, types and the memhook API
 const std::vector<CodeWord>& CtxMembers(); // what follows `ctx.` in a HOOK
