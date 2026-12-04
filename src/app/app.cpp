@@ -489,6 +489,17 @@ void App::Detach()
     m_patchmgr.Clear();
     m_instructions.clear();
     m_aob.Reset(); // results are addresses in the old process; also stops a scan still reading it
+    // The other background jobs that read through m_proc: stop them before the handle closes.
+    m_aobNearCancel = true;
+    if (m_aobNearJob.valid()) m_aobNearJob.wait();
+    m_aobNearJob = {};
+    m_aobNear.clear();
+    m_aobNearDone = false;
+    m_aobNearAuto = false;
+    m_aobFixEntry = 0;
+    if (m_sigCheckJob.valid()) m_sigCheckJob.wait(); // not cancellable; a few signature scans at most
+    m_sigCheckJob = {};
+    m_sigHealth.clear(); // addresses in the old process
     if (m_watchResolveTag) WatchResolveDone(); // its scan thread reads through m_proc too
     m_proc.Close();
     m_scanner.Reset();
@@ -962,12 +973,19 @@ void App::DrawSettings()
     }
 
     case 4: // Debugger
+    {
         ImGui::SeparatorText("Find what writes / accesses");
+        // Same rule as the Debugger menu: running traces hold slots in the current backend.
+        const bool canSwitch = CanSwitchDebugger();
+        ImGui::BeginDisabled(!canSwitch);
         if (ImGui::RadioButton("Windows debugger", m_debuggerMode == 0)) m_debuggerMode = 0;
         hint("Attaches as a debugger. Simple, but some games notice a debugger.");
         if (ImGui::RadioButton("VEH debugger (injected)", m_debuggerMode == 1)) m_debuggerMode = 1;
         hint("Loads a small DLL into the game that catches the breakpoints itself. No debugger attached.");
+        ImGui::EndDisabled();
+        if (!canSwitch) ImGui::TextDisabled("Stop the running traces to switch.");
         break;
+    }
 
     case 5: // Injection
     {
@@ -1938,8 +1956,7 @@ void App::DrawMenuBar()
     {
         // The two backends don't share hardware-breakpoint slots, so only switch when nothing is
         // being traced. Close the trace windows first otherwise.
-        bool canSwitch = std::none_of(m_traces.begin(), m_traces.end(), [](const TraceWindow& t) { return t.Running(); }) &&
-                         std::none_of(m_graphs.begin(), m_graphs.end(), [](const GraphSeries& g) { return g.traceSlot >= 0; });
+        bool canSwitch = CanSwitchDebugger();
         ImGui::BeginDisabled(!canSwitch);
         if (ImGui::MenuItem("Windows debugger", nullptr, m_debuggerMode == 0)) m_debuggerMode = 0;
         if (ImGui::MenuItem("VEH debugger (injected)", nullptr, m_debuggerMode == 1)) m_debuggerMode = 1;
@@ -3461,6 +3478,12 @@ static ValueType TypeForAccess(const TraceHit& h)
     }
 }
 
+bool App::CanSwitchDebugger() const
+{
+    return std::none_of(m_traces.begin(), m_traces.end(), [](const TraceWindow& t) { return t.Running(); }) &&
+           std::none_of(m_graphs.begin(), m_graphs.end(), [](const GraphSeries& g) { return g.traceSlot >= 0; });
+}
+
 void App::StartTrace(uint64_t address, int size, TraceKind kind)
 {
     if (!m_proc.IsOpen()) return;
@@ -3533,12 +3556,13 @@ void App::DrawInstructionActions(uint64_t address, const std::vector<uint8_t>& b
     ImGui::BeginDisabled(bytes.empty() || !m_proc.IsOpen());
     if (const CodePatch* p = m_patchmgr.Find(address))
     {
+        const std::string label = p->label; // Remove() below erases *p
         if (ImGui::Button("Restore original"))
         {
             m_patchmgr.Remove(m_proc, address);
             Log("Restored " + m_proc.Symbolize(address));
         }
-        ImGui::SetItemTooltip("Currently patched (%s). Puts the original bytes back.", p->label.c_str());
+        ImGui::SetItemTooltip("Currently patched (%s). Puts the original bytes back.", label.c_str());
     }
     else if (ImGui::Button("Replace with NOPs"))
     {
@@ -3734,6 +3758,9 @@ void App::DrawTraceWindows()
     const int focusAtStart = m_traceFocus;
     if (!ImGui::Begin(kWinDebugger))
     {
+        // Collapsed: the focus request was served (it only brings the window forward); keeping it
+        // would steal focus from every other window each frame.
+        m_traceFocus = 0;
         ImGui::End();
         return;
     }
@@ -7113,6 +7140,7 @@ void App::DrawSigListTab()
         e.scanned = true;
         e.matches = 0;
         e.first = 0;
+        e.error.clear(); // Parse only writes it on failure; a fixed pattern must not keep the old error
         if (!p.Parse(e.pattern, e.error)) return;
         auto hits = AobFind(m_proc, p, AobOptions(), 1000);
         e.matches = hits.size();

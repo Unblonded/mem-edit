@@ -372,6 +372,7 @@ bool App::TableLoadPath(const std::wstring& path)
         t.fromFile = true;
     }
     m_table = std::move(t);
+    TableForgetSignatureCheck();
     m_tableScriptWins.clear();
     TableSelectOnly(0);
     m_tableListing.clear();
@@ -414,6 +415,7 @@ void App::TableRequestOpen()
 
 void App::TableAddWatches(bool selectedOnly)
 {
+    if (TableDeferInsert([this, selectedOnly] { TableAddWatches(selectedOnly); })) return;
     int n = 0;
     for (const auto& w : m_watches)
     {
@@ -443,12 +445,16 @@ void App::TableCheckSignatures()
     ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
         if (e.kind == CtKind::Asm) scripts.push_back({ e.id, e.name, e.script });
     });
+    m_sigCheckGen = m_tableGen;
     m_sigCheckJob = std::async(std::launch::async, [this, scripts] { return CheckSignatures(m_proc, scripts); });
 }
 
 void App::DrawSignatureHealth()
 {
     // A finished check: keep the details here and the summary in the table (saved with it).
+    if (m_sigCheckJob.valid() && m_sigCheckJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+        m_sigCheckGen != m_tableGen)
+        m_sigCheckJob.get(); // checked a table that has since been closed: its entry ids mean nothing here
     if (m_sigCheckJob.valid() && m_sigCheckJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
     {
         m_sigHealth = m_sigCheckJob.get();
@@ -636,9 +642,13 @@ bool App::TableSave(bool saveAs)
     std::wstring path = Utf8ToWide(m_table.path);
     if (saveAs || path.empty())
     {
-        if (path.empty()) path = Utf8ToWide(m_table.name);
-        for (auto& c : path)
-            if (wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+        if (path.empty())
+        {
+            // Only a name built from the table's title needs cleaning; an existing path keeps its folder.
+            path = Utf8ToWide(m_table.name);
+            for (auto& c : path)
+                if (wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+        }
         if (!PickFile(m_hwnd, true, kTableFilter, L"x90t", path)) return false;
     }
     if (!WriteTextFile(path, SerializeTable(m_table))) { Log("Could not write the cheat table."); return false; }
@@ -651,6 +661,7 @@ bool App::TableSave(bool saveAs)
 
 void App::TableAdd(CtKind kind, int nearId)
 {
+    if (TableDeferInsert([this, kind, nearId] { TableAdd(kind, nearId); })) return;
     CtEntry e;
     e.id = m_table.nextId++;
     e.kind = kind;
@@ -773,6 +784,7 @@ std::string App::TableFindLine(uint64_t a)
 
 void App::TableAddScript(const std::string& name, std::string script)
 {
+    if (TableDeferInsert([this, name, script] { TableAddScript(name, script); })) return;
     CtEntry e;
     e.id = m_table.nextId++;
     e.kind = CtKind::Asm;
@@ -1458,6 +1470,7 @@ void App::TableCopySelected()
 // line: an address list copy ("name<TAB>address<TAB>..."), or bare addresses / pointer paths.
 void App::TablePaste()
 {
+    if (TableDeferInsert([this] { TablePaste(); })) return;
     const char* clip = ImGui::GetClipboardText();
     if (!clip || !*clip) return;
     CheatTable t;
@@ -2176,7 +2189,9 @@ void App::DrawTable()
             }
             ImGui::TableHeadersRow();
             m_tableVisible.clear();
+            m_tableInRows = true;
             TableRows(m_table.entries, 0);
+            m_tableInRows = false;
             // While dragging: a strip under the rows that moves things out to the top level.
             if (ImGui::GetDragDropPayload())
             {
@@ -2207,6 +2222,14 @@ void App::DrawTable()
         TableMoveEntries(m_tableMove.ids, m_tableMove.target, m_tableMove.mode);
         m_tableMove = {};
     }
+    {
+        auto after = std::move(m_tableAfterRows);
+        m_tableAfterRows.clear();
+        for (auto& f : after) f();
+    }
+    // `sel` points into the entry vectors: a move (or a paste / new script from a row menu) may have
+    // erased or reallocated it since it was looked up.
+    if (sel) sel = FindEntry(m_table.entries, m_tableSel);
     if (sel || batch)
     {
         // Splitter: drag to resize the panel, double-click to fit it to its contents again.
@@ -2296,6 +2319,7 @@ void App::DrawTable()
     {
         TableDeactivateAll(m_proc.IsOpen() && m_proc.IsAlive());
         m_table = CheatTable{};
+        TableForgetSignatureCheck();
         m_tableScriptWins.clear();
         if (m_proc.IsOpen()) m_table.game = m_proc.Name();
         TableSelectOnly(0);

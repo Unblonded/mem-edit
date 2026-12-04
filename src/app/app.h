@@ -252,6 +252,7 @@ private:
     // while that loop walks it would invalidate the loop's references.
     std::vector<TraceWindow> m_tracesPending;
     bool m_drawingTraces = false;
+    bool CanSwitchDebugger() const;     // no trace/graph holds a breakpoint in the current backend
     bool StartTraceSlot(TraceWindow& t); // (re)arm a breakpoint for a tab; false + log on failure
     void StopTrace(TraceWindow& t);
 
@@ -423,6 +424,10 @@ private:
     struct StructEditReq { int id = 0; std::string path; uint32_t offset = 0; int inst = 0; int mode = 0; } m_structEdit; // mode 1 value, 2 rename
     struct StructTypeReq { int id = 0; std::string path; uint32_t offset = 0; FieldKind kind = FieldKind::Hex8; bool set = false; } m_structPending;
     struct StructToggleReq { int id = 0; std::string key, path; uint32_t offset = 0; } m_structToggle;
+    // New tabs asked for from a row's menu: added after the tab loop, which holds references into m_structs.
+    bool m_structDrawing = false;
+    std::vector<std::pair<uint64_t, bool>> m_structOpenQueue; // address, always a new tab
+    void NewStructTab(uint64_t address);
     char m_structBuf[256] = "";
     bool m_structOpenEdit = false;
     std::map<uint64_t, std::string> m_rttiCache;
@@ -576,6 +581,9 @@ private:
     bool TableHealSignature(SigHealth& h);       // new signature at h's closest match, written into its script
     std::future<std::vector<SigHealth>> m_sigCheckJob;
     std::vector<SigHealth> m_sigHealth;          // last check (this session)
+    int m_tableGen = 0;     // bumped when another table is loaded / a new one started
+    int m_sigCheckGen = 0;  // m_tableGen when m_sigCheckJob started: a check of an old table is dropped
+    void TableForgetSignatureCheck() { ++m_tableGen; m_sigHealth.clear(); } // health is per table + process
     uint32_t m_sigBuildNow = 0;                  // attached game's PE timestamp (0 = unknown)
     DWORD m_sigBuildPid = 0;
     bool m_showTable = false;
@@ -625,6 +633,16 @@ private:
     std::string m_tableListing;             // asm Check output for the selected entry
     int m_tableListingFor = 0;
     struct TableOp { int op = 0; int id = 0; CtKind kind = CtKind::Value; } m_tableOp; // deferred tree edit
+    // Tree inserts requested while TableRows walks the entries (paste, a NOP/detour script from a
+    // row's menu) run after it, so the loop's entry references stay valid.
+    bool m_tableInRows = false;
+    std::vector<std::function<void()>> m_tableAfterRows;
+    bool TableDeferInsert(std::function<void()> f)
+    {
+        if (!m_tableInRows) return false;
+        m_tableAfterRows.push_back(std::move(f));
+        return true;
+    }
     int m_tableConfirm = 0;                 // 1 new, 2 open: waiting on "discard changes?"
     int m_tableEditId = 0;                  // value entry being edited in the popup
     char m_tableEditBuf[256] = "";

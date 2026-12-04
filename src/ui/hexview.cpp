@@ -947,10 +947,12 @@ void HexView::DrawDisasm(Process& proc)
             }
     }
 
-    // Keyboard: step the cursor instruction by instruction.
+    // Keyboard: step the cursor instruction by instruction. Not while typing in the assembler box
+    // (same window): its Up/Down recall history, and moving the cursor would change where Enter writes.
+    const bool arrows = !ImGui::GetIO().WantTextInput;
     if (ImGui::IsWindowFocused())
     {
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))
+        if (arrows && ImGui::IsKeyPressed(ImGuiKey_DownArrow))
         {
             uint8_t buf[16];
             if (proc.Read(m_cursor, buf, sizeof(buf)))
@@ -961,13 +963,13 @@ void HexView::DrawDisasm(Process& proc)
             }
             if (m_cursor > lastAddr) m_top = PrevInstr(proc, PrevInstr(proc, m_cursor));
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))
+        if (arrows && ImGui::IsKeyPressed(ImGuiKey_UpArrow))
         {
             m_cursor = PrevInstr(proc, m_cursor);
             if (m_cursor < m_top) m_top = m_cursor;
         }
         // Shift + arrows extend the picked instructions from the home one; plain arrows just move.
-        if (!io.KeyShift && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow)))
+        if (arrows && !io.KeyShift && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow)))
             m_selAnchor = m_cursor;
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G)) m_focusAddress = true;
     }

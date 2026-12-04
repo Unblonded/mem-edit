@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace
 {
@@ -78,6 +79,7 @@ bool Disclosure(bool open)
 
 void App::OpenStructure(uint64_t address)
 {
+    if (m_structDrawing) { m_structOpenQueue.push_back({ address, false }); return; }
     m_showStructs = true;
     // Reuse an empty tab, otherwise open a new one.
     StructDef* target = nullptr;
@@ -97,6 +99,19 @@ void App::OpenStructure(uint64_t address)
     target->guessed = false;
     m_structFocus = target->id;
     ImGui::SetWindowFocus(kWinStruct);
+    m_structSaveAt = ImGui::GetTime() + 1.0;
+}
+
+void App::NewStructTab(uint64_t address)
+{
+    if (m_structDrawing) { m_structOpenQueue.push_back({ address, true }); return; }
+    m_structs.push_back(StructDef{});
+    StructDef& d = m_structs.back();
+    d.id = m_structNextId++;
+    d.name = "Struct" + std::to_string(d.id);
+    d.instances = { AddrText(address) };
+    d.groups = { 0 };
+    m_structFocus = d.id;
     m_structSaveAt = ImGui::GetTime() + 1.0;
 }
 
@@ -217,16 +232,7 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
                 memcpy(&target, mem[inst].data() + f.offset, is64 ? 8 : 4);
                 ImGui::Separator();
                 if (ImGui::MenuItem(ICON_LAYERS "  Dissect target in a new tab", nullptr, false, target != 0))
-                {
-                    m_structs.push_back(StructDef{});
-                    StructDef& d = m_structs.back();
-                    d.id = m_structNextId++;
-                    d.name = "Struct" + std::to_string(d.id);
-                    d.instances = { AddrText(target) };
-                    d.groups = { 0 };
-                    m_structFocus = d.id;
-                    m_structSaveAt = ImGui::GetTime() + 1.0;
-                }
+                    NewStructTab(target);
             }
             ImGui::EndPopup();
         }
@@ -336,6 +342,7 @@ void App::DrawStructures()
         }
         ImGui::SetItemTooltip("New structure");
 
+        m_structDrawing = true;
         for (size_t si = 0; si < m_structs.size(); si++)
         {
             StructDef& s = m_structs[si];
@@ -522,9 +529,12 @@ void App::DrawStructures()
                 break;
             }
         }
+        m_structDrawing = false;
         ImGui::EndTabBar();
     }
     m_structFocus = 0;
+    for (const auto& [address, newTab] : std::exchange(m_structOpenQueue, {}))
+        newTab ? NewStructTab(address) : OpenStructure(address); // sets m_structFocus for next frame
 
     // Deferred edits (the row loop holds references into the field vectors).
     auto fieldsAt = [&](StructDef& s, const std::string& path) -> std::vector<StructField>* {
