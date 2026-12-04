@@ -1,0 +1,2011 @@
+{
+ "categories": [
+  {
+   "name": "Getting started",
+   "blurb": "What C++ hooks are, how a build gets into the game, and your first working hook."
+  },
+  {
+   "name": "HOOK and ctx",
+   "blurb": "The HOOK macro, the register context it hands you, and the three ways a hit can end."
+  },
+  {
+   "name": "Memory",
+   "blurb": "Reading and writing game memory from your code: Mem, Read/Write, pointer chains, modules and AOB scans."
+  },
+  {
+   "name": "Output",
+   "blurb": "Getting information out of the game: the output pane and the live Watch table."
+  },
+  {
+   "name": "Calling game code",
+   "blurb": "Calling the game's own functions, and the original version of a function you have hooked."
+  },
+  {
+   "name": "Entry points and state",
+   "blurb": "The functions x90 calls besides HOOKs, cheat-table scripts, and keeping values across rebuilds."
+  },
+  {
+   "name": "Recipes",
+   "blurb": "Complete, copyable solutions to the things people hook games for."
+  },
+  {
+   "name": "Troubleshooting",
+   "blurb": "Every message x90 and memhook.h can print, what it means, and what to do."
+  },
+  {
+   "name": "Reference",
+   "blurb": "Types, the calling convention, every limit, and what the compiler gives you."
+  },
+  {
+   "name": "Script GUI",
+   "blurb": "Checkboxes, sliders, buttons and more, declared from your C++ and shown in x90 and in an in-game menu."
+  },
+  {
+   "name": "Safety and lifetime",
+   "blurb": "How x90 keeps your code from crashing the game, and what happens when you rebuild, detach or close x90."
+  },
+  {
+   "name": "Internals",
+   "blurb": "Byte-level detail of detours, caves, thunks and dispatch, for when you want to know exactly what runs."
+  }
+ ],
+ "entries": [
+  {
+   "id": "how-cpp-hooks-work",
+   "title": "How C++ hooks work",
+   "category": "Getting started",
+   "keywords": "overview intro dll inject compile cl.exe hot swap pipeline",
+   "summary": "Your C++ runs inside the game, at the instructions you choose.",
+   "syntax": "",
+   "details": "A C++ hook is ordinary C++ that runs **inside the game's process**, at the exact instructions you pick. You write:\n\n```cpp\n#include \"memhook.h\"\nusing namespace memhook;\n\nHOOK(\"game.exe+1A2B30\") {          // this instruction...\n    Mem<int>(ctx.rbx + 0x18) = 100; // ...runs this first, every time\n}\n```\n\nWhen you press **Compile & Apply (F5)**, x90:\n\n1. reads every `HOOK(\"...\")` out of the source text and works out its address;\n2. puts a *detour* on each one: the first bytes of the instruction become a jump to a small code cave;\n3. compiles your file with the Visual C++ compiler (`cl.exe`) into a DLL;\n4. injects that DLL into the game, which builds one register-saving *thunk* per HOOK and points each cave at it.\n\nFrom then on, every time **any** game thread reaches a hooked instruction it runs your block first, with the CPU registers in `ctx`. When the block returns the registers (changed or not) are loaded back and the game carries on: it runs the instruction, skips it (`ctx.Skip()`), or returns from the function (`ctx.Return()`).\n\nBecause the DLL lives in the game, game memory is your memory. `Mem<int>(address)` is a plain memory access, not a cross-process read, and `Fn<...>(address)` calls the game's own functions directly.",
+   "example": "#include \"memhook.h\"\nusing namespace memhook;\n\n// sub dword ptr [rbx+0x18], eax   - the game subtracting damage from hp\nHOOK(\"game.exe+1A2B30\") {\n    Watch(\"hp\", Mem<int>(ctx.rbx + 0x18));\n    Watch(\"damage\", (int)ctx.rax);\n}",
+   "notes": "The code is saved automatically to `%APPDATA%\\x90\\hooks.cpp` (extra tabs as `hooks-N.cpp`) and comes back the next time you open x90.",
+   "sections": [
+    {
+     "title": "Hot swap",
+     "body": "Pressing F5 again builds a *new* DLL and switches every hook to it while the game runs: the detours stay where they are and only the target in each cave changes, in one atomic 8-byte write. Nothing is unhooked in between, so no hit is missed. A HOOK you delete from the code is unhooked and its original bytes are put back (x90 waits until no thread is inside those bytes).\n\nEach build has its own globals. Use [[Keep<T>(\"name\")]] for values that must survive a rebuild."
+    },
+    {
+     "title": "What you need",
+     "body": "- The free **Visual Studio Build Tools** with the *Desktop development with C++* workload (x90 finds `cl.exe` with `vswhere`; no restart needed after installing).\n- A **64-bit** game. C++ hooks are not available for 32-bit (WOW64) processes."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "the-build-pipeline-f5",
+     "title": "The build pipeline (F5)"
+    },
+    {
+     "kind": "hooks",
+     "id": "your-first-hook",
+     "title": "Your first hook"
+    },
+    {
+     "kind": "hooks",
+     "id": "what-happens-at-a-hooked-instruction",
+     "title": "What happens at a hooked instruction"
+    }
+   ]
+  },
+  {
+   "id": "your-first-hook",
+   "title": "Your first hook",
+   "category": "Getting started",
+   "keywords": "start tutorial steps find instruction right click beginner walkthrough",
+   "summary": "From a value in memory to code that changes it, step by step.",
+   "syntax": "",
+   "details": "1. **Find the value.** Use the Scanner to find something you can change in the game (health, gold, ammo) and add it to the address list.\n\n2. **Find the code that changes it.** Right-click it > *Find out what writes to this address*, then make it change in the game. The trace lists every instruction that wrote it, for example `sub dword ptr [rbx+0x18], eax`.\n\n3. **Hook that instruction.** Right-click it > *Detour this function* > *Hook with C++ here*. The C++ Hooks window opens with a `HOOK(...)` for it, already watching the registers and the memory the instruction uses.\n\n4. **Apply.** Press **F5**. The HOOK's row turns green and its hit counter climbs each time the game runs the instruction. The Watch table shows the values live.\n\n5. **Change it.** Add `ctx.Skip();` to stop the instruction (the value no longer goes down), or change the memory or registers it uses, and press F5 again. The new build replaces the old one without unhooking.",
+   "example": "// sub dword ptr [rbx+0x18], eax   (eax = the damage)\nHOOK(\"game.exe+1A2B30\") {\n    Watch(\"damage\", (int)ctx.rax);\n    ctx.Skip();   // the subtraction never happens: no damage\n}",
+   "notes": "",
+   "sections": [
+    {
+     "title": "Tip",
+     "body": "Start with a HOOK that only **watches**. Once the Watch table shows the values you expect (the right object, the right amount), change one thing at a time."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "how-cpp-hooks-work",
+     "title": "How C++ hooks work"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-skip",
+     "title": "ctx.Skip()"
+    },
+    {
+     "kind": "hooks",
+     "id": "watch-name-value",
+     "title": "Watch(name, value)"
+    },
+    {
+     "kind": "hooks",
+     "id": "stop-a-value-from-changing",
+     "title": "Stop a value from changing"
+    }
+   ]
+  },
+  {
+   "id": "function-entry-vs-inside-a-function",
+   "title": "Function entry vs inside a function",
+   "category": "Getting started",
+   "keywords": "first instruction mid function entry point where to hook prologue",
+   "summary": "Where you hook decides what ctx means.",
+   "syntax": "",
+   "details": "**At a function's first instruction** the call has just happened:\n\n- the arguments are still where the caller put them: `rcx`, `rdx`, `r8`, `r9` (or `xmm0`-`xmm3` for float/double), the rest on the stack;\n- `[rsp]` is the return address;\n- `ctx.Arg<T>(i)` reads argument *i* and `ctx.Return(v)` makes the function return *v* without running it.\n\nRight-clicking a function's start and choosing *Hook with C++ here* writes a template with the arguments and the fields they point at already filled in.\n\n**Inside a function** the registers hold whatever the code was working on at that moment, so read the instruction you hooked:\n\n```text\nadd dword ptr [rcx], 0x19      the value is Mem<int>(ctx.rcx), the amount is 0x19\nmov [rbx+0x18], eax            the new value is (int)ctx.rax, it goes to ctx.rbx + 0x18\nmovss xmm0, [rax+0x20]         the float is Mem<float>(ctx.rax + 0x20)\n```\n\n`ctx.Skip()` works anywhere. `ctx.Return()` only works at the first instruction: in the middle of a function `[rsp]` is not a return address, so x90 refuses the Return, runs the game's own code instead and says so once in the output.\n\nHow x90 tells the two apart: it looks the address up in the game's unwind table (`RtlLookupFunctionEntry`). If the address is the start of a function it is an entry; if it is inside one it is not. Code without unwind data (hand-written asm, some packers) falls back to checking whether `[rsp]` looks like a return address (it is executable and comes right after a `call`).",
+   "example": "// At the entry of  int AddGold(Player* p, int amount)\nHOOK(\"game.exe+55A0\") {\n    uint64_t p = ctx.Arg<uint64_t>(0);\n    int amount = ctx.Arg<int>(1);\n    ctx.rdx = (uint32_t)(amount * 10);   // ten times the gold\n}",
+   "notes": "The template's argument types are a guess from how the function uses its registers (a register used with `movss` is a float, one used as `[rcx+...]` a pointer). Check them in the Watch table before relying on them.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-arg-t-i",
+     "title": "ctx.Arg<T>(i)"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-return",
+     "title": "ctx.Return()"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-skip",
+     "title": "ctx.Skip()"
+    },
+    {
+     "kind": "hooks",
+     "id": "calling-convention-windows-x64",
+     "title": "Calling convention (Windows x64)"
+    }
+   ]
+  },
+  {
+   "id": "address-expressions",
+   "title": "Address expressions",
+   "category": "Getting started",
+   "keywords": "address expression module offset pointer path brackets hex decimal threadstack syntax",
+   "summary": "Every way to write the address in HOOK(\"...\"), Original() and the address boxes.",
+   "syntax": "",
+   "details": "A HOOK address is an x90 *address expression*, the same syntax as every address box in x90:\n\n```text\ngame.exe+1A2B30              a module's base plus a hex offset (survives restarts and ASLR)\n\"my game.exe\"+1A2B30         module names with spaces or dashes go in quotes\n[game.exe+5F00]              the 8-byte pointer stored at game.exe+5F00\n[[game.exe+5F00]+10]+8       a pointer path: read, add, read, add\n7FF6A1230000                 a raw hex address (only valid for this run of the game)\ngame.exe+#1024               # makes a number decimal (game.exe+0x400)\ngame.exe+10*4                * multiplies (before + and -)\n(game.exe+100)-8             parentheses group\nTHREADSTACK0-128             the top of thread 0's stack (pointer-scan bases)\n```\n\nNumbers are **hex** unless they start with `#`; a `0x` prefix is accepted too. Module names are matched case-insensitively against the game's loaded modules. Whitespace is ignored.\n\nFor a HOOK the expression is evaluated **once, when you press F5**. A pointer path is followed at that moment; if the pointer changes later the HOOK stays on the old address. That is what you want for code (code doesn't move), so most HOOKs are `module+offset` or an [[AOB hooks (aob:module:pattern)|AOB pattern]].",
+   "example": "HOOK(\"game.exe+1A2B30\") { }              // the usual form\nHOOK(\"\\\"unity player.dll\\\"+4410\") { }   // quotes inside a C++ string are escaped\nHOOK(\"aob:game.exe:29 43 18 | 8B 43 18\") { }",
+   "notes": "The text is also the HOOK's name: [[Original(\"address\")]] takes exactly the same text, and the error messages quote it. Two HOOKs can't share the same text or resolve to the same address.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "hook-address",
+     "title": "HOOK(\"address\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "aob-hooks-aob-module-pattern",
+     "title": "AOB hooks (aob:module:pattern)"
+    },
+    {
+     "kind": "hooks",
+     "id": "ptr-base-offsets",
+     "title": "Ptr(base, offsets...)"
+    }
+   ]
+  },
+  {
+   "id": "keys-and-buttons",
+   "title": "Keys and buttons",
+   "category": "Getting started",
+   "keywords": "shortcuts f5 f6 f1 ctrl+s insert new highlight tabs window",
+   "summary": "What everything in the C++ Hooks window does.",
+   "syntax": "",
+   "details": "```text\nF5 or Ctrl+S   Compile & Apply: hook every HOOK, build, inject, hot-swap\nF6             Run: call OnRun once, with the params box as args\nF1             this guide\nInsert HOOK    add a HOOK for the address typed next to it (Enter works too)\nNew            replace the code with the starter example\nHighlight      syntax colouring in the editor (off = a plain text box)\n```\n\nUnder the toolbar there is one row per HOOK in the code:\n\n```text\ngreen    hooked and live; the number is its hit count\norange   edited, or not applied yet: press F5\nred      its address can't be resolved (hover for why)\n```\n\nThe **Watch** table appears as soon as your code calls `Watch()`. Right-click a row to copy the value or, for a pointer, open it in the address tools.\n\nThe **output** pane shows the compiler's messages, everything you `Print()`, and x90's own bracketed notes such as `[HOOK(\"...\") stopped: ...]`.\n\n**Tabs**: each tab is its own script with its own DLL, HOOKs, Watch table and Keep store. Two tabs can't hook the same instruction.",
+   "example": "",
+   "notes": "The source is saved as you type, to `%APPDATA%\\x90\\hooks.cpp` (and `hooks-N.cpp` for more tabs).",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "the-build-pipeline-f5",
+     "title": "The build pipeline (F5)"
+    },
+    {
+     "kind": "hooks",
+     "id": "onrun-args",
+     "title": "OnRun(args)"
+    }
+   ]
+  },
+  {
+   "id": "the-build-pipeline-f5",
+   "title": "The build pipeline (F5)",
+   "category": "Getting started",
+   "keywords": "build compile apply inject steps cl.exe link dll pipeline what happens f5",
+   "summary": "Exactly what Compile & Apply does, in order, and where it can stop.",
+   "syntax": "",
+   "details": "1. **Parse.** x90 scans the source text (skipping comments and other strings) for `HOOK(\"...\")`. Each must be a plain string literal followed by `)`. At most 16 per script, no duplicates, each under 512 characters.\n2. **Resolve.** Each address expression is evaluated; `aob:` patterns are searched for (and must match exactly once).\n3. **Hook.** Each address that isn't hooked yet gets a detour: a code cave near it holding a 16-byte dispatch jump, the instructions the detour displaced (relocated), and a jump back. Until the new DLL is ready the dispatch points straight at those displaced instructions, so the game runs normally.\n4. **Compile.** The source is written next to fresh copies of `memhook.h` and `cpphook_ipc.h` and built with\n   `cl /nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I. /DMEMHOOK_CHANNEL=n user_N.cpp /link /INCREMENTAL:NO ... /ENTRY:memhook_Entry`.\n5. **Inject.** The DLL is loaded into the game. Its entry point starts the C runtime under the crash guard, then a worker thread opens the shared block, matches each published site to the HOOK with the same text, and builds one thunk per HOOK.\n6. **Switch.** x90 writes each thunk's address into its cave's dispatch slot. From the next hit on, the new build runs. The previous build sees that a newer one has claimed the block and retires.\n\nIf a step fails, nothing from this build is applied: HOOKs that were hooked by this F5 only are unhooked again, and the previous build (if any) keeps running.",
+   "example": "",
+   "notes": "A build with no HOOKs is fine: it still runs `OnRun`, and its `Watch`/GUI work.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "how-cpp-hooks-work",
+     "title": "How C++ hooks work"
+    },
+    {
+     "kind": "hooks",
+     "id": "build-errors",
+     "title": "Build errors"
+    },
+    {
+     "kind": "hooks",
+     "id": "what-the-compiler-allows",
+     "title": "What the compiler allows"
+    },
+    {
+     "kind": "hooks",
+     "id": "detours-and-trampolines",
+     "title": "Detours and trampolines"
+    }
+   ]
+  },
+  {
+   "id": "hook-address",
+   "title": "HOOK(\"address\")",
+   "category": "HOOK and ctx",
+   "keywords": "hook macro address expression site detour block",
+   "summary": "Runs the block every time the game reaches that instruction, just before it runs.",
+   "syntax": "HOOK(\"game.exe+1A2B30\") { ... }\nHOOK(\"[[game.exe+5F00]+10]+8\") { ... }\nHOOK(\"aob:game.exe:48 8B 05 ?? ?? ?? ?? | 89 41 10\") { ... }",
+   "details": "`HOOK` declares a function `void (memhook::Context& ctx)` and registers it under the address text. The block runs **before** the hooked instruction, on the game thread that reached it, every single time.\n\nThe address is any [[Address expressions|address expression]], resolved once when you press F5, or an [[AOB hooks (aob:module:pattern)|AOB pattern]] that finds the instruction by its bytes.\n\nInside the block:\n\n```text\nctx.rax ... ctx.r15      the general registers (rsp read-only)\nctx.xmm[0..15]           the SSE registers (.f float, .d double)\nctx.rflags               the flags\nctx.Skip()               don't run the hooked instruction\nctx.Return(v)            return v from the function (first instruction only)\nctx.Arg<T>(i)            argument i (first instruction only)\nreturn;                  just end your block: the game carries on normally\n```\n\nAnything you change in `ctx` is what the game sees when it continues.",
+   "example": "// add dword ptr [rax], 0x19   (+25 gold per pickup)\nHOOK(\"game.exe+1A2B30\") {\n    Mem<int>(ctx.rax) += 500;   // +500 instead...\n    ctx.Skip();                 // ...and not the original +25\n}",
+   "notes": "The block runs on the game's thread, so the game waits for it: keep it short (see [[Threads and speed]]). Several threads can be inside the same HOOK at once.",
+   "sections": [
+    {
+     "title": "Rules",
+     "body": "x90 finds HOOKs by **reading the source text**, before compiling. So:\n\n- the address must be a plain string literal: `HOOK(\"game.exe+10\")`, not `HOOK(name)` or `HOOK(\"game.exe+\" \"10\")`;\n- each address text once per script, and no two HOOKs on the same resolved address;\n- at most **16** HOOKs per script (use more tabs or cheat-table scripts for more);\n- the text must be shorter than 512 characters;\n- HOOKs in `//` or `/* */` comments are ignored.\n\nA HOOK the compiler sees but x90 didn't (built by a macro, for instance) prints `[HOOK(\"...\") on line N is not hooked: write its address as a plain string literal.]`."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "address-expressions",
+     "title": "Address expressions"
+    },
+    {
+     "kind": "hooks",
+     "id": "aob-hooks-aob-module-pattern",
+     "title": "AOB hooks (aob:module:pattern)"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-registers",
+     "title": "ctx registers"
+    },
+    {
+     "kind": "hooks",
+     "id": "what-happens-at-a-hooked-instruction",
+     "title": "What happens at a hooked instruction"
+    }
+   ]
+  },
+  {
+   "id": "aob-hooks-aob-module-pattern",
+   "title": "AOB hooks (aob:module:pattern)",
+   "category": "HOOK and ctx",
+   "keywords": "aob signature pattern bytes hook survive update wildcard pipe",
+   "summary": "Find the instruction to hook by its bytes, so the HOOK survives game updates.",
+   "syntax": "HOOK(\"aob:game.exe:29 43 18 8B 43 18\")          // hook the first byte of the match\nHOOK(\"aob:game.exe:48 8B 05 ?? ?? ?? ?? | 89 41 10\")   // hook where the | is\nHOOK(\"aob:29 43 18 | 8B 43 18\")                 // no module: all executable memory",
+   "details": "After `aob:` comes an optional module name and a colon, then the pattern:\n\n```text\n8B         an exact byte\n?? or ?    any byte\n4?  ?8     a byte with only one nibble fixed\n|          where the hooked instruction starts (default: the first byte)\n```\n\nSpaces between bytes are optional but make it readable. With a module, only that module's image is searched; without one, all of the game's executable memory (slower, and more likely to find a second copy).\n\nThe pattern must match **exactly one** place. The search runs on F5; its result is remembered until you edit the pattern or the game restarts. Once the instruction is hooked its bytes are partly a jump, so x90 keeps the remembered address rather than searching again.\n\nErrors (shown on the HOOK's row and in the output):\n\n```text\nthe pattern isn't in game.exe (the game changed? AOB Scan > Find similar)\nthe pattern matches more than one place in game.exe: make it longer\nno module named \"x.dll\" is loaded\nbad pattern: ...\n```\n\nThe `|` must land on the **start of an instruction**: hooking the middle of one corrupts it.",
+   "example": "// sub [rbx+18], eax ; mov eax, [rbx+18]   - the | picks the mov\nHOOK(\"aob:game.exe:29 43 18 | 8B 43 18\") {\n    Watch(\"hp\", (int)Mem<int>(ctx.rbx + 0x18));\n}",
+   "notes": "",
+   "sections": [
+    {
+     "title": "Tip",
+     "body": "Right-click an instruction > *Detour this function* > *Hook with C++ here, found by AOB* makes a pattern that is unique in the game right now and writes the HOOK with it. If no unique pattern can be made, it falls back to a plain address (and says so in the log)."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "hook-address",
+     "title": "HOOK(\"address\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "aob-pattern",
+     "title": "Aob(\"pattern\")"
+    },
+    {
+     "kind": "opcodes",
+     "id": "find-a-function-s-start",
+     "title": "Find a function's start"
+    }
+   ]
+  },
+  {
+   "id": "ctx-registers",
+   "title": "ctx registers",
+   "category": "HOOK and ctx",
+   "keywords": "rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 context regs eax ax al",
+   "summary": "The general-purpose registers at the hook, readable and writable.",
+   "syntax": "uint64_t rax, rcx, rdx, rbx;\nuint64_t rsp;                // read-only\nuint64_t rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15;\nuint64_t rflags;",
+   "details": "Every register is 64 bits. The 32/16/8-bit names you see in the disassembly are parts of them:\n\n```text\n64-bit  32-bit  16-bit  8-bit low  8-bit high\nrax     eax     ax      al         ah\nrcx     ecx     cx      cl         ch\nrdx     edx     dx      dl         dh\nrbx     ebx     bx      bl         bh\nrsi     esi     si      sil\nrdi     edi     di      dil\nrbp     ebp     bp      bpl\nr8      r8d     r8w     r8b        (same for r9-r15)\n```\n\nReading a part is a cast or a shift; writing one is a mask:\n\n```cpp\n(int)ctx.rax                 // eax as a signed int\n(uint32_t)ctx.rax            // eax unsigned\n(int16_t)ctx.rax             // ax\n(uint8_t)ctx.rax             // al\n(uint8_t)(ctx.rax >> 8)      // ah\nctx.rax = (uint32_t)v;       // set eax: like the CPU, clears the top 32 bits\nctx.rax = (ctx.rax & ~0xFFFFull) | (uint16_t)v;   // set only ax\nctx.rax = (ctx.rax & ~0xFFull) | (uint8_t)v;      // set only al\n```\n\nA register that holds an address (`[rcx+0x24]` in an instruction) is used with Mem: `Mem<int>(ctx.rcx + 0x24)`.\n\n`rsp` is **read-only**: the thunk returns through its own frame and restores `rsp` from it, so changes are discarded. Read the stack with `Read<T>(ctx.rsp + n)`; write it with `Write<T>(ctx.rsp + n, v)` if you really mean to.",
+   "example": "// mov dword ptr [rbx+0x18], eax   (eax = the new hp)\nHOOK(\"game.exe+1A2B30\") {\n    int newHp = (int)ctx.rax;\n    if (newHp < 50) ctx.rax = 50;   // never below 50\n}",
+   "notes": "`ctx.rax = -1` sign-extends to `0xFFFFFFFFFFFFFFFF`, which is what a 64-bit `-1` is. For a 32-bit value write `ctx.rax = (uint32_t)-1` (`0x00000000FFFFFFFF`), matching what `mov eax, -1` would leave.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "context-layout",
+     "title": "Context layout"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-xmm",
+     "title": "ctx.xmm[]"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-rflags",
+     "title": "ctx.rflags"
+    }
+   ]
+  },
+  {
+   "id": "ctx-xmm",
+   "title": "ctx.xmm[]",
+   "category": "HOOK and ctx",
+   "keywords": "xmm float double sse vector registers xmm0 xmm1 lanes packed",
+   "summary": "The SSE registers xmm0-15, where floats and doubles live.",
+   "syntax": "union Xmm {\n    float f;         // the low float          (ss instructions)\n    double d;        // the low double         (sd instructions)\n    uint64_t u;      // the low 64 bits, raw\n    float fs[4];     // all four floats        (ps instructions)\n    double ds[2];    // both doubles           (pd instructions)\n    uint8_t bytes[16];\n};\nXmm xmm[16];",
+   "details": "Games keep floating-point values in xmm registers. `movss xmm0, [rax+0x20]` loads a float into the low lane of xmm0; `addss xmm1, xmm0` adds floats; `cvtss2sd` converts float to double; `cvttss2si eax, xmm0` truncates to an int.\n\n```text\nss  scalar single  one float in lane 0           ctx.xmm[n].f\nsd  scalar double  one double in lane 0          ctx.xmm[n].d\nps  packed single  four floats                   ctx.xmm[n].fs[0..3]\npd  packed double  two doubles                   ctx.xmm[n].ds[0..1]\n```\n\nA `Vector3` loaded with `movups` sits in `fs[0]`, `fs[1]`, `fs[2]`.\n\nAll 16 are saved and loaded back in full (all 128 bits), so changes to any lane reach the game.",
+   "example": "// mulss xmm0, dword ptr [rcx+0x40]   (speed * multiplier)\nHOOK(\"game.exe+3C10\") {\n    Watch(\"speed in\", ctx.xmm[0].f);\n    ctx.xmm[0].f *= 2.0f;\n}",
+   "notes": "The upper halves of the ymm registers (AVX) are not saved. Your code is compiled without AVX, so it doesn't touch them either.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "opcodes",
+     "id": "movss",
+     "title": "movss"
+    },
+    {
+     "kind": "opcodes",
+     "id": "addss-addsd",
+     "title": "addss / addsd"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-arg-t-i",
+     "title": "ctx.Arg<T>(i)"
+    },
+    {
+     "kind": "hooks",
+     "id": "change-a-float",
+     "title": "Change a float"
+    }
+   ]
+  },
+  {
+   "id": "ctx-skip",
+   "title": "ctx.Skip()",
+   "category": "HOOK and ctx",
+   "keywords": "skip nop do not run instruction cancel prevent",
+   "summary": "Don't run the hooked instruction. Everything after it runs as usual.",
+   "syntax": "void Skip();",
+   "details": "The cleanest way to stop one thing from happening: hook the instruction that subtracts health, writes a timer or decrements ammo, and Skip it. Only that **single instruction** is left out (execution continues right after it), so it is safe anywhere in a function.\n\nCombine it with your own version of the instruction to change what it does: for `add dword ptr [rax], 0x19` (+25), write `Mem<int>(ctx.rax) -= 20; ctx.Skip();` to make it -20 instead.\n\nWhat skipping means for different instructions:\n\n```text\nmov / add / sub / inc / dec to memory   the memory isn't changed\nmov reg, ...                            the register keeps its old value (set ctx.reg yourself)\ncmp / test                              the flags stay as they were (set ctx.rflags)\njcc (conditional jump)                  never jump\njmp                                     fall through to the next instruction (rarely sensible)\ncall                                    the function is never called; rax keeps its old value\npush / pop / add rsp / sub rsp / ret    refused: skipping these breaks the stack\n```\n\nSkipping a stack-moving instruction is refused: x90 checks the instruction when it hooks it, and at the hit runs it anyway and prints `ctx.Skip() was ignored: the hooked instruction moves the stack pointer...` once per build. `call` is allowed (its push and the callee's ret cancel out).",
+   "example": "// dec dword ptr [rbx+0x24]   (ammo - 1)\nHOOK(\"game.exe+20F14\") {\n    ctx.Skip();   // infinite ammo\n}",
+   "notes": "If the skipped call's result is used afterwards, set `ctx.rax` (or `ctx.xmm[0]`) to the value it should have returned.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "stop-a-value-from-changing",
+     "title": "Stop a value from changing"
+    },
+    {
+     "kind": "hooks",
+     "id": "never-always-jump",
+     "title": "Never / always jump"
+    },
+    {
+     "kind": "hooks",
+     "id": "skip-refused",
+     "title": "Skip refused"
+    }
+   ]
+  },
+  {
+   "id": "ctx-return",
+   "title": "ctx.Return()",
+   "category": "HOOK and ctx",
+   "keywords": "return value early exit replace function result",
+   "summary": "Return from the function straight away, without running it. Only at a function's first instruction.",
+   "syntax": "void Return();                          // for void functions: rax untouched\ntemplate <class T> void Return(T v);    // rax, or xmm0 for float/double",
+   "details": "`Return(v)` puts *v* where the caller looks for the result and returns to the caller, skipping the whole function:\n\n```text\nReturn(true) / Return(5) / Return(ptr)   rax\nReturn(1.5f)                             xmm0.f   (float)\nReturn(1.5)                              xmm0.d   (double)\nReturn()                                 nothing set (void functions)\n```\n\nThis only works on a function's **first instruction**, where `[rsp]` is the return address. Elsewhere x90 refuses it: all your register changes for that hit are undone, the game's own code runs, and the output says so once. Use `ctx.Skip()` mid-function.\n\nTo change a result rather than replace the function, call the real function yourself through [[Original(\"address\")]] and Return something based on its result.",
+   "example": "// bool IsCheatDetected()\nHOOK(\"game.exe+8810\") {\n    ctx.Return(false);\n}",
+   "notes": "Match the function's real return type: `Return(1)` sets rax, `Return(1.0f)` sets xmm0, and a caller expecting the other reads garbage. A function returning a large struct by value gets a hidden pointer in rcx and must return it in rax: don't `Return` those unless you fill the struct.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "original-address",
+     "title": "Original(\"address\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "make-a-function-return-something",
+     "title": "Make a function return something"
+    },
+    {
+     "kind": "hooks",
+     "id": "return-refused",
+     "title": "Return() refused"
+    }
+   ]
+  },
+  {
+   "id": "ctx-arg-t-i",
+   "title": "ctx.Arg<T>(i)",
+   "category": "HOOK and ctx",
+   "keywords": "argument parameter args function arguments rcx rdx r8 r9 stack shadow home",
+   "summary": "Argument i (from 0) of the function, at its first instruction.",
+   "syntax": "template <class T> T Arg(int i) const;",
+   "details": "Follows the Windows x64 calling convention:\n\n```text\ni    integer / pointer     float / double\n0    rcx                   xmm0\n1    rdx                   xmm1\n2    r8                    xmm2\n3    r9                    xmm3\n4+   [rsp + 8 + 8*i]       (same slot)       on the stack, past the return address and 4 home slots\n```\n\nEach argument has one slot: `Arg<float>(1)` reads xmm1, `Arg<int>(1)` reads edx, `Arg<uint64_t>(5)` reads the stack at `rsp+0x30`.\n\nFor a member function, argument 0 is `this` (the object): its fields are `Mem<T>(self + offset)`.\n\nTo **change** an argument, write its register: `ctx.rdx = 500` changes argument 1, `ctx.xmm[2].f = 1.5f` a float argument 2, `Write<int>(ctx.rsp + 0x28, 7)` argument 4.",
+   "example": "// void Player::TakeDamage(float amount)  - this in rcx, amount in xmm1\nHOOK(\"game.exe+4A2C0\") {\n    uint64_t self = ctx.Arg<uint64_t>(0);\n    float amount = ctx.Arg<float>(1);\n    Print(\"%p takes %.1f\\n\", (void*)self, amount);\n    ctx.xmm[1].f = amount / 2;   // half damage\n}",
+   "notes": "Only meaningful at the first instruction: a few instructions in, those registers already hold other things and `rsp` has moved. Structs larger than 8 bytes are passed as a pointer to a copy.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "calling-convention-windows-x64",
+     "title": "Calling convention (Windows x64)"
+    },
+    {
+     "kind": "hooks",
+     "id": "function-entry-vs-inside-a-function",
+     "title": "Function entry vs inside a function"
+    }
+   ]
+  },
+  {
+   "id": "ctx-rflags",
+   "title": "ctx.rflags",
+   "category": "HOOK and ctx",
+   "keywords": "flags zf cf sf of pf jump condition jne je jl jg branch eflags",
+   "summary": "The CPU flags at the hook: change them to steer a conditional jump.",
+   "syntax": "uint64_t rflags;",
+   "details": "The flag bits you will use:\n\n```text\nbit  mask    flag  set when\n0    0x001   CF    carry / unsigned borrow (a < b unsigned after cmp a, b)\n2    0x004   PF    the low byte of the result has an even number of 1 bits\n4    0x010   AF    carry out of bit 3 (BCD; almost never used)\n6    0x040   ZF    the result is zero (a == b after cmp)\n7    0x080   SF    the result is negative (its top bit is 1)\n10   0x400   DF    string instructions go downwards (keep it 0)\n11   0x800   OF    signed overflow\n```\n\nHook a **conditional jump itself** and set the flags its condition reads:\n\n```text\nje / jz     jumps when ZF=1          force: |= 0x40     prevent: &= ~0x40\njne / jnz   jumps when ZF=0          force: &= ~0x40    prevent: |= 0x40\njb / jc     jumps when CF=1          force: |= 0x1      prevent: &= ~0x1\njl          jumps when SF != OF      force: SF=1, OF=0  (|= 0x80, &= ~0x800)\njg          jumps when ZF=0, SF=OF   force: clear ZF, SF and OF\n```\n\nThe [[Condition codes]] table lists all sixteen. Simpler alternatives: `ctx.Skip()` on a jump means never jump.",
+   "example": "// jne game.exe+1C40   (skips the \"you win\" code unless equal)\nHOOK(\"game.exe+1B9E\") {\n    ctx.rflags |= 0x40;   // ZF = 1: jne falls through, always\n}",
+   "notes": "Flags are only meaningful right after the instruction that set them. Hook the jump, not something earlier. The flags are restored last, after every register, so nothing in the thunk disturbs them.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "pages",
+     "id": "condition-codes",
+     "title": "Condition codes"
+    },
+    {
+     "kind": "hooks",
+     "id": "never-always-jump",
+     "title": "Never / always jump"
+    },
+    {
+     "kind": "opcodes",
+     "id": "cmp",
+     "title": "cmp"
+    },
+    {
+     "kind": "opcodes",
+     "id": "test",
+     "title": "test"
+    }
+   ]
+  },
+  {
+   "id": "context-layout",
+   "title": "Context layout",
+   "category": "HOOK and ctx",
+   "keywords": "context struct layout offsets size 0x190 action asm thunk",
+   "summary": "The exact memory layout of ctx, for asm-minded readers and debugging.",
+   "syntax": "",
+   "details": "`memhook::Context` is 0x190 bytes, filled and reloaded by the thunk by offset:\n\n```text\noffset  field         offset  field\n0x00    rax           0x48    r9\n0x08    rcx           0x50    r10\n0x10    rdx           0x58    r11\n0x18    rbx           0x60    r12\n0x20    rsp (ro)      0x68    r13\n0x28    rbp           0x70    r14\n0x30    rsi           0x78    r15\n0x38    rdi           0x80    rflags\n0x40    r8            0x88    action  (0 run, 1 Skip, 2 Return)\n0x90    xmm[0]   ...  0x180   xmm[15]   (16 bytes each)\n```\n\nThe general registers are in hardware register-number order (rax=0 ... r15=15), which is why the thunk can store them in a loop. `rsp` holds the stack pointer **at the hooked instruction** (what the game had, not the thunk's). `action` is what Skip/Return set; any other value counts as 0.",
+   "example": "",
+   "notes": "`static_assert`s in memhook.h pin these offsets; the thunk would break if they moved.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "what-happens-at-a-hooked-instruction",
+     "title": "What happens at a hooked instruction"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-registers",
+     "title": "ctx registers"
+    }
+   ]
+  },
+  {
+   "id": "threads-and-speed",
+   "title": "Threads and speed",
+   "category": "HOOK and ctx",
+   "keywords": "thread safe atomic static concurrency performance hits per second slow",
+   "summary": "A HOOK runs on whichever game thread got there, possibly several at once.",
+   "syntax": "",
+   "details": "The game thread **waits** while your HOOK runs, so a slow HOOK slows the game. What things cost:\n\n```text\nreading / writing memory, Mem, Ptr     nanoseconds\nWatch()                                a string compare and a store: fine on every hit\nthe thunk itself                       saves and restores 16 GP + 16 xmm registers: well under a microsecond\nPrint()                                formats text and takes a spinlock: throttle it\nAob() / AobAll()                       scans memory: milliseconds or more, never per hit\nSleep, waiting on a lock, file I/O     freezes that game thread: don't\n```\n\nTwo threads can run the same HOOK at the same time. `static` and global variables are shared by both, so counters should be `std::atomic` (or `InterlockedIncrement`). For a value you only overwrite (\"the last player pointer seen\") a plain `uint64_t` is fine: 8-byte aligned stores are atomic on x64.\n\nA HOOK that runs for more than **3 seconds** is treated as hung: the watchdog stops it, the game thread carries on, and that HOOK is switched off until you rebuild.",
+   "example": "#include <atomic>\nstd::atomic<int> g_hits;\nHOOK(\"game.exe+1A2B30\") {\n    if (++g_hits % 1000 == 0) Print(\"%d hits\\n\", g_hits.load());\n}",
+   "notes": "If the game thread has less than 16 KB of stack left when it reaches the HOOK, that hit is skipped (and reported once): running your code there could overflow the game's stack.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "print-format",
+     "title": "Print(format, ...)"
+    },
+    {
+     "kind": "hooks",
+     "id": "watch-name-value",
+     "title": "Watch(name, value)"
+    },
+    {
+     "kind": "hooks",
+     "id": "exceptions-in-your-code",
+     "title": "Exceptions in your code"
+    }
+   ]
+  },
+  {
+   "id": "mem-t-address",
+   "title": "Mem<T>(address)",
+   "category": "Memory",
+   "keywords": "memory read write variable reference int float double ref",
+   "summary": "Game memory used like a variable.",
+   "syntax": "template <class T> Ref<T> Mem(uint64_t address);\ntemplate <class T, class P> Ref<T> Mem(P* pointer);\n\nMem<int>(a) = 5;     Mem<int>(a) += 5;     int v = Mem<int>(a);",
+   "details": "`Mem<T>` returns a `Ref<T>`: a tiny object that **reads** when you use it as a value and **writes** when you assign to it. Every operator you'd use on a variable works:\n\n```text\n=  +=  -=  *=  /=  |=  &=  ^=  ++  --   (prefix and postfix)\n```\n\nFor anything else (`%`, shifts, min/max) read, compute and assign: `hp = std::min<int>(hp, 999);`. A compound assignment is a read followed by a write, not one atomic operation: if the game's own threads write the same value at the same moment, use `InterlockedAdd((volatile LONG*)addr, n)` instead.\n\n`T` is the type stored there. The instruction you hooked tells you:\n\n```text\nbyte ptr     uint8_t, int8_t, bool\nword ptr     int16_t, uint16_t\ndword ptr    int, uint32_t, float      (movss / addss mean float)\nqword ptr    int64_t, uint64_t, double, pointers   (movsd / addsd mean double)\n```\n\n**A bad address never crashes**: a read gives `T{}` (0) and a write does nothing. Each access is a guarded copy, so a null or freed pointer just reads as 0. Writing to read-only memory (code, constant data) temporarily unprotects the page for the write.\n\nPass a `Mem` straight to `Print` or `Watch`: it is turned into its value.",
+   "example": "HOOK(\"game.exe+1A2B30\") {\n    auto hp    = Mem<int>(ctx.rbx + 0x18);\n    auto maxHp = Mem<int>(ctx.rbx + 0x1C);\n    if (hp < maxHp / 2) hp = maxHp;   // refill below half\n}",
+   "notes": "`auto x = Mem<int>(a)` keeps a *reference*: it re-reads every time you use `x`. `int x = Mem<int>(a)` takes a copy of the value now. Prefer the copy when you read a value several times and don't expect it to change in between.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "read-t-write-t",
+     "title": "Read<T> / Write<T>"
+    },
+    {
+     "kind": "hooks",
+     "id": "types",
+     "title": "Types"
+    },
+    {
+     "kind": "hooks",
+     "id": "ptr-base-offsets",
+     "title": "Ptr(base, offsets...)"
+    }
+   ]
+  },
+  {
+   "id": "read-t-write-t",
+   "title": "Read<T> / Write<T>",
+   "category": "Memory",
+   "keywords": "read write memory safe function struct copy",
+   "summary": "The same as Mem, as plain functions.",
+   "syntax": "template <class T> T Read(uint64_t address);\ntemplate <class T> bool Write(uint64_t address, T value);",
+   "details": "`Read` returns `T{}` (zeroes) if the address can't be read. `Write` returns `false` if it can't be written, after trying to unprotect the page (code and read-only data become writable for that one write, then their protection is put back).\n\n`T` can be any plain type: numbers, structs of numbers, `std::array<char, 32>` for a fixed string. Define a struct with the game's layout to read several fields in one go:\n\n```cpp\n#pragma pack(push, 1)        // only if the game's struct really has no padding\nstruct Stats { int hp, maxHp; float speed; uint8_t level; };\n#pragma pack(pop)\nStats s = Read<Stats>(player + 0x18);\n```",
+   "example": "struct Vec3 { float x, y, z; };\nHOOK(\"game.exe+3C10\") {\n    Vec3 pos = Read<Vec3>(ctx.rcx + 0x80);\n    pos.z += 10;   // up\n    Write<Vec3>(ctx.rcx + 0x80, pos);\n}",
+   "notes": "A struct read is one copy: either all of it is read or (if any byte is unreadable) you get zeroes.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "mem-t-address",
+     "title": "Mem<T>(address)"
+    },
+    {
+     "kind": "hooks",
+     "id": "pointers-and-strings",
+     "title": "Pointers and strings"
+    }
+   ]
+  },
+  {
+   "id": "ptr-base-offsets",
+   "title": "Ptr(base, offsets...)",
+   "category": "Memory",
+   "keywords": "pointer chain path multilevel follow dereference pointer scan",
+   "summary": "Follows a pointer chain: Ptr(b, 0x10, 0x138) is [[b]+0x10]+0x138.",
+   "syntax": "uint64_t Ptr(uint64_t base, int64_t offset, ...);",
+   "details": "Each step reads the 8-byte pointer at the current address and adds the next offset:\n\n```text\nPtr(b, o1)           [b] + o1\nPtr(b, o1, o2)       [[b] + o1] + o2\nPtr(b, o1, o2, o3)   [[[b] + o1] + o2] + o3\n```\n\nThe result is the **final address**, not the value there: wrap it in `Mem<T>` to use it. If any link in the chain is 0 (null), or can't be read, `Ptr` returns 0, and `Mem<T>(0)` safely reads 0, so a chain that isn't set up yet (a menu, a loading screen) is harmless.\n\nx90's address-list path `[[game.exe+5F00]+10]+8` is `Ptr(Module(\"game.exe\") + 0x5F00, 0x10, 0x8)`. A pointer-scan result `game.exe+5F00 -> 10 -> 8` is the same thing.",
+   "example": "void OnRun(const char*) {\n    uint64_t gold = Ptr(Module(\"game.exe\") + 0x5F00, 0x8, 0x20);\n    if (!gold) { Print(\"not in game yet\\n\"); return; }\n    Mem<int>(gold) = 99999;\n}",
+   "notes": "Ptr follows the chain every time you call it. Inside a HOOK the object is usually already in a register (`ctx.rcx`), which is faster and always current.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "module-name",
+     "title": "Module(\"name\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "mem-t-address",
+     "title": "Mem<T>(address)"
+    },
+    {
+     "kind": "hooks",
+     "id": "address-expressions",
+     "title": "Address expressions"
+    }
+   ]
+  },
+  {
+   "id": "module-name",
+   "title": "Module(\"name\")",
+   "category": "Memory",
+   "keywords": "module base address dll exe image aslr",
+   "summary": "A module's base address, so you can write module+offset in code.",
+   "syntax": "uint64_t Module(const char* name = nullptr);",
+   "details": "`Module(\"game.exe\")` is where game.exe is loaded in this run (Windows moves it every launch: ASLR). `Module()` with no name is the game's own .exe. Returns 0 if that module isn't loaded. Names are case-insensitive and are the file name only (`\"UnityPlayer.dll\"`, not a path).\n\n`game.exe+1A2B30` in x90 is `Module(\"game.exe\") + 0x1A2B30` in code.",
+   "example": "void OnRun(const char*) {\n    Print(\"game.exe is at %p, UnityPlayer.dll at %p\\n\",\n          (void*)Module(\"game.exe\"), (void*)Module(\"UnityPlayer.dll\"));\n}",
+   "notes": "It is `GetModuleHandleA` underneath: cheap, but cache it in a static if you call it on every hit.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ptr-base-offsets",
+     "title": "Ptr(base, offsets...)"
+    },
+    {
+     "kind": "hooks",
+     "id": "address-expressions",
+     "title": "Address expressions"
+    }
+   ]
+  },
+  {
+   "id": "aob-pattern",
+   "title": "Aob(\"pattern\")",
+   "category": "Memory",
+   "keywords": "aob scan signature pattern bytes search find wildcard rel32 sig aoball",
+   "summary": "Searches the game's memory for a byte pattern, from your code.",
+   "syntax": "uint64_t Aob(const char* pattern, const char* module = nullptr);\nstd::vector<uint64_t> AobAll(const char* pattern, const char* module = nullptr, size_t limit = 1000);",
+   "details": "The same patterns as the AOB Scan window:\n\n```text\n48 8B 05     exact bytes (spaces and commas optional)\n?? or ?      any byte\n4? / ?8      one nibble fixed, the other any\n|            where the result points (otherwise the first byte)\n```\n\nWhere it searches:\n\n```text\nmodule = \"game.exe\"   that module's whole image (code and data)\nmodule = nullptr      the game's .exe\nmodule = \"*\"          all of the game's committed, readable memory (slow: seconds)\n```\n\n`Aob` returns the first match or 0; `AobAll` every match in address order, at most `limit`. Your own DLL and the calling thread's stack are never searched (the pattern you pass sits there). A pattern that isn't valid hex prints `[Aob(\"...\"): that isn't a pattern ...]` once.\n\nSearching takes milliseconds for a module and much longer for `\"*\"`: do it once (in `OnRun`, `OnEnable`, or behind a `static`) and keep the result, never on every hit.",
+   "example": "void OnEnable() {\n    // all the places that subtract ammo:  dec dword ptr [rbx+24]\n    for (uint64_t a : AobAll(\"FF 4B 24\", \"game.exe\"))\n        Print(\"dec ammo at game.exe+%llX\\n\", a - Module(\"game.exe\"));\n}",
+   "notes": "To hook the place a pattern finds, put it in the HOOK itself: `HOOK(\"aob:game.exe:...\")`. x90 needs a HOOK's address before your code runs, so a HOOK can't use `Aob()`.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "aob-hooks-aob-module-pattern",
+     "title": "AOB hooks (aob:module:pattern)"
+    },
+    {
+     "kind": "hooks",
+     "id": "rel32-address",
+     "title": "Rel32(address)"
+    },
+    {
+     "kind": "opcodes",
+     "id": "rip-relative-addressing",
+     "title": "RIP-relative addressing"
+    }
+   ]
+  },
+  {
+   "id": "rel32-address",
+   "title": "Rel32(address)",
+   "category": "Memory",
+   "keywords": "rel32 relative offset rip call jmp global variable follow",
+   "summary": "Follows the 4-byte relative offset at an address: where a call goes or which global an instruction uses.",
+   "syntax": "uint64_t Rel32(uint64_t address);   // address + 4 + (int32_t)[address]",
+   "details": "x64 code refers to functions and globals by a signed 32-bit offset from the **end of the instruction**. `Rel32(a)` reads the `int32` at `a` and returns `a + 4 + offset`, which is the target **when the offset is the last 4 bytes of the instruction**:\n\n```text\nE8 xx xx xx xx            call rel32              Rel32(at the xx)  -> the function\nE9 xx xx xx xx            jmp rel32               -> the jump target\n48 8B 05 xx xx xx xx      mov rax, [rip+X]        -> the global it reads\n8B 0D xx xx xx xx         mov ecx, [rip+X]        -> the global\n48 8D 0D xx xx xx xx      lea rcx, [rip+X]        -> the address it loads\n```\n\nPut the `|` of the pattern on the first byte of the offset. Returns 0 if the address is 0.\n\nWhen an **immediate follows** the offset (`C7 05 xx xx xx xx 01 00 00 00` is `mov dword ptr [rip+X], 1`), the instruction ends 4 bytes later than Rel32 assumes: add the immediate's size yourself, `Rel32(a) + 4`.",
+   "example": "uint64_t g_health;   // the global that \"mov eax, [rip+X]\" reads\nvoid OnRun(const char*) {\n    g_health = Rel32(Aob(\"8B 05 | ?? ?? ?? ?? 85 C0 7E 1F\", \"game.exe\"));\n    Print(\"health at %p = %d\\n\", (void*)g_health, Read<int>(g_health));\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "aob-pattern",
+     "title": "Aob(\"pattern\")"
+    },
+    {
+     "kind": "opcodes",
+     "id": "rip-relative-addressing",
+     "title": "RIP-relative addressing"
+    },
+    {
+     "kind": "opcodes",
+     "id": "relative-jump-maths",
+     "title": "Relative jump maths"
+    }
+   ]
+  },
+  {
+   "id": "pointers-and-strings",
+   "title": "Pointers and strings",
+   "category": "Memory",
+   "keywords": "string char text name raw pointer cast direct wide utf16 wchar",
+   "summary": "Your code is inside the game: its pointers are your pointers.",
+   "syntax": "",
+   "details": "`Mem` / `Read` / `Write` are the safe way in, but a plain C++ pointer works too: your DLL shares the game's address space.\n\n```cpp\nconst char* name = (const char*)(ctx.rcx + 0x10);   // char name[32] inline in the object\nconst char* name2 = Read<const char*>(ctx.rcx + 0x10); // a char* field: read the pointer first\nfloat* pos = (float*)(ctx.rcx + 0x80);\npos[2] += 10;\n```\n\nRaw pointers **do crash** on a bad address. Inside a HOOK, OnRun or your threads that is caught and reported (see [[Exceptions in your code]]), and the hit's register changes are undone, but prefer `Read` for anything that may be null.\n\nStrings:\n\n```text\n%s  / %.32s       char strings (precision for fixed buffers that may not end in 0)\n%ls / %.32ls      wchar_t (UTF-16) strings, as used by Windows and Unreal (FString)\nstd::string(p, strnlen(p, 64))   a safe copy of at most 64 chars\n```",
+   "example": "HOOK(\"game.exe+4A2C0\") {\n    const char* name = (const char*)(ctx.rcx + 0x10);\n    static int n;\n    if (n++ % 50 == 0) Print(\"%.32s\\n\", name);\n}",
+   "notes": "Never keep a pointer into the game's *temporary* objects (a damage event, a string being built) past the hit: the game frees them. Copy what you need.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "exceptions-in-your-code",
+     "title": "Exceptions in your code"
+    },
+    {
+     "kind": "hooks",
+     "id": "print-format",
+     "title": "Print(format, ...)"
+    }
+   ]
+  },
+  {
+   "id": "print-format",
+   "title": "Print(format, ...)",
+   "category": "Output",
+   "keywords": "print printf log output text debug format specifier",
+   "summary": "printf-style text in the output pane, from any thread.",
+   "syntax": "template <class... A> void Print(const char* format, A... args);",
+   "details": "Formats like `printf` (it is `_vsnprintf_s` underneath):\n\n```text\n%d  %i        int                      %u          unsigned int\n%lld %llu     64-bit signed/unsigned   %X / %llX   hex (32 / 64-bit)\n%08X          hex padded to 8 digits   %p          pointer (64-bit hex)\n%f  %.2f      float/double (2 decimals)  %g        shortest form\n%s  %.32s     char string (at most 32)  %ls        wchar_t string\n%c            one character            %%          a literal %\n```\n\nAdd `\\n` yourself at the end of a line. A `Mem<T>(...)` argument is passed as its value.\n\nLimits: one `Print` is cut at **2047** characters. Output goes into a 64 KB buffer shared with x90, which empties it every frame; if the game prints faster than that, the rest is dropped and x90 shows `[N bytes of output dropped: printing faster than the window reads]`.\n\nPrint is safe from any thread (a small spinlock guards the buffer), but it does format text and take that lock: on a HOOK that runs thousands of times a second, print every Nth hit or only on change.",
+   "example": "HOOK(\"game.exe+1A2B30\") {\n    static int last = -1;\n    int hp = Mem<int>(ctx.rbx + 0x18);\n    if (hp != last) { Print(\"hp %d -> %d\\n\", last, hp); last = hp; }\n}",
+   "notes": "A 64-bit value printed with `%d` shows the wrong number: use `%lld` / `%llX`, or cast to `int`. A `float` passed to `%f` is promoted to double automatically.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "watch-name-value",
+     "title": "Watch(name, value)"
+    },
+    {
+     "kind": "hooks",
+     "id": "threads-and-speed",
+     "title": "Threads and speed"
+    }
+   ]
+  },
+  {
+   "id": "watch-name-value",
+   "title": "Watch(name, value)",
+   "category": "Output",
+   "keywords": "watch live value table monitor display inspect",
+   "summary": "Shows the latest value under `name` in the Watch table, live.",
+   "syntax": "template <class T> void Watch(const char* name, T value);",
+   "details": "Cheap enough to call on every hit: it finds the row by name (claiming a new one the first time) and stores the value. The table keeps one row per name with the newest value and how many times it was set.\n\nHow values are shown:\n\n```text\nbool                          true / false\nfloat, double                 %.6g (e.g. 12.5, 0.000125)\nsigned integers               decimal\nunsigned integers             decimal\npointers (void*, any T*)      hex, as module+offset when inside a module\nMem<T>(...)                   its value\n```\n\nUp to **32** names per build, each up to 31 characters (longer names are cut). Each new build starts with an empty table; the old build stops writing to it the moment the new one loads.",
+   "example": "HOOK(\"game.exe+4A2C0\") {\n    Watch(\"player\", (void*)ctx.rcx);\n    Watch(\"hp\", Mem<int>(ctx.rcx + 0x18));\n    Watch(\"speed\", Mem<float>(ctx.rcx + 0x20));\n    Watch(\"alive\", Mem<int>(ctx.rcx + 0x18) > 0);\n}",
+   "notes": "",
+   "sections": [
+    {
+     "title": "Tip",
+     "body": "To watch a 64-bit address as a number rather than a pointer, pass it as `uint64_t`; to get module+offset, cast it to `(void*)`. Right-click a pointer row to add it to the address list or open it in the Memory View."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "print-format",
+     "title": "Print(format, ...)"
+    },
+    {
+     "kind": "hooks",
+     "id": "keys-and-buttons",
+     "title": "Keys and buttons"
+    }
+   ]
+  },
+  {
+   "id": "fn-signature-address",
+   "title": "Fn<Signature>(address)",
+   "category": "Calling game code",
+   "keywords": "call function game invoke function pointer signature typedef",
+   "summary": "Calls a function in the game.",
+   "syntax": "template <class Sig> Sig* Fn(uint64_t address);\n\nFn<int(uint64_t, int)>(addr)(player, 100);\nusing AddGold = void(uint64_t self, int amount);\nFn<AddGold>(Module(\"game.exe\") + 0x55A0)(player, 500);",
+   "details": "Give the signature as a C++ function type: return type, then argument types. 64-bit Windows has a single calling convention, so no `__stdcall` / `__fastcall` is needed, and member functions are ordinary functions whose first argument is `this`.\n\n```text\ngame's type                    write it as\nPlayer* / any pointer          uint64_t (or the pointer type)\nint, unsigned, enum            int / uint32_t\nbool                           bool\nfloat / double                 float / double   (passed in xmm registers)\nconst char* / const wchar_t*   the same\nsmall struct (<= 8 bytes)      the struct, by value\nlarger struct                  a pointer to it\n```\n\n**From a HOOK** the call runs on the game thread, in the middle of whatever the game was doing: usually what game functions expect. **From OnRun** it runs on x90's worker thread inside the game: fine for simple functions (add gold, set a value), risky for anything that touches rendering, physics or the game's per-thread state. To call a function \"from the game thread\" on demand, set a flag in OnRun or a GUI Button and make the call in a HOOK that runs every frame.",
+   "example": "// void Player::AddGold(int amount) at game.exe+55A0\nuint64_t g_player;\nHOOK(\"game.exe+4A2C0\") { g_player = ctx.rcx; }   // capture the player\n\nvoid OnRun(const char* args) {\n    if (g_player) Fn<void(uint64_t, int)>(Module(\"game.exe\") + 0x55A0)(g_player, atoi(args));\n}",
+   "notes": "A wrong signature (too few arguments, float vs int) passes garbage and can crash the game later, which no guard can undo. If the function is HOOKed, calling it runs your HOOK too: use [[Original(\"address\")]] to call the unhooked version.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "original-address",
+     "title": "Original(\"address\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "calling-convention-windows-x64",
+     "title": "Calling convention (Windows x64)"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-arg-t-i",
+     "title": "ctx.Arg<T>(i)"
+    }
+   ]
+  },
+  {
+   "id": "original-address",
+   "title": "Original(\"address\")",
+   "category": "Calling game code",
+   "keywords": "original trampoline call original wrap function result passthrough",
+   "summary": "The HOOKed function without your hook, to call from your code.",
+   "syntax": "uint64_t Original(const char* hookAddress);",
+   "details": "Pass **exactly the text** of the HOOK (the same string, character for character). You get the address of its *trampoline*: a copy of the instructions the detour replaced (relocated so they still work at their new address), followed by a jump back into the function right after them. Calling it with `Fn` runs the real function, unhooked, and gives you its result, which you can then change and `Return`.\n\nReturns 0 if no applied HOOK in this build has that text.\n\nThis is the classic *wrap* pattern: call the original, adjust its result, return that.",
+   "example": "// int GetDamage(Weapon* w, int level)\nHOOK(\"game.exe+6100\") {\n    auto real = Fn<int(uint64_t, int)>(Original(\"game.exe+6100\"));\n    int dmg = real(ctx.rcx, (int)ctx.rdx);\n    ctx.Return(dmg * 3);\n}",
+   "notes": "Only meaningful for a HOOK at a function's **first instruction**: mid-function, the trampoline continues the function from the middle, which isn't a callable function.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "fn-signature-address",
+     "title": "Fn<Signature>(address)"
+    },
+    {
+     "kind": "hooks",
+     "id": "ctx-return",
+     "title": "ctx.Return()"
+    },
+    {
+     "kind": "hooks",
+     "id": "detours-and-trampolines",
+     "title": "Detours and trampolines"
+    }
+   ]
+  },
+  {
+   "id": "onrun-args",
+   "title": "OnRun(args)",
+   "category": "Entry points and state",
+   "keywords": "run f6 button params command arguments worker thread",
+   "summary": "Runs once each time you press Run (F6), with the params box as args.",
+   "syntax": "void OnRun(const char* args);",
+   "details": "Optional: leave it out and an empty default is linked in. Use it for one-off actions: give gold, teleport, dump a structure, scan for something.\n\nIt runs on x90's **worker thread inside the game**, not on a game thread, so it can loop, `Sleep` and wait without freezing the game (unlike a HOOK). The status shows *OnRun running* until it returns, and F6 is refused (*OnRun is still running from last time.*) until then. It needs a loaded build: before the first F5 you get *No build is loaded yet: Compile & Apply first (F5).*\n\n`args` is the text in the params box (up to 4095 characters). Parse it with the C runtime:\n\n```cpp\nint n = atoi(args);                              // \"500\"\nfloat f = strtof(args, nullptr);                 // \"1.5\"\nuint64_t a = strtoull(args, nullptr, 16);        // \"7FF6A1230000\"\nint x, y; sscanf_s(args, \"%d %d\", &x, &y);       // \"10 20\"\n```",
+   "example": "void OnRun(const char* args) {\n    int x = 0, y = 0;\n    if (sscanf_s(args, \"%d %d\", &x, &y) == 2) Print(\"x=%d y=%d\\n\", x, y);\n    else Print(\"type two numbers in the params box\\n\");\n}",
+   "notes": "A crash in OnRun is caught and reported as `[OnRun stopped: ...]`; the game keeps running. A long-running OnRun keeps going until it returns: give it a way to stop (a `Keep<bool>` flag or a GUI Checkbox it checks in its loop).",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "onenable-ondisable",
+     "title": "OnEnable() / OnDisable()"
+    },
+    {
+     "kind": "hooks",
+     "id": "fn-signature-address",
+     "title": "Fn<Signature>(address)"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "onenable-ondisable",
+   "title": "OnEnable() / OnDisable()",
+   "category": "Entry points and state",
+   "keywords": "cheat table enable disable toggle script on off",
+   "summary": "Cheat-table C++ scripts: run when the script is switched on / off.",
+   "syntax": "void OnEnable();\nvoid OnDisable();",
+   "details": "Optional, and only called for C++ entries in the Cheat Table. Switching the entry **on** hooks every HOOK in its code, builds and loads the DLL, then calls `OnEnable`. Switching it **off** calls `OnDisable`, then unhooks.\n\nThey run on the worker thread, guarded like OnRun (`[OnEnable stopped: ...]`). Use them to set and restore values a HOOK doesn't cover, or to do a one-time AOB search.\n\nInternally these are OnRun calls with the reserved arguments `@x90:enable` and `@x90:disable`, which is why a script's OnRun never sees those two strings.",
+   "example": "int g_saved;\nvoid OnEnable() {\n    g_saved = Mem<int>(Module(\"game.exe\") + 0x5F10);\n    Mem<int>(Module(\"game.exe\") + 0x5F10) = 999;\n}\nvoid OnDisable() {\n    Mem<int>(Module(\"game.exe\") + 0x5F10) = g_saved;\n}",
+   "notes": "A global like `g_saved` is lost if the entry is rebuilt while on; use `Keep<int>(\"saved\")` when that matters.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "cheat-table-cpp-scripts",
+     "title": "Cheat-table C++ scripts"
+    },
+    {
+     "kind": "hooks",
+     "id": "keep-t-name",
+     "title": "Keep<T>(\"name\")"
+    }
+   ]
+  },
+  {
+   "id": "cheat-table-cpp-scripts",
+   "title": "Cheat-table C++ scripts",
+   "category": "Entry points and state",
+   "keywords": "cheat table entry cpp script toggle hotkey channel",
+   "summary": "The same code as the C++ Hooks window, switched on and off from a table entry.",
+   "syntax": "",
+   "details": "Add one by right-clicking in the Cheat Table > *Add* > *C++ script*. Each entry is its own script, with its own DLL, HOOKs, Watch table, Script GUI controls and Keep store, separate from the C++ Hooks window and from every other entry. Two scripts can't hook the same instruction (the second gets *... already has a ... detour. Remove it first*).\n\nWhile an entry is off, none of its HOOKs exist. Switching it on rebuilds whenever it has HOOKs, so edits always take effect. Hotkeys toggle it like any other entry, and it is saved in the table file with the rest.\n\nEverything in this guide applies inside a table script; the code is compiled with `/DMEMHOOK_CHANNEL=n` so its shared memory doesn't collide with other scripts.",
+   "example": "#include \"memhook.h\"\nusing namespace memhook;\n\nvoid OnEnable()  { Print(\"infinite ammo on\\n\"); }\nvoid OnDisable() { Print(\"infinite ammo off\\n\"); }\nHOOK(\"aob:game.exe:FF 4B 24 8B 43 24\") { ctx.Skip(); }   // dec [rbx+24]",
+   "notes": "",
+   "sections": [
+    {
+     "title": "Tip",
+     "body": "Write table scripts with `aob:` HOOKs: a table is usually kept across game updates, and fixed offsets break on the first patch."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "onenable-ondisable",
+     "title": "OnEnable() / OnDisable()"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-lifetime-and-headless-mode",
+     "title": "Script lifetime and headless mode"
+    }
+   ]
+  },
+  {
+   "id": "globals-and-hot-swap",
+   "title": "Globals and hot swap",
+   "category": "Entry points and state",
+   "keywords": "global static variable state reset reload build constructor",
+   "summary": "Global variables live as long as one build.",
+   "syntax": "",
+   "details": "Globals and statics are shared by all your HOOKs, OnRun and your threads in the same build: capture something in a HOOK, use it in OnRun.\n\nEvery F5 loads a **fresh DLL**, so globals start over at their initial values. The previous build's code is retired: the hooks switch to the new one at once, the old one stops writing to the Watch table and its worker thread exits. (Its DLL stays loaded, idle, until the game exits, because a game thread may still be finishing a hit inside it.)\n\nGlobal constructors run when the DLL loads, under the same guard as everything else: a constructor that crashes makes that build fail to load, with a message, and the previous build keeps running.",
+   "example": "uint64_t g_player;   // set by the hook, used by OnRun\nHOOK(\"game.exe+4A2C0\") { g_player = ctx.rcx; }\nvoid OnRun(const char*) { Print(\"player at %p\\n\", (void*)g_player); }",
+   "notes": "Threads you started in an old build keep running after a rebuild. Give them a stop condition that checks something the new build changes (a `Keep<int>` generation counter, say), or start them only once.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "keep-t-name",
+     "title": "Keep<T>(\"name\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "the-build-pipeline-f5",
+     "title": "The build pipeline (F5)"
+    }
+   ]
+  },
+  {
+   "id": "keep-t-name",
+   "title": "Keep<T>(\"name\")",
+   "category": "Entry points and state",
+   "keywords": "keep persist survive rebuild hot reload state static counter save",
+   "summary": "A variable that keeps its value when you rebuild (F5 again).",
+   "syntax": "template <class T> T& Keep(const char* name, const T& initial = T{});",
+   "details": "The first call creates `name` with `initial`; every later call, in this build or **any later build**, returns a reference to the same memory, until the game exits. Hold the reference in a `static` so the lookup runs once per build:\n\n```cpp\nstatic int& kills = Keep<int>(\"kills\");\nstatic float& best = Keep<float>(\"best\", 100.0f);\n```\n\nHow it works: a small shared-memory store (`Local\\x90_keep_<pid>_<channel>`) that the first build opens and never closes, so it outlives each DLL. Entries are matched by **name and size**.\n\n```text\nT                 plain data only: numbers, structs of numbers, uint64_t addresses, fixed arrays\n                  (no std::string, vector, or pointers into your own DLL: those die with the build)\nnames             up to 47 characters, per tab / table script\nentries           256 per script\nspace             256 KB per script in total; one T at most 64 KB\nchanged struct    a different sizeof starts fresh (the old entry is left unused)\nfull              prints [Keep(\"name\"): no room left, it resets on rebuild] once\n```",
+   "example": "HOOK(\"game.exe+4A2C0\") {\n    static int& hits = Keep<int>(\"hits\");\n    static uint64_t& player = Keep<uint64_t>(\"player\");\n    hits++;\n    player = ctx.rcx;   // still there after the next F5\n    Watch(\"hits\", hits);\n}",
+   "notes": "Keep is shared by every thread: use `InterlockedIncrement((volatile LONG*)&hits)` for counters several game threads bump at once.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "globals-and-hot-swap",
+     "title": "Globals and hot swap"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "stop-a-value-from-changing",
+   "title": "Stop a value from changing",
+   "category": "Recipes",
+   "keywords": "god mode freeze infinite health ammo skip write",
+   "summary": "Skip the instruction that writes it.",
+   "syntax": "",
+   "details": "Find what writes the value (*Find out what writes to this address*), hook that instruction and Skip it. Unlike freezing in the address list (which rewrites the value many times a second), the value never changes at all, not even for one frame, so nothing in the game reacts to the change.",
+   "example": "// sub dword ptr [rbx+0x18], eax\nHOOK(\"game.exe+1A2B30\") { ctx.Skip(); }",
+   "notes": "The same instruction is usually shared by the player and every enemy (all of them take damage through it). See [[Only affect the player]].",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-skip",
+     "title": "ctx.Skip()"
+    },
+    {
+     "kind": "hooks",
+     "id": "only-affect-the-player",
+     "title": "Only affect the player"
+    },
+    {
+     "kind": "opcodes",
+     "id": "freeze-a-value-by-noping-its-write",
+     "title": "Freeze a value by NOPing its write"
+    }
+   ]
+  },
+  {
+   "id": "only-affect-the-player",
+   "title": "Only affect the player",
+   "category": "Recipes",
+   "keywords": "player enemy filter compare pointer shared code entity team",
+   "summary": "Tell the player apart from enemies that run the same code.",
+   "syntax": "",
+   "details": "Shared code works on whichever object is in the register. Ways to know it's the player:\n\n```text\na pointer you already have      the pointer path from a pointer scan, compared with ctx.rbx\na field only the player has     a team id, an \"is local player\" bool, a controller pointer\ncapture at player-only code     input handling, the HUD update, the camera follow\nthe caller                      the return address on the stack, at the function's entry\n```",
+   "example": "uint64_t g_player;\nHOOK(\"game.exe+3000\") { g_player = ctx.rcx; }   // only runs for the player (HUD update)\n\n// sub dword ptr [rbx+0x18], eax  (everyone's damage)\nHOOK(\"game.exe+1A2B30\") {\n    if (ctx.rbx == g_player) ctx.Skip();   // the player takes none, enemies still do\n}",
+   "notes": "",
+   "sections": [
+    {
+     "title": "Tip",
+     "body": "Capture `g_player` with [[Keep<T>(\"name\")]] so it is still known right after a rebuild, before the capturing HOOK runs again."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "stop-a-value-from-changing",
+     "title": "Stop a value from changing"
+    },
+    {
+     "kind": "hooks",
+     "id": "keep-t-name",
+     "title": "Keep<T>(\"name\")"
+    }
+   ]
+  },
+  {
+   "id": "one-hit-kills",
+   "title": "One-hit kills",
+   "category": "Recipes",
+   "keywords": "one hit kill instant kill enemy damage set health zero",
+   "summary": "The opposite filter: everything that isn't the player dies on the first hit.",
+   "syntax": "",
+   "details": "",
+   "example": "uint64_t g_player;\nHOOK(\"game.exe+3000\") { g_player = ctx.rcx; }\n\n// sub dword ptr [rbx+0x18], eax\nHOOK(\"game.exe+1A2B30\") {\n    if (ctx.rbx == g_player) ctx.Skip();          // god mode for us\n    else ctx.rax = Mem<int>(ctx.rbx + 0x18);       // damage = their whole hp\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "only-affect-the-player",
+     "title": "Only affect the player"
+    }
+   ]
+  },
+  {
+   "id": "multiply-a-value",
+   "title": "Multiply a value",
+   "category": "Recipes",
+   "keywords": "multiply damage gold xp gain scale change amount",
+   "summary": "Change the amount the game adds or subtracts.",
+   "syntax": "",
+   "details": "When the amount is in a register (`add [rcx+0x10], edx`), change the register. When it is a constant in the instruction (`add [rcx+0x10], 0x19`), do the maths yourself and Skip.",
+   "example": "// add dword ptr [rcx+0x10], edx   (gold += edx)\nHOOK(\"game.exe+2210\") {\n    static int& mult = SliderInt(\"Gold multiplier\", 1, 100, 10);\n    ctx.rdx = (uint32_t)((int)ctx.rdx * mult);\n}\n\n// add dword ptr [rcx+0x10], 0x19  (xp += 25, a constant)\nHOOK(\"game.exe+2290\") {\n    Mem<int>(ctx.rcx + 0x10) += 25 * 4;\n    ctx.Skip();\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-registers",
+     "title": "ctx registers"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "change-a-float",
+   "title": "Change a float",
+   "category": "Recipes",
+   "keywords": "float speed gravity jump scale movss mulss timer cooldown",
+   "summary": "Scale speed, gravity or timers.",
+   "syntax": "",
+   "details": "Hook where the float is loaded or used. If it is in memory (`[rcx+0x20]`), change it with `Mem<float>`; if it has just been loaded into an xmm register, change `ctx.xmm[n].f`. Hooking the *load* changes what this code sees without changing the stored value; writing the memory changes it for everyone.",
+   "example": "// mulss xmm1, dword ptr [rcx+0x20]   (velocity * move speed)\nHOOK(\"game.exe+3C08\") {\n    static float& speed = SliderFloat(\"Speed x\", 0.5f, 5.0f, 1.0f);\n    // run the mulss ourselves with a scaled operand\n    ctx.xmm[1].f *= Mem<float>(ctx.rcx + 0x20) * speed;\n    ctx.Skip();\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-xmm",
+     "title": "ctx.xmm[]"
+    },
+    {
+     "kind": "opcodes",
+     "id": "movss",
+     "title": "movss"
+    },
+    {
+     "kind": "opcodes",
+     "id": "mulss-mulsd",
+     "title": "mulss / mulsd"
+    }
+   ]
+  },
+  {
+   "id": "log-what-a-function-is-called-with",
+   "title": "Log what a function is called with",
+   "category": "Recipes",
+   "keywords": "log arguments trace print calls spy who calls caller return address",
+   "summary": "Print a function's arguments and caller, a few times a second.",
+   "syntax": "",
+   "details": "Hook the function's first instruction. `[rsp]` there is the return address: the instruction right after the `call`, which tells you who called. Throttle the output so it stays readable.",
+   "example": "HOOK(\"game.exe+4A2C0\") {\n    static DWORD last;\n    if (GetTickCount() - last < 250) return;\n    last = GetTickCount();\n    uint64_t from = Read<uint64_t>(ctx.rsp);\n    Print(\"this=%p a1=%d a2=%.2f  called from game.exe+%llX\\n\",\n          (void*)ctx.rcx, (int)ctx.rdx, ctx.xmm[2].f, from - Module(\"game.exe\"));\n}",
+   "notes": "A plain `return;` just ends your HOOK; the game carries on normally.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-arg-t-i",
+     "title": "ctx.Arg<T>(i)"
+    },
+    {
+     "kind": "hooks",
+     "id": "print-format",
+     "title": "Print(format, ...)"
+    }
+   ]
+  },
+  {
+   "id": "count-distinct-callers",
+   "title": "Count distinct callers",
+   "category": "Recipes",
+   "keywords": "callers unique set map who calls frequency histogram",
+   "summary": "Collect every place a function is called from, with counts.",
+   "syntax": "",
+   "details": "",
+   "example": "#include <map>\n#include <mutex>\nstd::map<uint64_t, int> g_callers;\nstd::mutex g_lock;\n\nHOOK(\"game.exe+4A2C0\") {\n    std::lock_guard<std::mutex> l(g_lock);\n    g_callers[Read<uint64_t>(ctx.rsp)]++;\n}\n\nvoid OnRun(const char*) {            // F6 prints the table\n    std::lock_guard<std::mutex> l(g_lock);\n    for (auto& [ret, n] : g_callers)\n        Print(\"%8d  game.exe+%llX\\n\", n, ret - Module(\"game.exe\"));\n}",
+   "notes": "The lock is held for a map insert: fine for a function called hundreds of times a second, too slow for millions.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "log-what-a-function-is-called-with",
+     "title": "Log what a function is called with"
+    },
+    {
+     "kind": "hooks",
+     "id": "threads-and-speed",
+     "title": "Threads and speed"
+    }
+   ]
+  },
+  {
+   "id": "make-a-function-return-something",
+   "title": "Make a function return something",
+   "category": "Recipes",
+   "keywords": "return true false bool always force result check",
+   "summary": "Replace a check: always true, always false, always 0.",
+   "syntax": "",
+   "details": "Hook the function's first instruction and Return. Good targets are small functions that answer a question: `HasItem`, `CanAfford`, `IsCooldownActive`, `IsCheatDetected`.",
+   "example": "// bool CanAfford(Player* p, int price)\nHOOK(\"game.exe+7010\") { ctx.Return(true); }",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-return",
+     "title": "ctx.Return()"
+    },
+    {
+     "kind": "hooks",
+     "id": "original-address",
+     "title": "Original(\"address\")"
+    }
+   ]
+  },
+  {
+   "id": "never-always-jump",
+   "title": "Never / always jump",
+   "category": "Recipes",
+   "keywords": "jump branch condition jne je force invert flags",
+   "summary": "Control a conditional jump.",
+   "syntax": "",
+   "details": "Never jump: Skip the jump instruction. Always jump: set the flags its condition tests so it is true (see [[ctx.rflags]]).",
+   "example": "// je game.exe+1C40   (je jumps when ZF = 1)\nHOOK(\"game.exe+1B9E\") {\n    ctx.rflags |= 0x40;      // always jump\n    // ctx.Skip();           // never jump\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-rflags",
+     "title": "ctx.rflags"
+    },
+    {
+     "kind": "pages",
+     "id": "condition-codes",
+     "title": "Condition codes"
+    },
+    {
+     "kind": "opcodes",
+     "id": "invert-a-condition",
+     "title": "Invert a condition"
+    }
+   ]
+  },
+  {
+   "id": "toggle-with-a-checkbox",
+   "title": "Toggle with a checkbox",
+   "category": "Recipes",
+   "keywords": "toggle checkbox on off switch gui hotkey",
+   "summary": "Switch a hook's effect on and off live, without rebuilding.",
+   "syntax": "",
+   "details": "",
+   "example": "HOOK(\"game.exe+1A2B30\") {                    // sub [rbx+18], eax\n    static int& god = Checkbox(\"God mode\", true);   // starts ticked\n    if (god) ctx.Skip();\n}\nHOOK(\"game.exe+20F14\") {                     // dec [rbx+24]\n    if (Checkbox(\"Infinite ammo\")) ctx.Skip();  // same label = same checkbox\n}",
+   "notes": "A control appears the first time your code calls it, so put the calls where they run early (or in a frequently hit HOOK), or declare them all in a HOOK on a per-frame function.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "checkbox-sliderint-sliderfloat",
+     "title": "Checkbox / SliderInt / SliderFloat"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "do-something-on-the-game-thread-from-a-button",
+   "title": "Do something on the game thread from a button",
+   "category": "Recipes",
+   "keywords": "button teleport spawn call function game thread request queue",
+   "summary": "A GUI Button sets a request; a per-frame HOOK carries it out on the game's thread.",
+   "syntax": "",
+   "details": "",
+   "example": "#include <atomic>\nstd::atomic<bool> g_heal;\n\n// a function the game runs every frame for the player (this = player)\nHOOK(\"game.exe+3000\") {\n    if (Button(\"Heal\")) g_heal = true;\n    if (g_heal.exchange(false))\n        Fn<void(uint64_t, int)>(Module(\"game.exe\") + 0x55F0)(ctx.rcx, 100);   // Player::Heal\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "button-label",
+     "title": "Button(label)"
+    },
+    {
+     "kind": "hooks",
+     "id": "fn-signature-address",
+     "title": "Fn<Signature>(address)"
+    }
+   ]
+  },
+  {
+   "id": "teleport-to-a-saved-position",
+   "title": "Teleport to a saved position",
+   "category": "Recipes",
+   "keywords": "teleport position save load coordinates vec3 xyz",
+   "summary": "Save the player's position with one button and go back with another.",
+   "syntax": "",
+   "details": "",
+   "example": "struct Vec3 { float x, y, z; };\n\n// Player::Update(this) - this in rcx, position at +0x80\nHOOK(\"game.exe+3000\") {\n    static Vec3& saved = Keep<Vec3>(\"saved pos\");\n    Text(\"Position\");\n    if (Button(\"Save here\")) saved = Read<Vec3>(ctx.rcx + 0x80);\n    if (Button(\"Go back\")) Write<Vec3>(ctx.rcx + 0x80, saved);\n    Watch(\"x\", Mem<float>(ctx.rcx + 0x80));\n    Watch(\"y\", Mem<float>(ctx.rcx + 0x84));\n    Watch(\"z\", Mem<float>(ctx.rcx + 0x88));\n}",
+   "notes": "Many engines keep a second copy of the position (physics body, interpolation). If the player snaps back, find that copy and write both.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "read-t-write-t",
+     "title": "Read<T> / Write<T>"
+    },
+    {
+     "kind": "hooks",
+     "id": "keep-t-name",
+     "title": "Keep<T>(\"name\")"
+    }
+   ]
+  },
+  {
+   "id": "find-a-global-with-an-aob-at-startup",
+   "title": "Find a global with an AOB at startup",
+   "category": "Recipes",
+   "keywords": "global variable aob rel32 rip startup cache onenable",
+   "summary": "Locate a static variable by the code that uses it, once, and use it from every HOOK.",
+   "syntax": "",
+   "details": "",
+   "example": "uint64_t g_gameState;   // found once per build\n\nstatic uint64_t GameState() {\n    static uint64_t a = Rel32(Aob(\"48 8B 05 | ?? ?? ?? ?? 48 85 C0 74 ?? 8B 40 10\", \"game.exe\"));\n    return a;\n}\n\nvoid OnRun(const char*) {\n    uint64_t gs = Read<uint64_t>(GameState());\n    Print(\"GameState %p, level %d\\n\", (void*)gs, Mem<int>(gs + 0x10));\n}",
+   "notes": "A function-local `static` is initialised once, thread-safely, the first time it runs: a good place for one-time searches.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "rel32-address",
+     "title": "Rel32(address)"
+    },
+    {
+     "kind": "hooks",
+     "id": "aob-pattern",
+     "title": "Aob(\"pattern\")"
+    },
+    {
+     "kind": "opcodes",
+     "id": "rip-relative-addressing",
+     "title": "RIP-relative addressing"
+    }
+   ]
+  },
+  {
+   "id": "run-code-continuously-a-background-loop",
+   "title": "Run code continuously (a background loop)",
+   "category": "Recipes",
+   "keywords": "thread loop background timer continuous every second",
+   "summary": "A thread of your own inside the game, started once and stopped cleanly on rebuild.",
+   "syntax": "",
+   "details": "",
+   "example": "#include <thread>\nstatic int& gen = Keep<int>(\"loop generation\");\n\nvoid OnEnable() {                 // or OnRun, or a global constructor\n    int mine = ++gen;             // a newer build bumps it: older loops stop\n    std::thread([mine] {\n        while (gen == mine) {\n            uint64_t hp = Ptr(Module(\"game.exe\") + 0x5F00, 0x18);\n            if (hp && Mem<int>(hp) < 50) Mem<int>(hp) = 100;\n            Sleep(100);\n        }\n    }).detach();\n}\nvoid OnDisable() { ++gen; }",
+   "notes": "Threads you start are guarded like HOOKs: a crash in one ends that thread with a message, not the game.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "globals-and-hot-swap",
+     "title": "Globals and hot swap"
+    },
+    {
+     "kind": "hooks",
+     "id": "exceptions-in-your-code",
+     "title": "Exceptions in your code"
+    }
+   ]
+  },
+  {
+   "id": "build-errors",
+   "title": "Build errors",
+   "category": "Troubleshooting",
+   "keywords": "compile error line c2065 c2143 c2672 c2440 lnk2019 c1083 syntax undeclared linker",
+   "summary": "The output shows the compiler's message with your line number.",
+   "syntax": "",
+   "details": "Click into the editor: the line with the first error is marked. The usual ones:\n\n```text\nC2065 undeclared identifier    a typo, or a helper used without `using namespace memhook;`\nC2143 missing ';'              look at the line ABOVE the one reported\nC2672 no matching function     Mem / Read / Write without <type>: Mem<int>(...)\nC2440 cannot convert           a pointer passed where uint64_t is expected: cast it, (uint64_t)p\nC2664 cannot convert argument  a wrong argument type for Fn<...> or a Script GUI call\nC2338 static assertion         Keep<T> / Read<T> with a type that isn't plain data (std::string...)\nC4244 conversion, possible loss   a warning only: (int) / (float) casts silence it\nLNK2019 / LNK2001 unresolved external   a library is missing (see below)\nC1083 cannot open include file          a header isn't on the include path (see below)\n```\n\nx90 adds a hint to the last two:\n\n- **Unresolved external**: add the library in *Settings > C++ Hooks*, or write `#pragma comment(lib, \"name.lib\")` in the code; put your own `.lib` files in `%APPDATA%\\x90\\lib`.\n- **Header not found**: put it in `%APPDATA%\\x90\\include`, or add its folder in *Settings > C++ Hooks*.\n\nOther messages before compiling:\n\n```text\nNo Visual C++ compiler was found       install VS Build Tools, \"Desktop development with C++\"\nLooking for the Visual C++ compiler... the first build after starting x90 finds it (a second)\nA build is already running.            wait for the current F5 to finish\nThe compiler produced no DLL.          cl.exe failed without a message (antivirus? disk full?)\nC++ hooks need a 64-bit target.        the attached game is 32-bit\n```",
+   "example": "",
+   "notes": "Code written for the old `OnCall(int site, Regs* r)` API gets a hint: move each site's code into a `HOOK(\"address\") { ... }` block and use `ctx` instead of `r`.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "what-the-compiler-allows",
+     "title": "What the compiler allows"
+    },
+    {
+     "kind": "hooks",
+     "id": "the-build-pipeline-f5",
+     "title": "The build pipeline (F5)"
+    }
+   ]
+  },
+  {
+   "id": "hook-line-errors",
+   "title": "HOOK line errors",
+   "category": "Troubleshooting",
+   "keywords": "hook line error address quotes literal already on line too many longer than",
+   "summary": "Messages about the HOOK lines themselves, found before compiling.",
+   "syntax": "",
+   "details": "```text\nline N: write the address in quotes: HOOK(\"game.exe+1A2B30\") { ... }\n        the HOOK's argument isn't one plain string literal followed by )\nline N: HOOK(\"\") needs an address\nline N: the HOOK address is longer than 511 characters\nline N: HOOK(\"x\") is already on line M          the same text twice\nline N: at most 16 HOOKs per script             split them over tabs or table scripts\nline N: can't find \"x\": <why>                   the address expression didn't evaluate\nline N: \"x\" is the same address as \"y\"          two texts, one address\n```\n\n*Can't find* reasons come from the expression evaluator (`Unknown module 'x'`, `Cannot read pointer at ...`, `Missing ']'`, `Unknown symbol 'x'`) or from an AOB search (see [[AOB hooks (aob:module:pattern)]]).",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "hook-address",
+     "title": "HOOK(\"address\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "address-expressions",
+     "title": "Address expressions"
+    }
+   ]
+  },
+  {
+   "id": "hook-on-line-n-is-not-hooked",
+   "title": "\"HOOK on line N is not hooked\"",
+   "category": "Troubleshooting",
+   "keywords": "not hooked string literal macro define variable",
+   "summary": "The compiler built a HOOK that x90 couldn't see in the source text.",
+   "syntax": "",
+   "details": "x90 reads HOOK addresses from the code before compiling it. A HOOK whose text x90 never saw (built by a macro from pieces, a string concatenation like `\"game.exe+\" \"10\"`) compiles but has no detour to run from. At load the DLL prints:\n\n```text\n[HOOK(\"...\") on line N is not hooked: write its address as a plain string literal.]\n```\n\nWrite the address directly as one string literal.",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "hook-address",
+     "title": "HOOK(\"address\")"
+    }
+   ]
+  },
+  {
+   "id": "detour-errors",
+   "title": "Detour errors",
+   "category": "Troubleshooting",
+   "keywords": "already detoured overlap conflict cave relocate short branch too far function shorter loop",
+   "summary": "Why x90 couldn't put a detour on an instruction, and how to pick another.",
+   "syntax": "",
+   "details": "A detour overwrites **5 bytes** (a `jmp rel32` to a cave within 2 GB) or, when no memory that close is free, **14 bytes** (`jmp [rip+0]` plus an 8-byte address), rounded up to whole instructions. Everything in those bytes is copied to the cave and must still work there.\n\n```text\n... already has a <kind> detour. Remove it first (Detours tab).\n    another HOOK, trampoline cave or table script owns this address\n\"x\" is inside the bytes patched by the detour at Y. Hook a different instruction.\nThose bytes overlap the detour at Y (...). Remove it first, or pick an instruction outside it.\n    the 5-14 bytes this detour needs run into another detour's bytes\nThe code at A jumps to B, inside the N bytes a detour at C would overwrite (a loop starts there).\n    a loop's backward jump lands inside the bytes; the jump would land mid-detour and crash\nThe function at A is shorter than the N-byte jump a detour needs\n    the function ends (ret/jmp) inside the bytes and real code follows\nA stolen short branch can't be relocated into the cave.\n    a 2-byte jcc/jmp is among the overwritten bytes; it can't reach its target from the cave\nA stolen branch / RIP-relative instruction lands too far from the cave to relocate.\n    the cave ended up more than 2 GB from the target of a copied instruction\nCould not decode enough instructions at the entry to place an N-byte jump.\n    not code (data, or the middle of an instruction): check the address\nVirtualAllocEx failed (code cave could not be allocated).\n```\n\nThe fix is nearly always: **hook an instruction a little earlier or later**, one whose next 5 bytes are plain instructions.",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "detours-and-trampolines",
+     "title": "Detours and trampolines"
+    },
+    {
+     "kind": "hooks",
+     "id": "hook-address",
+     "title": "HOOK(\"address\")"
+    }
+   ]
+  },
+  {
+   "id": "skip-refused",
+   "title": "Skip refused",
+   "category": "Troubleshooting",
+   "keywords": "skip ignored stack pointer push pop rsp moves stack",
+   "summary": "\"ctx.Skip() was ignored: the hooked instruction moves the stack pointer\".",
+   "syntax": "",
+   "details": "Skipping `push`, `pop`, `sub rsp, n`, `add rsp, n`, `ret`, `leave` or anything else that writes `rsp` would leave the function's stack off by some bytes, and the next `ret` would jump to garbage. x90 checks the hooked instruction when it hooks it; at the hit it runs the instruction anyway and prints once per build:\n\n```text\n[HOOK(\"...\") : ctx.Skip() was ignored: the hooked instruction moves the stack pointer (push, pop,\n sub/add rsp, ret, ...), and skipping it would crash the game. Hook a different instruction, or\n change registers instead. Reported once per build.]\n```\n\nYour register changes for that hit still apply.",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-skip",
+     "title": "ctx.Skip()"
+    }
+   ]
+  },
+  {
+   "id": "return-refused",
+   "title": "Return() refused",
+   "category": "Troubleshooting",
+   "keywords": "return only works first instruction mid function",
+   "summary": "\"ctx.Return() only works on a function's first instruction\".",
+   "syntax": "",
+   "details": "Mid-function the top of the stack is not a return address, so returning would jump to garbage and crash. x90 detects this (unwind data, or a return-address check where there is none), **undoes every register change of that hit** (the value you meant to return is in rax), runs the game's code instead and prints once:\n\n```text\n[HOOK(\"...\"): ctx.Return() only works on a function's first instruction, and this is inside a\n function, so the game's own code ran instead. Use ctx.Skip() to skip just this instruction.]\n```\n\nHook the function's entry (right-click > *Decompile function here* shows where it starts), or use `ctx.Skip()`.",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-return",
+     "title": "ctx.Return()"
+    },
+    {
+     "kind": "hooks",
+     "id": "function-entry-vs-inside-a-function",
+     "title": "Function entry vs inside a function"
+    }
+   ]
+  },
+  {
+   "id": "exceptions-in-your-code",
+   "title": "Exceptions in your code",
+   "category": "Troubleshooting",
+   "keywords": "crash exception access violation caught null pointer abort terminate exit stack overflow overrun hang loop freeze protection",
+   "summary": "Your code can't take the game down: what is caught and what you see.",
+   "syntax": "",
+   "details": "Whatever goes wrong inside a HOOK is stopped there. The registers you changed on that hit are put back, the game's own instruction runs, and the output says what happened, once per build and kind:\n\n```text\n[HOOK(\"...\") stopped: exception 0xC0000005 (access violation: a bad pointer). That hit's register\n changes were undone and the game ran its own code. Reported once per build.]\n```\n\nWhat the codes mean:\n\n```text\n0xC0000005  access violation: a bad pointer\n0xC0000094  integer divide by zero\n0xC0000095  integer overflow\n0xC00000FD  stack overflow: endless recursion or a huge local array\n0xC000001D  illegal instruction\n0xC0000096  privileged instruction\n0x80000002  misaligned data\n0xC0000409  stack buffer overrun: writing past the end of a local array\n0xC0000417  a bad argument to a C runtime function\n0xE06D7363  a C++ exception nobody caught\nabort() or std::terminate   (e.g. an exception thrown out of a noexcept function or a destructor)\nit tried to end the game (exit / ExitProcess / TerminateProcess / ExitThread), which was refused\n... with its stack too damaged to unwind (a buffer overrun?)\n```\n\nTwo cut-offs switch a HOOK off until you rebuild:\n\n```text\n[HOOK(\"...\") failed 50 times in a row, so it is switched off until you rebuild (F5).]\n[HOOK(\"...\") stopped: it ran for over 3 seconds without finishing (an endless loop?). The game\n carries on; the HOOK is switched off until you rebuild (F5).]\n```\n\nA switched-off HOOK's detour stays in place and just runs the original code.\n\nThe same guard covers `OnRun` / `OnEnable` / `OnDisable` (`[OnRun stopped: ...]`), threads you start (a failing one just ends), and your globals' constructors (`[Your code failed while the DLL was loading, in a global variable's constructor ...]`: that build isn't loaded and the previous one keeps running).",
+   "example": "",
+   "notes": "Memory you already wrote before the failure stays written. Fix the code and F5.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "the-shield-crash-protection",
+     "title": "The shield (crash protection)"
+    },
+    {
+     "kind": "hooks",
+     "id": "the-game-still-crashes",
+     "title": "The game still crashes"
+    }
+   ]
+  },
+  {
+   "id": "other-runtime-messages",
+   "title": "Other runtime messages",
+   "category": "Troubleshooting",
+   "keywords": "low stack skipped dropped output keep no room aob not a pattern",
+   "summary": "The remaining bracketed notes and what they mean.",
+   "syntax": "",
+   "details": "```text\n[HOOK(\"...\") skipped a hit: the game's thread had under 16 KB of stack left, too little to run\n it safely. Reported once per build.]\n    a deep recursion in the game reached the hook; that hit ran the original code only\n[N bytes of output dropped: printing faster than the window reads]\n    more than 64 KB of Print() between two frames of x90: print less often\n[Keep(\"name\"): no room left, it resets on rebuild]\n    256 entries or 256 KB used up in this script's Keep store\n[Aob(\"...\"): that isn't a pattern - write bytes like \"48 8B 05 ?? ?? ?? ??\".]\n    the pattern text isn't hex bytes and wildcards\nOnRun is still running from last time.\nNo build is loaded yet: Compile & Apply first (F5).\nThe injected DLL did not start inside the target.\n    the DLL loaded but its worker never started: a global constructor failed, or the game\n    blocks DLL loading (anti-cheat)\n```",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "threads-and-speed",
+     "title": "Threads and speed"
+    },
+    {
+     "kind": "hooks",
+     "id": "keep-t-name",
+     "title": "Keep<T>(\"name\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "aob-pattern",
+     "title": "Aob(\"pattern\")"
+    }
+   ]
+  },
+  {
+   "id": "the-game-still-crashes",
+   "title": "The game still crashes",
+   "category": "Troubleshooting",
+   "keywords": "crash freeze hang game closes wrong value",
+   "summary": "What x90 can't undo: wrong values handed to the game.",
+   "syntax": "",
+   "details": "x90 stops your code when *it* fails, but it can't tell a wrong value from a right one:\n\n```text\nwriting a wrong value to a pointer field    the game crashes later, elsewhere\nFn<> with the wrong signature               the game's function gets garbage arguments\nReturn() with the wrong type                the caller reads garbage\nsetting a register to nonsense              the game's next instructions use it\na HOOK that waits (Sleep, a lock)           the game thread waits too (loops over 3 s are stopped)\nwriting code bytes with Write<>             the game runs whatever you wrote\n```\n\nStart with a HOOK that only Watches, confirm the registers hold what you expect, then change things one at a time.",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "exceptions-in-your-code",
+     "title": "Exceptions in your code"
+    },
+    {
+     "kind": "hooks",
+     "id": "fn-signature-address",
+     "title": "Fn<Signature>(address)"
+    }
+   ]
+  },
+  {
+   "id": "types",
+   "title": "Types",
+   "category": "Reference",
+   "keywords": "types int float double uint8_t int64_t bool size dword qword byte word signed unsigned",
+   "summary": "Which C++ type matches what the instruction works on.",
+   "syntax": "",
+   "details": "```text\nbyte ptr    1 byte   uint8_t, int8_t, bool, char\nword ptr    2 bytes  int16_t, uint16_t, wchar_t\ndword ptr   4 bytes  int, uint32_t, float\nqword ptr   8 bytes  int64_t, uint64_t, double, pointers\nxmmword     16 bytes four floats / two doubles (a Vec4, a quaternion)\n```\n\nThe instruction tells you int or float:\n\n```text\nmov / add / sub / cmp / inc on a dword      int\nmovss / addss / mulss / comiss              float\nmovsd / addsd / mulsd / comisd              double\ncvtsi2ss / cvtsi2sd                         int converted to float / double\ncvttss2si                                   float truncated to int\n```\n\nAnd signed or unsigned:\n\n```text\njl jg jle jge, imul, idiv, sar, movsx, cdq    signed (int)\njb ja jbe jae, mul, div, shr, movzx           unsigned\n```",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "mem-t-address",
+     "title": "Mem<T>(address)"
+    },
+    {
+     "kind": "opcodes",
+     "id": "movzx",
+     "title": "movzx"
+    },
+    {
+     "kind": "opcodes",
+     "id": "movsx",
+     "title": "movsx"
+    }
+   ]
+  },
+  {
+   "id": "calling-convention-windows-x64",
+   "title": "Calling convention (Windows x64)",
+   "category": "Reference",
+   "keywords": "abi arguments registers volatile nonvolatile shadow space home rcx rdx r8 r9 callee saved",
+   "summary": "Where arguments and results are, and which registers survive a call.",
+   "syntax": "",
+   "details": "```text\nargument 0   rcx  or xmm0 (float/double)\nargument 1   rdx  or xmm1\nargument 2   r8   or xmm2\nargument 3   r9   or xmm3\nargument 4+  on the stack: [rsp+0x28], [rsp+0x30] ... at the function's entry\nresult       rax  or xmm0\n```\n\nThe caller reserves 32 bytes of *home* (shadow) space just above the return address, `[rsp+8]` to `[rsp+0x20]` at the entry, where the callee may spill rcx/rdx/r8/r9.\n\n```text\nvolatile (a call may destroy)      rax rcx rdx r8 r9 r10 r11, xmm0-xmm5\nnonvolatile (a call preserves)     rbx rbp rsi rdi rsp r12-r15, xmm6-xmm15\n```\n\nThat's why compilers copy an argument into rbx, rsi or rdi early on: `[rbx+0x18]` later in a function is often a field of argument 0.\n\n`rsp` is 16-byte aligned **before** a `call`, so at a function's first instruction `rsp` ends in 8.",
+   "example": "",
+   "notes": "Variadic functions (`printf`-style) pass floats in both the xmm and the integer register. Structs of 1, 2, 4 or 8 bytes travel in a register; anything else as a pointer to a copy.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "ctx-arg-t-i",
+     "title": "ctx.Arg<T>(i)"
+    },
+    {
+     "kind": "hooks",
+     "id": "fn-signature-address",
+     "title": "Fn<Signature>(address)"
+    },
+    {
+     "kind": "opcodes",
+     "id": "calling-conventions-x64-windows",
+     "title": "Calling conventions (x64 Windows)"
+    }
+   ]
+  },
+  {
+   "id": "limits",
+   "title": "Limits",
+   "category": "Reference",
+   "keywords": "limits maximum count length size",
+   "summary": "Every fixed size to know about.",
+   "syntax": "",
+   "details": "```text\nHOOKs per script                   16\nHOOK address text                  511 characters\nWatch() names                      32 per build, 31 characters each\nOne Print()                        2047 characters\nOutput between two x90 frames      64 KB (more is dropped, with a note)\nOnRun params                       4095 characters\nScript GUI controls                48 per script\nGUI label                          47 characters\nCombo items text                   127 characters in total\nKeep<T> entries                    256 per script, 256 KB in total\nKeep<T> name                       47 characters\nKeep<T> one value                  64 KB\nAob / AobAll pattern               512 bytes\nAobAll default limit               1000 matches\nA HOOK's run time                  3 seconds, then it is stopped and switched off\nFailures in a row                  50, then the HOOK is switched off\nStack needed at a hit              16 KB, else that hit is skipped\nTargets                            64-bit processes only\n```",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "keep-t-name",
+     "title": "Keep<T>(\"name\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    },
+    {
+     "kind": "hooks",
+     "id": "hook-address",
+     "title": "HOOK(\"address\")"
+    }
+   ]
+  },
+  {
+   "id": "what-the-compiler-allows",
+   "title": "What the compiler allows",
+   "category": "Reference",
+   "keywords": "c++20 std library include headers windows.h compiler flags pragma lib",
+   "summary": "Normal C++20 with the standard library and windows.h.",
+   "syntax": "",
+   "details": "Your file is compiled as:\n\n```text\ncl /nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I. /I\"%APPDATA%\\x90\\include\" [your include dirs]\n   /DMEMHOOK_CHANNEL=n user_N.cpp /Fe:user_N.dll\n   /link /INCREMENTAL:NO /LIBPATH:\"%APPDATA%\\x90\\lib\" [your lib dirs]\n   user32 gdi32 advapi32 shell32 ole32 oleaut32 uuid winmm ws2_32 psapi shlwapi version .lib\n   [your libs] /ENTRY:memhook_Entry\n```\n\n- `/MT` links the C and C++ runtime statically, so the DLL loads in any game without the VC++ redistributable.\n- `/W3` can be switched to `/W0` (no warnings) in *Settings > C++ Hooks*.\n- memhook.h already includes `windows.h`, `<cstdint>`, `<cstdio>`, `<cstring>`, `<cstdlib>`, `<vector>`, `<algorithm>`, `<exception>`, `<type_traits>`, `<source_location>` and `<intrin.h>`. `#include` anything else you need: `<atomic>`, `<cmath>`, `<array>`, `<string>`, `<map>`, `<unordered_map>`, `<mutex>`, `<thread>`, `<chrono>`.\n- `#pragma comment(lib, \"name.lib\")` links a library.\n- Everything in memhook.h is in `namespace memhook`: keep the `using namespace memhook;` line.",
+   "example": "#include <cmath>\nHOOK(\"game.exe+3C10\") {\n    float y = Mem<float>(ctx.rcx + 0x84);\n    Watch(\"height\", std::floor(y));\n}",
+   "notes": "`/EHsc` means C++ exceptions work (`try`/`catch`); an exception that escapes your HOOK is caught by x90's guard and reported.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "build-errors",
+     "title": "Build errors"
+    },
+    {
+     "kind": "hooks",
+     "id": "the-build-pipeline-f5",
+     "title": "The build pipeline (F5)"
+    }
+   ]
+  },
+  {
+   "id": "memhook-h-at-a-glance",
+   "title": "memhook.h at a glance",
+   "category": "Reference",
+   "keywords": "api summary cheat sheet all functions list header reference",
+   "summary": "Every name memhook.h gives you, on one page.",
+   "syntax": "",
+   "details": "```text\nHOOK(\"addr\") { ... }               run code before an instruction; ctx = the registers\nctx.rax..r15, rsp(ro), rflags      general registers and flags\nctx.xmm[n].f / .d / .fs / .ds      SSE registers\nctx.Skip()                         don't run the hooked instruction\nctx.Return() / Return(v)           return from the function (first instruction only)\nctx.Arg<T>(i)                      argument i (first instruction only)\n\nMem<T>(a)                          memory as a variable: = += -= ++ ...\nRead<T>(a) / Write<T>(a, v)        safe read / write (0 / false when bad)\nPtr(base, o1, o2, ...)             follow a pointer chain\nModule(\"name\")                     a module's base (0 if not loaded)\nAob(pat, mod) / AobAll(...)        byte-pattern search\nRel32(a)                           a + 4 + [int32 at a]\nFn<Sig>(a)(args...)                call a game function\nOriginal(\"hook text\")              the hooked function's trampoline\n\nPrint(fmt, ...)                    text in the output pane\nWatch(name, v)                     a live value in the Watch table\nKeep<T>(name, init)                a variable that survives rebuilds\n\nCheckbox / SliderInt / SliderFloat / InputInt / InputFloat / Combo / ColorEdit\nButton / Text / Header / Separator Script GUI controls\n\nvoid OnRun(const char* args)       F6\nvoid OnEnable() / OnDisable()      cheat-table scripts switched on / off\n```",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "hook-address",
+     "title": "HOOK(\"address\")"
+    },
+    {
+     "kind": "hooks",
+     "id": "mem-t-address",
+     "title": "Mem<T>(address)"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "script-gui-overview",
+   "title": "Script GUI overview",
+   "category": "Script GUI",
+   "keywords": "gui controls widgets imgui menu overlay in game window checkbox slider",
+   "summary": "Declare controls in C++; x90 draws them, in its Script GUI window and optionally over the game.",
+   "syntax": "",
+   "details": "Every Script GUI function **declares a control by its label and returns its current value**. The first call with a label creates the control; every later call with the same label returns the same control. So the natural way to use them is right where the value is needed:\n\n```cpp\nHOOK(\"game.exe+1A2B30\") {\n    if (Checkbox(\"God mode\")) ctx.Skip();\n}\n```\n\nThe controls appear in x90's **Script GUI** window (*Tools > Script GUI*), grouped by script when several scripts have controls. *Show in the game* loads a small overlay DLL that draws the same controls in a menu over the game (Direct3D 11 games), toggled by a key you choose (Insert by default; Home, End, F1-F12, Pause and others are offered). Both views edit the same values.\n\nHow it works: each control is a slot in the shared memory block between x90 and your DLL. x90 renders a Dear ImGui widget for each slot and writes your edits straight into it; your code reads the slot.\n\nLifetime of a control:\n\n```text\ncreated        the first time your code calls it with that label (and the call actually runs)\norder          the order they were first created\nvalue          the initial value goes in once per game run; after that it is the user's\nrebuild (F5)   controls and their values stay; your new code finds them by label\nremoved code   the control stays until the game restarts (it just stops doing anything)\nlimit          48 controls per script; labels up to 47 characters\n```",
+   "example": "HOOK(\"game.exe+3000\") {                      // Player::Update, every frame\n    Header(\"Player\");\n    static int&   god   = Checkbox(\"God mode\");\n    static float& speed = SliderFloat(\"Speed\", 0.5f, 5.0f, 1.0f);\n    static int&   gold  = InputInt(\"Gold to add\", 1000);\n    if (Button(\"Add gold\")) Mem<int>(ctx.rcx + 0x40) += gold;\n    Separator();\n    Mem<float>(ctx.rcx + 0x20) = 7.0f * speed;\n}",
+   "notes": "A control only exists once the line that declares it has run. Controls declared in a HOOK appear when the game first reaches it; declare them in `OnEnable` / `OnRun` / a global constructor if they should show up straight away.",
+   "sections": [
+    {
+     "title": "Tip",
+     "body": "Two controls with the same visible text need different labels: ImGui hides everything after `##`, so `\"Enabled##ammo\"` and `\"Enabled##hp\"` both show as *Enabled*."
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "checkbox-sliderint-sliderfloat",
+     "title": "Checkbox / SliderInt / SliderFloat"
+    },
+    {
+     "kind": "hooks",
+     "id": "button-label",
+     "title": "Button(label)"
+    },
+    {
+     "kind": "hooks",
+     "id": "toggle-with-a-checkbox",
+     "title": "Toggle with a checkbox"
+    }
+   ]
+  },
+  {
+   "id": "checkbox-sliderint-sliderfloat",
+   "title": "Checkbox / SliderInt / SliderFloat",
+   "category": "Script GUI",
+   "keywords": "checkbox slider int float range toggle bool",
+   "summary": "A tick box, and sliders over a fixed range.",
+   "syntax": "int&   Checkbox(const char* label, bool initial = false);\nint&   SliderInt(const char* label, int min, int max, int initial = 0);\nfloat& SliderFloat(const char* label, float min, float max, float initial = 0.0f);",
+   "details": "Each returns a **reference** to the live value: keep it in a `static` reference and read it whenever you need it, or call the function every time (the lookup is a short string compare per control).\n\n- `Checkbox`: 1 when ticked, 0 when not. Usable directly as a condition.\n- `SliderInt` / `SliderFloat`: the value is clamped into `[min, max]` every call; changing min/max in a rebuild changes the slider (the value is clamped into the new range).\n\nYou can also **write** through the reference: the control in the window moves to match.",
+   "example": "HOOK(\"game.exe+2210\") {                       // add [rcx+10], edx\n    static int& mult = SliderInt(\"Gold x\", 1, 50, 1);\n    ctx.rdx = (uint32_t)((int)ctx.rdx * mult);\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    },
+    {
+     "kind": "hooks",
+     "id": "inputint-inputfloat",
+     "title": "InputInt / InputFloat"
+    }
+   ]
+  },
+  {
+   "id": "inputint-inputfloat",
+   "title": "InputInt / InputFloat",
+   "category": "Script GUI",
+   "keywords": "input number box type value text field",
+   "summary": "A number box the user can type into, with no range.",
+   "syntax": "int&   InputInt(const char* label, int initial = 0);\nfloat& InputFloat(const char* label, float initial = 0.0f);",
+   "details": "Like the sliders but unbounded: an exact number to type in (an amount of gold, an item id, a coordinate). `InputInt` has -/+ step buttons; `InputFloat` shows three decimals.",
+   "example": "void OnRun(const char*) {\n    int id = InputInt(\"Item id\", 1001);\n    int n  = InputInt(\"Count\", 1);\n    Fn<void(int, int)>(Module(\"game.exe\") + 0x9100)(id, n);   // GiveItem\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "checkbox-sliderint-sliderfloat",
+     "title": "Checkbox / SliderInt / SliderFloat"
+    }
+   ]
+  },
+  {
+   "id": "combo-label-items",
+   "title": "Combo(label, items)",
+   "category": "Script GUI",
+   "keywords": "combo dropdown list select choice enum",
+   "summary": "A drop-down list; returns the selected index.",
+   "syntax": "int& Combo(const char* label, const char* items, int initial = 0);",
+   "details": "`items` is every choice followed by `\\0`, the list ending in one more `\\0`. A string literal ends in `\\0` by itself, so write it as:\n\n```cpp\nCombo(\"Weapon\", \"Pistol\\0Rifle\\0Shotgun\\0\")   // 0 = Pistol, 1 = Rifle, 2 = Shotgun\n```\n\nThe item text is limited to 127 characters in total. Changing the list in a rebuild updates the drop-down; the selected index stays.",
+   "example": "HOOK(\"game.exe+7700\") {                       // GetWeaponId() entry\n    static int& w = Combo(\"Force weapon\", \"Off\\0Pistol\\0Rifle\\0Shotgun\\0\");\n    static const int ids[] = { 0, 101, 102, 103 };\n    if (w) ctx.Return(ids[w]);\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "coloredit-label-r-g-b",
+   "title": "ColorEdit(label, r, g, b)",
+   "category": "Script GUI",
+   "keywords": "color colour picker rgb float3",
+   "summary": "A colour picker; returns float[3] (R, G, B from 0 to 1).",
+   "syntax": "float* ColorEdit(const char* label, float r = 1, float g = 1, float b = 1);",
+   "details": "Returns a pointer to three floats that follow the user's edits: `c[0]` red, `c[1]` green, `c[2]` blue, each 0 to 1. Convert to bytes with `(uint8_t)(c[i] * 255)` when the game stores 0-255.",
+   "example": "HOOK(\"game.exe+5500\") {                       // the player's outline colour is loaded here\n    float* c = ColorEdit(\"Outline\", 1, 0.2f, 0.2f);\n    Mem<float>(ctx.rcx + 0x60) = c[0];\n    Mem<float>(ctx.rcx + 0x64) = c[1];\n    Mem<float>(ctx.rcx + 0x68) = c[2];\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "button-label",
+   "title": "Button(label)",
+   "category": "Script GUI",
+   "keywords": "button click press action trigger once",
+   "summary": "True once for each click.",
+   "syntax": "bool Button(const char* label);",
+   "details": "Each click in x90 (or in the in-game menu) increments a counter in the slot; `Button` returns `true` the next time it is called after a click, and `false` again until the next click. So the action runs **once per click, on whichever thread calls Button**.\n\nPut the `Button` call where the action should happen: in a per-frame HOOK to act on the game thread, or in a loop on your own thread.",
+   "example": "HOOK(\"game.exe+3000\") {                       // Player::Update(this)\n    if (Button(\"Full heal\"))\n        Mem<int>(ctx.rcx + 0x18) = Mem<int>(ctx.rcx + 0x1C);\n}",
+   "notes": "If `Button` is called from two places, the first one to run after a click gets the `true`. Give each place its own label.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "do-something-on-the-game-thread-from-a-button",
+     "title": "Do something on the game thread from a button"
+    },
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    }
+   ]
+  },
+  {
+   "id": "text-header-separator",
+   "title": "Text / Header / Separator",
+   "category": "Script GUI",
+   "keywords": "text label header heading separator line layout",
+   "summary": "Labels, section headings and dividing lines.",
+   "syntax": "void Text(const char* label);\nvoid Header(const char* label);\nvoid Separator();",
+   "details": "- `Text` shows a fixed line of text.\n- `Header` shows a heading with a line (a section title).\n- `Separator` draws a horizontal line. It is named after where it is in your code (line and column), so calling it on every hit reuses one slot.\n\nText and headers are identified by their text, like every control. **Don't put changing values in them**: `Text(buf)` with a different string each time creates a new control each time and runs out of the 48 slots. Show live values with [[Watch(name, value)]] instead.",
+   "example": "void OnRun(const char*) {\n    Header(\"Cheats\");\n    Text(\"F6 runs this again.\");\n    Checkbox(\"God mode\");\n    Checkbox(\"Infinite ammo\");\n    Separator();\n    SliderFloat(\"Game speed\", 0.1f, 4.0f, 1.0f);\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    },
+    {
+     "kind": "hooks",
+     "id": "watch-name-value",
+     "title": "Watch(name, value)"
+    }
+   ]
+  },
+  {
+   "id": "the-shield-crash-protection",
+   "title": "The shield (crash protection)",
+   "category": "Safety and lifetime",
+   "keywords": "shield guard crash protection seh veh exception handler watchdog abort exit",
+   "summary": "Every way your code can fail is caught and turned into a message, with the game left running.",
+   "syntax": "",
+   "details": "Your code always runs inside a *guard*. A failure anywhere inside it lands back at the guard, which reports it and lets the game carry on. The pieces:\n\n```text\n__try / __except                ordinary exceptions (bad pointers, divide by zero, C++ throws),\n                                unwound the normal way so destructors run\na vectored exception handler    the rare exception whose stack is too wrecked to unwind\n                                (a buffer overrun over the return addresses): jumps straight\n                                back to the guard's saved registers\nrerouted imports                this DLL's calls to ExitProcess, TerminateProcess, ExitThread,\n                                FreeLibrary, SetUnhandledExceptionFilter, RaiseFailFastException\n                                ... are redirected (only for your DLL, not the game's)\nC runtime handlers              abort, std::terminate, invalid-parameter and pure-virtual-call\n                                handlers, and the /GS stack-cookie failure, all land in the guard\na watchdog thread               stops a HOOK that has run for 3 s (an endless loop on a game\n                                thread) and switches it off\na stack check                   a hit with under 16 KB of stack left is skipped\n```\n\nWhat a failed **HOOK hit** does: every register change you made in that hit is undone (the context is restored from a copy taken before your code ran), the hooked instruction runs as if there were no hook, and the output gets one message per HOOK and kind of failure per build. After **50 failures in a row** the HOOK is switched off until you rebuild; one successful hit resets the count.\n\nThe same guard wraps `OnRun`, `OnEnable`, `OnDisable`, threads you start (`CreateThread`, `_beginthreadex`, `std::thread`: a failing thread just ends), and the DLL's start-up (your globals' constructors) and shut-down.",
+   "example": "",
+   "notes": "The guard protects the game from *your code failing*. It can't protect it from your code *succeeding* at something wrong: see [[The game still crashes]].",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "exceptions-in-your-code",
+     "title": "Exceptions in your code"
+    },
+    {
+     "kind": "hooks",
+     "id": "threads-and-speed",
+     "title": "Threads and speed"
+    }
+   ]
+  },
+  {
+   "id": "script-lifetime-and-headless-mode",
+   "title": "Script lifetime and headless mode",
+   "category": "Safety and lifetime",
+   "keywords": "headless close x90 keep running detach reconnect adopt reattach lifetime unload",
+   "summary": "Scripts keep running in the game when x90 closes; attaching again picks them back up.",
+   "syntax": "",
+   "details": "A loaded script lives **in the game**, not in x90:\n\n```text\nF5 again             the new build takes over; the old one retires (its DLL stays loaded, idle)\ndelete a HOOK + F5   that detour is removed and the original bytes are restored\nswitch a table       OnDisable runs, then its HOOKs are removed\n  script off\nFile > Detach        every table script is switched off and every script stops: x90 leaves\n                     the game as it found it (apart from memory your code wrote)\nclose x90            scripts KEEP RUNNING: HOOKs, threads, Watch values, the in-game menu\nattach again         x90 reconnects: \"Reconnected to N C++ script(s) still running in the\n                     game\". Their detours become x90's again (only those whose jump is still\n                     in place), so F5 reuses them and Detach removes them\ngame exits           everything goes with it\n```\n\nRunning headless is the point of the in-game menu: set your cheats up, close x90, and keep toggling them with the menu key.",
+   "example": "",
+   "notes": "A script that kept running across an x90 restart still has its Keep store and GUI values. Its *source* comes back from `%APPDATA%\\x90\\hooks.cpp` (or the table file); press F5 to rebuild it with your current code.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "cheat-table-cpp-scripts",
+     "title": "Cheat-table C++ scripts"
+    },
+    {
+     "kind": "hooks",
+     "id": "globals-and-hot-swap",
+     "title": "Globals and hot swap"
+    }
+   ]
+  },
+  {
+   "id": "what-x90-changes-in-the-game",
+   "title": "What x90 changes in the game",
+   "category": "Safety and lifetime",
+   "keywords": "footprint changes memory caves dll injected modules detectable",
+   "summary": "Exactly what a C++ hook leaves in the game's process.",
+   "syntax": "",
+   "details": "```text\n5 or 14 bytes per HOOK      the hooked instruction(s), overwritten with a jmp (NOP-padded)\none code cave per HOOK      allocated near the code: dispatch + displaced instructions + jump back\none thunk per HOOK          executable memory your DLL allocates\nuser_N.dll per build        loaded with LoadLibrary from x90's build folder (visible in the\n                            module list); old builds stay loaded until the game exits\none shared-memory block     per script: sites, output, Watch, GUI (Local\\ named mapping)\none Keep store              per script, created on first Keep()\nyour threads                the DLL's worker thread (one per live build), the watchdog, yours\noverlay_agent.dll           only if you show the menu in the game\n```\n\nNothing is written to the game's files.",
+   "example": "",
+   "notes": "Anti-cheat software may detect any of this. Only use C++ hooks on games where that is acceptable (single-player, offline, your own builds).",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "detours-and-trampolines",
+     "title": "Detours and trampolines"
+    },
+    {
+     "kind": "hooks",
+     "id": "the-build-pipeline-f5",
+     "title": "The build pipeline (F5)"
+    }
+   ]
+  },
+  {
+   "id": "detours-and-trampolines",
+   "title": "Detours and trampolines",
+   "category": "Internals",
+   "keywords": "detour trampoline cave stolen bytes relocate jmp rel32 dispatch slot layout",
+   "summary": "What x90 writes at a hooked instruction and in its code cave.",
+   "syntax": "",
+   "details": "**At the hooked address** x90 writes a jump to a code cave:\n\n```text\nE9 xx xx xx xx                 jmp rel32      when the cave is within +-2 GB (the usual case)\nFF 25 00 00 00 00 <8 bytes>    jmp [rip+0]    otherwise: 14 bytes, absolute\n```\n\nThe jump overwrites whole instructions: x90 decodes forward until it has covered at least 5 (or 14) bytes, and pads the rest with `90` (nop). Those *stolen* instructions are copied into the cave.\n\n**The cave** (allocated near the code, so `E9` reaches it):\n\n```text\ncave+0x00  FF 25 02 00 00 00      jmp [rip+2]   -> the address in the slot below\ncave+0x06  CC CC                  padding\ncave+0x08  <8-byte slot>          where the dispatch goes: your thunk, or the trampoline\ncave+0x10  <stolen instructions>  relocated: the TRAMPOLINE starts here\n           E9 / FF 25 ...         jump back to the instruction after the stolen bytes\n```\n\nRelocating the stolen instructions keeps them correct at their new address:\n\n```text\nRIP-relative operands ([rip+X])  the displacement is recomputed for the new address\njmp / call / jcc rel32           the offset is recomputed to reach the same target\njcc / jmp rel8 (2 bytes)         refused: a short jump can't reach back from the cave\nan x90 absolute jump / call      copied as is (it holds an absolute address)\n```\n\nIf the last stolen instruction is a `jmp` or `ret`, no jump back is needed.\n\n**Switching builds** is one aligned 8-byte write to the slot, so a thread passing through the dispatch sees either the old target or the new one, never half of each. Until a build publishes its thunk the slot points at the trampoline: the game runs normally.\n\n**Removing** a HOOK first points the slot back at the trampoline, then restores the original bytes. Before the restore, x90 suspends the game's threads and checks that none is executing *inside* the patched bytes (past their first byte); if one is, it resumes them, waits a millisecond and tries again (up to 20 times). The cave is left allocated, because a thread may still be inside it.",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "what-happens-at-a-hooked-instruction",
+     "title": "What happens at a hooked instruction"
+    },
+    {
+     "kind": "hooks",
+     "id": "detour-errors",
+     "title": "Detour errors"
+    },
+    {
+     "kind": "opcodes",
+     "id": "relative-jump-maths",
+     "title": "Relative jump maths"
+    }
+   ]
+  },
+  {
+   "id": "what-happens-at-a-hooked-instruction",
+   "title": "What happens at a hooked instruction",
+   "category": "Internals",
+   "keywords": "thunk dispatch save registers flags rbp alignment action skip return trampoline flow",
+   "summary": "The full path from the game's instruction, through your HOOK, and back.",
+   "syntax": "",
+   "details": "1. The game reaches the hooked address and executes the `jmp` to the cave.\n2. The cave's `jmp [rip+2]` goes to the address in the slot: this build's **thunk** for the HOOK.\n3. The thunk (machine code your DLL generates at load) builds a `Context` on the stack:\n\n```text\npush rbp ; mov rbp, rsp        a frame, so the original rsp is always rbp+8\npushfq                         save the flags first, before anything changes them\nand rsp, -16 ; sub rsp, N      align to 16 (the hook can be mid-function) and reserve\n                               32 bytes of shadow space + the Context\nmov [ctx.reg], reg  x14        every general register except rsp/rbp\nctx.rbp = [rbp] ; ctx.rsp = rbp+8 ; ctx.rflags = [rbp-8] ; ctx.action = 0\nmovups [ctx.xmm[i]], xmmi x16  all 16 SSE registers, full 128 bits\nmov ecx, site ; lea rdx, ctx ; call memhook_Dispatch\n```\n\n4. `memhook_Dispatch(site, &ctx)` counts the hit, checks the HOOK is still on and that there is 16 KB of stack, copies the context, and calls your block under the guard. Afterwards it:\n   - restores the copy if your code failed;\n   - forces `ctx.rsp` back to its real value (read-only);\n   - turns a Skip on a stack-moving instruction back into a normal run (with a message);\n   - checks a Return is at a function's entry, or undoes the whole hit (with a message).\n5. The thunk loads every register back from the context (xmm first, then the general registers), decides by `ctx.action` **before** touching the flags (`cmp` sets flags, but the decision is made on the saved copy), then restores the flags last with `push ; popfq`, restores `rax`, and leaves the frame:\n\n```text\naction 0 (run)      jmp [rip+0] -> the trampoline: the hooked instruction, the rest of the\n                    stolen ones, then back into the game\naction 1 (Skip)     jmp [rip+0] -> the trampoline just past the hooked instruction (or, if\n                    it was the only one stolen, the game code right after the patch)\naction 2 (Return)   ret: pops the return address the game's caller pushed\n```\n\nNothing of the thunk is left on the stack when the game continues: `rsp` and every register are exactly what the game had, apart from your edits.",
+   "example": "",
+   "notes": "The thunk uses `rbp` as its frame pointer and puts the game's `rbp` back from the context, so `ctx.rbp` edits reach the game like any other register.",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "detours-and-trampolines",
+     "title": "Detours and trampolines"
+    },
+    {
+     "kind": "hooks",
+     "id": "context-layout",
+     "title": "Context layout"
+    },
+    {
+     "kind": "hooks",
+     "id": "the-shield-crash-protection",
+     "title": "The shield (crash protection)"
+    }
+   ]
+  },
+  {
+   "id": "shared-memory-and-channels",
+   "title": "Shared memory and channels",
+   "category": "Internals",
+   "keywords": "shared memory block ipc channel mapping name keep store gui watch log",
+   "summary": "How x90 and your DLL talk: one shared block per script.",
+   "syntax": "",
+   "details": "Each script has a *channel* number, and each channel a named shared-memory block in the game's session:\n\n```text\nC++ Hooks window, first tab    channel 0\nC++ Hooks window, tab N        channel 0x40000000 + N     (hooks-N.cpp)\ncheat-table C++ scripts        their own numbers          (MEMHOOK_CHANNEL)\n```\n\nThe block holds:\n\n```text\nsites[16]        address text, address, trampoline, skip target, flags, cave, original bytes\nthunks[16]       written by the DLL: where each site's slot should point\nhits[16]         hit counters (the numbers next to each HOOK)\nlog (64 KB)      Print() output, drained by x90 every frame\nwatches[32]      Watch() rows\ngui[48]          Script GUI controls\nargs, runGen     the OnRun request and its acknowledgement\nloadGen, ready   which build is live; a newer build bumps loadGen and the old one retires\n```\n\nBecause the block and the Keep store are named per process and channel, a script that outlives x90 is found again by the next x90 that attaches.",
+   "example": "",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "script-lifetime-and-headless-mode",
+     "title": "Script lifetime and headless mode"
+    },
+    {
+     "kind": "hooks",
+     "id": "keep-t-name",
+     "title": "Keep<T>(\"name\")"
+    }
+   ]
+  }
+ ],
+ "version": 4
+}

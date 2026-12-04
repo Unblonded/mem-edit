@@ -628,10 +628,14 @@ std::vector<HookDoc> Build()
 }
 } // namespace
 
+const std::vector<HookDoc>* g_onlineHookDocs = nullptr;
+const std::vector<std::string>* g_onlineHookCategories = nullptr;
+
 const std::vector<HookDoc>& HookDocs()
 {
+    if (g_onlineHookDocs) return *g_onlineHookDocs;
     static const std::vector<HookDoc> docs = Build();
     return docs;
 }
 
-const std::vector<std::string>& HookDocCategories() { return g_categories; }
+const std::vector<std::string>& HookDocCategories() { return g_onlineHookCategories ? *g_onlineHookCategories : g_categories; }

@@ -125,6 +125,10 @@ private:
     void DrawOpcodeEntry(const OpcodeRef& e);
     void DrawOpcodeTryIt(const OpcodeRef& e);    // live assemble / decode with a byte-by-byte breakdown
     void DrawOpcodeFlagsLab(const OpcodeRef& e); // run an op on numbers: result, flags, jumps taken
+    void DrawOpcodeForms(const OpcodeRef& e);    // every encoded form (downloaded docs only)
+    void PollDocs();                             // per frame: start / swap in the downloaded docs
+    void DocsBar(const std::string& route);      // docs status line + Check for updates / Open in browser
+    void DocLinks(const std::vector<DocLink>& see);
     void DrawHookGuide();                        // the C++ Hooks guide (F1 in the C++ Hooks window)
     void OpenHookGuide(const std::string& query = "");
     void DrawDetourMenu(uint64_t address);   // right-click "Detour this function" items
@@ -799,6 +803,7 @@ private:
     bool m_opcLabCarry = false;
     char m_opcLabA[32] = "5";
     char m_opcLabB[32] = "7";
+    char m_opcFormFilter[64] = "";  // Encoded forms filter
     bool m_showHookGuide = false;
     char m_hgSearch[128] = "";
     int m_hgCategory = 0;

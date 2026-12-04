@@ -904,13 +904,17 @@ std::vector<OpcodeRef> Build()
 }
 } // namespace
 
+const std::vector<OpcodeRef>* g_onlineOpcodes = nullptr;
+const std::vector<std::string>* g_onlineOpcodeCategories = nullptr;
+
 const std::vector<OpcodeRef>& OpcodeReference()
 {
+    if (g_onlineOpcodes) return *g_onlineOpcodes;
     static const std::vector<OpcodeRef> ref = Build();
     return ref;
 }
 
-const std::vector<std::string>& OpcodeCategories() { return g_categories; }
+const std::vector<std::string>& OpcodeCategories() { return g_onlineOpcodeCategories ? *g_onlineOpcodeCategories : g_categories; }
 
 const std::vector<OpcodeCond>& OpcodeConditions()
 {

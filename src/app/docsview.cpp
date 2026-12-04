@@ -5,6 +5,7 @@
 #include "code/decompiler.h"
 #include "code/disasm.h"
 #include "code/hookdocs.h"
+#include "code/onlinedocs.h"
 #include "code/opcodes.h"
 #include "core/strutil.h"
 #include "ui/syntax.h"
@@ -61,7 +62,7 @@ void Callout(const char* id, const ImVec4& col, const char* heading, const std::
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(col.x, col.y, col.z, 0.08f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(col.x, col.y, col.z, 0.35f));
     ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
-    ImGui::TextColored(col, "%s", heading);
+    if (heading && *heading) ImGui::TextColored(col, "%s", heading);
     ImGui::PushTextWrapPos(0.f);
     ImGui::TextUnformatted(text.c_str());
     ImGui::PopTextWrapPos();
@@ -107,6 +108,275 @@ int Score(const std::string& q, const std::vector<std::string>& words, const std
     if (title.rfind(q, 0) == 0) return 500;
     if (summary.find(q) != std::string::npos) return 250;
     return 100;
+}
+
+// ------------------------------------------------------------------------------------- Markdown (downloaded docs)
+
+// The site's ids: the same rule as docs/build.py slug().
+std::string Slug(const std::string& s)
+{
+    std::string l = Lower(s), out;
+    for (size_t p; (p = l.find("<t>")) != std::string::npos;) l.replace(p, 3, "-t");
+    for (size_t p; (p = l.find("c++")) != std::string::npos;) l.replace(p, 3, "cpp");
+    for (char c : l)
+    {
+        if (isalnum((unsigned char)c)) out += c;
+        else if (!out.empty() && out.back() != '-') out += '-';
+    }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    return out.empty() ? "x" : out;
+}
+
+// Inline Markdown to plain text: `code`, **bold**, [[Target|label]], [text](url) and <kbd> lose their markup.
+std::string StripInline(const std::string& s)
+{
+    std::string o;
+    bool code = false;
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        const char c = s[i];
+        if (c == '`') { code = !code; continue; }
+        if (!code)
+        {
+            if (c == '*' && i + 1 < s.size() && s[i + 1] == '*') { i++; continue; }
+            if (c == '[' && i + 1 < s.size() && s[i + 1] == '[')
+            {
+                const size_t e = s.find("]]", i);
+                if (e != std::string::npos)
+                {
+                    const std::string in = s.substr(i + 2, e - i - 2);
+                    const size_t bar = in.find('|');
+                    o += StripInline(bar == std::string::npos ? in : in.substr(bar + 1));
+                    i = e + 1;
+                    continue;
+                }
+            }
+            if (c == '[')
+            {
+                const size_t m = s.find("](", i), nl = s.find('\n', i);
+                const size_t e = m == std::string::npos ? m : s.find(')', m);
+                if (e != std::string::npos && (nl == std::string::npos || nl > e))
+                {
+                    o += s.substr(i + 1, m - i - 1);
+                    i = e;
+                    continue;
+                }
+            }
+            if (s.compare(i, 5, "<kbd>") == 0) { i += 4; continue; }
+            if (s.compare(i, 6, "</kbd>") == 0) { i += 5; continue; }
+        }
+        o += c;
+    }
+    return o;
+}
+
+bool IsListLine(const std::string& l, int& indent, std::string& marker, std::string& rest)
+{
+    size_t i = 0;
+    while (i < l.size() && l[i] == ' ') i++;
+    size_t j = i;
+    if (j < l.size() && (l[j] == '-' || l[j] == '*' || l[j] == '+')) j++;
+    else
+    {
+        while (j < l.size() && isdigit((unsigned char)l[j])) j++;
+        if (j == i || j >= l.size() || (l[j] != '.' && l[j] != ')')) return false;
+        j++;
+    }
+    if (j >= l.size() || l[j] != ' ') return false;
+    indent = (int)i;
+    marker = l.substr(i, j - i);
+    rest = Trim(l.substr(j + 1));
+    return true;
+}
+
+bool IsTableSep(const std::string& l)
+{
+    if (l.find('-') == std::string::npos) return false;
+    for (char c : l)
+        if (c != '|' && c != '-' && c != ':' && c != ' ') return false;
+    return true;
+}
+
+std::vector<std::string> TableCells(const std::string& line)
+{
+    std::string l = Trim(line);
+    if (!l.empty() && l.front() == '|') l.erase(0, 1);
+    if (!l.empty() && l.back() == '|') l.pop_back();
+    std::vector<std::string> cells;
+    std::string cur;
+    bool code = false;
+    for (size_t i = 0; i < l.size(); i++)
+    {
+        if (l[i] == '`') code = !code;
+        if (l[i] == '\\' && i + 1 < l.size() && l[i + 1] == '|') { cur += '|'; i++; continue; }
+        if (l[i] == '|' && !code) { cells.push_back(Trim(cur)); cur.clear(); continue; }
+        cur += l[i];
+    }
+    cells.push_back(Trim(cur));
+    return cells;
+}
+
+// Plain mono text in the same framed box as CodeBlock (asm listings, byte tables, messages).
+void MonoBlock(const char* id, const std::string& text, ImFont* mono)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0.22f));
+    ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                      ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    if (mono) ImGui::PushFont(mono);
+    ImGui::TextUnformatted(text.c_str());
+    if (mono) ImGui::PopFont();
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+// Block Markdown as the docs use it: headings, ``` fences, tables, lists, > quotes and paragraphs.
+// Fences without a language are C++ in the hooks guide and asm / text in the opcode reference.
+void Markdown(const std::string& text, ImFont* mono, bool cppByDefault)
+{
+    std::vector<std::string> lines;
+    {
+        std::string cur;
+        for (char c : text)
+        {
+            if (c == '\r') continue;
+            if (c == '\n') { lines.push_back(cur); cur.clear(); }
+            else cur += c;
+        }
+        lines.push_back(cur);
+    }
+    auto isFence = [](const std::string& l) { return Trim(l).rfind("```", 0) == 0; };
+    auto startsBlock = [&](size_t k) {
+        int ind;
+        std::string mk, rest;
+        const std::string t = Trim(lines[k]);
+        return isFence(lines[k]) || t.rfind("#", 0) == 0 || t.rfind(">", 0) == 0 || IsListLine(lines[k], ind, mk, rest) ||
+               (t.rfind("|", 0) == 0 && k + 1 < lines.size() && IsTableSep(lines[k + 1]));
+    };
+    int block = 0;
+    bool gap = false;
+    ImGui::PushTextWrapPos(0.f);
+    for (size_t i = 0; i < lines.size();)
+    {
+        const std::string& l = lines[i];
+        const std::string t = Trim(l);
+        if (t.empty()) { gap = true; i++; continue; }
+        if (gap) ImGui::Spacing();
+        gap = false;
+        ImGui::PushID(block++);
+        int ind;
+        std::string mk, rest;
+        if (isFence(l))
+        {
+            const std::string lang = Lower(Trim(t.substr(3)));
+            std::string code;
+            for (i++; i < lines.size() && !isFence(lines[i]); i++) code += (code.empty() ? "" : "\n") + lines[i];
+            i++;
+            const bool cpp = lang == "cpp" || lang == "c++" || lang == "c" || (lang.empty() && cppByDefault);
+            if (cpp) CodeBlock("##code", code, mono);
+            else MonoBlock("##text", code, mono);
+        }
+        else if (t[0] == '#')
+        {
+            size_t n = 0;
+            while (n < t.size() && t[n] == '#') n++;
+            const std::string h = StripInline(Trim(t.substr(n)));
+            if (n <= 2) ImGui::SeparatorText(h.c_str());
+            else
+            {
+                if (Glass::GetFonts().bold) ImGui::PushFont(Glass::GetFonts().bold);
+                ImGui::TextUnformatted(h.c_str());
+                if (Glass::GetFonts().bold) ImGui::PopFont();
+            }
+            i++;
+        }
+        else if (t[0] == '|' && i + 1 < lines.size() && IsTableSep(lines[i + 1]))
+        {
+            const std::vector<std::string> head = TableCells(l);
+            std::vector<std::vector<std::string>> rows;
+            for (i += 2; i < lines.size() && Trim(lines[i]).rfind("|", 0) == 0; i++) rows.push_back(TableCells(lines[i]));
+            const int cols = (int)std::min<size_t>(head.size(), 16);
+            if (cols > 0 && ImGui::BeginTable("##table", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                                                   ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_SizingStretchProp))
+            {
+                for (int c = 0; c < cols; c++) ImGui::TableSetupColumn(StripInline(head[c]).c_str());
+                ImGui::TableHeadersRow();
+                for (const auto& r : rows)
+                {
+                    ImGui::TableNextRow();
+                    for (int c = 0; c < cols; c++)
+                    {
+                        ImGui::TableNextColumn();
+                        if (c < (int)r.size()) ImGui::TextWrapped("%s", StripInline(r[c]).c_str());
+                    }
+                }
+                ImGui::EndTable();
+            }
+        }
+        else if (t[0] == '>')
+        {
+            std::string q;
+            for (; i < lines.size() && Trim(lines[i]).rfind(">", 0) == 0; i++)
+            {
+                std::string s = Trim(lines[i]).substr(1);
+                q += (q.empty() ? "" : " ") + Trim(s);
+            }
+            Callout("##quote", Glass::kAccentHi, "", StripInline(q));
+        }
+        else if (IsListLine(l, ind, mk, rest))
+        {
+            // One item, with its wrapped continuation lines.
+            for (i++; i < lines.size(); i++)
+            {
+                int i2;
+                std::string m2, r2;
+                const std::string t2 = Trim(lines[i]);
+                if (t2.empty() || IsListLine(lines[i], i2, m2, r2) || isFence(lines[i])) break;
+                rest += " " + t2;
+            }
+            const float step = Px(14) * (float)(ind / 2);
+            if (step > 0) ImGui::Indent(step);
+            if (isdigit((unsigned char)mk[0])) { ImGui::TextDisabled("%s", mk.c_str()); ImGui::SameLine(); }
+            else ImGui::Bullet();
+            ImGui::TextWrapped("%s", StripInline(rest).c_str());
+            if (step > 0) ImGui::Unindent(step);
+        }
+        else
+        {
+            std::string para = t;
+            for (i++; i < lines.size() && !Trim(lines[i]).empty() && !startsBlock(i); i++) para += " " + Trim(lines[i]);
+            ImGui::TextWrapped("%s", StripInline(para).c_str());
+        }
+        ImGui::PopID();
+    }
+    ImGui::PopTextWrapPos();
+}
+
+// Byte tiles coloured by role, from a layout string ("romd": REX, opcode, ModRM, disp).
+ImVec4 ByteRoleColor(char role)
+{
+    switch (role)
+    {
+    case 'p': return Syntax::kDim;
+    case 'r': case 'v': return Syntax::kJump;
+    case 'm': return Syntax::kCompare;
+    case 's': return Syntax::kSimd;
+    case 'd': return Syntax::kNumber;
+    case 'i': return Syntax::kCall;
+    default: return Syntax::kMove;
+    }
+}
+
+void LayoutBytes(const std::string& bytes, const std::string& layout)
+{
+    std::istringstream bs(bytes);
+    std::vector<std::string> b;
+    for (std::string x; bs >> x;) b.push_back(x);
+    const bool ok = layout.size() == b.size();
+    for (size_t k = 0; k < b.size(); k++)
+    {
+        if (k) ImGui::SameLine(0, ImGui::CalcTextSize(" ").x);
+        ImGui::TextColored(ok ? ByteRoleColor(layout[k]) : Syntax::kNumber, "%s", b[k].c_str());
+    }
 }
 
 // ------------------------------------------------------------------------------------- encoding breakdown
@@ -322,10 +592,15 @@ int FlagOpFor(const OpcodeRef& e)
 
 int64_t Signed(uint64_t v, int bits) { return bits == 64 ? (int64_t)v : (int64_t)(v << (64 - bits)) >> (64 - bits); }
 
-// Words in an entry's text that name another entry: "jumps like jne" -> jne. Built once.
+// Words in an entry's text that name another entry: "jumps like jne" -> jne. Built again when the
+// downloaded docs replace the built-in ones (the indices change).
 const std::unordered_map<std::string, int>& OpcodeWordIndex()
 {
-    static const std::unordered_map<std::string, int> index = [] {
+    static int builtFor = -1;
+    static std::unordered_map<std::string, int> index;
+    if (builtFor == OnlineDocs::Version()) return index;
+    builtFor = OnlineDocs::Version();
+    index = [] {
         std::unordered_map<std::string, int> m;
         const auto& ref = OpcodeReference();
         for (int i = 0; i < (int)ref.size(); i++)
@@ -345,6 +620,97 @@ const std::unordered_map<std::string, int>& OpcodeWordIndex()
 } // namespace
 
 // ------------------------------------------------------------------------------------- Opcodes
+
+// ------------------------------------------------------------------------------------- downloaded docs
+
+void App::PollDocs()
+{
+    // The full docs are fetched the first time either reference window is open.
+    if (m_showOpcodes || m_showHookGuide) OnlineDocs::Start();
+    if (!OnlineDocs::Poll()) return;
+    // A new list: every index into the old one is meaningless now.
+    m_opcSelected = 0;
+    m_opcBack.clear();
+    m_opcForward.clear();
+    m_opcPickBest = true;
+    m_opcScrollList = true;
+    m_opcTryFor = -1;
+    m_opcLabFor = -1;
+    m_opcCategory = 0;
+    m_hgSelected = 0;
+    m_hgCategory = 0;
+    m_hgPickBest = true;
+}
+
+// One line at the bottom of a docs window: which docs are in use, and the buttons for the site.
+void App::DocsBar(const std::string& route)
+{
+    const OnlineDocs::State st = OnlineDocs::GetState();
+    const std::string status = OnlineDocs::Status();
+    ImGui::AlignTextToFramePadding();
+    if (st == OnlineDocs::State::Working) ImGui::TextColored(Glass::kAccentHi, ICON_REFRESH "  %s", status.c_str());
+    else if (st == OnlineDocs::State::Offline) ImGui::TextColored(kColChanged, ICON_INFO "  %s", status.c_str());
+    else ImGui::TextDisabled(ICON_INFO "  %s", status.c_str());
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The full docs (every hook topic, every opcode with all its encoded forms) come from\n%s\n"
+                          "and are kept in %%APPDATA%%\\x90\\docs for offline use.",
+                          OnlineDocs::kSite);
+    const float bw = ImGui::CalcTextSize(ICON_REFRESH " Check for updates").x + ImGui::CalcTextSize(ICON_OPEN " Open in browser").x +
+                     ImGui::GetStyle().FramePadding.x * 4 + ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - bw));
+    ImGui::BeginDisabled(st == OnlineDocs::State::Working);
+    if (ImGui::SmallButton(ICON_REFRESH " Check for updates")) OnlineDocs::Start(true);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::SmallButton(ICON_OPEN " Open in browser")) OnlineDocs::OpenInBrowser(route);
+    ImGui::SetItemTooltip("Open this page on the docs site");
+}
+
+// "See also" buttons from the downloaded docs: opcodes and hook topics open here, guides in the browser.
+void App::DocLinks(const std::vector<DocLink>& see)
+{
+    if (see.empty()) return;
+    ImGui::SeparatorText("See also");
+    int shown = 0;
+    for (size_t k = 0; k < see.size(); k++)
+    {
+        const DocLink& l = see[k];
+        if (shown++ && ImGui::GetContentRegionAvail().x > ImGui::CalcTextSize(l.title.c_str()).x + Px(40)) ImGui::SameLine();
+        ImGui::PushID((int)k);
+        const bool op = l.kind == "opcodes";
+        if (op && m_mono) ImGui::PushFont(m_mono);
+        const bool clicked = ImGui::SmallButton((l.kind == "pages" ? std::string(ICON_OPEN " ") + l.title : l.title).c_str());
+        if (op && m_mono) ImGui::PopFont();
+        ImGui::PopID();
+        if (!clicked) continue;
+        if (l.kind == "opcodes")
+        {
+            const auto& ref = OpcodeReference();
+            for (int i = 0; i < (int)ref.size(); i++)
+                if (ref[i].id == l.id)
+                {
+                    m_opcSearch[0] = 0;
+                    m_opcCategory = 0;
+                    OpcodeGo(i);
+                    m_opcScrollList = true;
+                    OpenWindow(m_showOpcodes, kWinOpcodes);
+                }
+        }
+        else if (l.kind == "hooks")
+        {
+            const auto& docs = HookDocs();
+            for (int i = 0; i < (int)docs.size(); i++)
+                if (docs[i].id == l.id)
+                {
+                    m_hgSearch[0] = 0;
+                    m_hgCategory = 0;
+                    m_hgSelected = i;
+                    OpenWindow(m_showHookGuide, kWinHookGuide);
+                }
+        }
+        else OnlineDocs::OpenInBrowser("page/" + l.id);
+    }
+}
 
 void App::OpenOpcodes(const std::string& query)
 {
@@ -528,7 +894,8 @@ void App::DrawOpcodes()
 
     // Left: the list. Right: the selected entry.
     const float listW = std::max(Px(300), ImGui::GetContentRegionAvail().x * 0.33f);
-    ImGui::BeginChild("##opclist", ImVec2(listW, 0), ImGuiChildFlags_Borders);
+    const float barH = ImGui::GetFrameHeightWithSpacing();
+    ImGui::BeginChild("##opclist", ImVec2(listW, -barH), ImGuiChildFlags_Borders);
     if (hits.empty())
         ImGui::TextDisabled(bytesQuery ? "No entry for these bytes." : "Nothing matches. Try fewer words.");
     std::string lastCat;
@@ -566,9 +933,11 @@ void App::DrawOpcodes()
     ImGui::EndChild();
 
     ImGui::SameLine();
-    ImGui::BeginChild("##opcdetail", ImVec2(0, 0), ImGuiChildFlags_Borders);
-    if (m_opcSelected >= 0 && m_opcSelected < (int)ref.size()) DrawOpcodeEntry(ref[m_opcSelected]);
+    ImGui::BeginChild("##opcdetail", ImVec2(0, -barH), ImGuiChildFlags_Borders);
+    const bool valid = m_opcSelected >= 0 && m_opcSelected < (int)ref.size();
+    if (valid) DrawOpcodeEntry(ref[m_opcSelected]);
     ImGui::EndChild();
+    DocsBar(valid ? "opcodes/" + (ref[m_opcSelected].id.empty() ? Slug(ref[m_opcSelected].mnemonic) : ref[m_opcSelected].id) : "opcodes");
     ImGui::End();
 }
 
@@ -638,27 +1007,64 @@ void App::DrawOpcodeEntry(const OpcodeRef& e)
     if (!e.details.empty())
     {
         ImGui::SeparatorText(topic ? "How it works" : "What it does");
-        // Multi-line details (tables, step lists) keep their layout in the mono font.
-        const size_t split = e.details.find('\n');
-        ImGui::TextUnformatted(e.details.substr(0, split).c_str());
-        if (split != std::string::npos)
+        if (e.markdown) Markdown(e.details, m_mono, false);
+        else
         {
-            if (m_mono) ImGui::PushFont(m_mono);
-            ImGui::TextUnformatted(e.details.substr(split + 1).c_str());
-            if (m_mono) ImGui::PopFont();
+            // Multi-line details (tables, step lists) keep their layout in the mono font.
+            const size_t split = e.details.find('\n');
+            ImGui::TextUnformatted(e.details.substr(0, split).c_str());
+            if (split != std::string::npos)
+            {
+                if (m_mono) ImGui::PushFont(m_mono);
+                ImGui::TextUnformatted(e.details.substr(split + 1).c_str());
+                if (m_mono) ImGui::PopFont();
+            }
         }
     }
     if (!topic)
     {
         ImGui::SeparatorText("Flags");
-        if (e.flags.empty()) ImGui::TextDisabled("No flags changed.");
+        const bool detailed = !(e.flagsRead + e.flagsWritten + e.flagsCleared + e.flagsSet + e.flagsUndefined).empty();
+        if (detailed)
+        {
+            // Each flag as a tile: read, written, cleared, set or undefined.
+            auto has = [](const std::string& list, const char* f) { return (" " + list + " ").find(std::string(" ") + f + " ") != std::string::npos; };
+            std::vector<std::string> all = { "CF", "PF", "AF", "ZF", "SF", "OF" };
+            std::istringstream extra(e.flagsRead + " " + e.flagsWritten + " " + e.flagsCleared + " " + e.flagsSet + " " + e.flagsUndefined);
+            for (std::string f; extra >> f;)
+                if (std::find(all.begin(), all.end(), f) == all.end()) all.push_back(f);
+            if (m_mono) ImGui::PushFont(m_mono);
+            for (size_t k = 0; k < all.size(); k++)
+            {
+                const char* f = all[k].c_str();
+                const char* what = "-";
+                ImVec4 col = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                if (has(e.flagsCleared, f)) what = "=0", col = kColOk;
+                else if (has(e.flagsSet, f)) what = "=1", col = kColOk;
+                else if (has(e.flagsUndefined, f)) what = "?", col = Syntax::kDim;
+                else if (has(e.flagsWritten, f)) what = has(e.flagsRead, f) ? "rw" : "w", col = kColChanged;
+                else if (has(e.flagsRead, f)) what = "r", col = Syntax::kCompare;
+                if (k) ImGui::SameLine(0, Px(14));
+                ImGui::TextColored(col, "%s %s", f, what);
+            }
+            if (m_mono) ImGui::PopFont();
+            ImGui::TextDisabled("r read   w written   =0 cleared   =1 set   ? undefined afterwards   - unchanged");
+        }
+        else if (e.flags.empty()) ImGui::TextDisabled("No flags changed.");
         else ImGui::TextColored(Syntax::kCompare, "%s", e.flags.c_str());
     }
     if (!e.example.empty())
     {
         ImGui::SeparatorText("Example");
         if (m_mono) ImGui::PushFont(m_mono);
-        if (!e.exampleBytes.empty())
+        if (!e.exampleBytes.empty() && !e.exampleLayout.empty())
+        {
+            // Bytes coloured by part (prefix, REX, opcode, ModRM, SIB, displacement, immediate).
+            const float x0 = ImGui::GetCursorPosX();
+            LayoutBytes(e.exampleBytes, e.exampleLayout);
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX(), x0 + ImGui::CalcTextSize("00 00 00 00 00 00 00 00 ").x));
+        }
+        else if (!e.exampleBytes.empty())
         {
             ImGui::TextDisabled("%-26s", e.exampleBytes.c_str());
             ImGui::SameLine(0, 0);
@@ -672,7 +1078,14 @@ void App::DrawOpcodeEntry(const OpcodeRef& e)
     if (!e.tip.empty())
     {
         ImGui::Spacing();
-        Callout("##tip", Syntax::kCall, ICON_FLASH "  Modding tip", e.tip);
+        Callout("##tip", Syntax::kCall, ICON_FLASH "  Modding tip", e.markdown ? StripInline(e.tip) : e.tip);
+    }
+    for (size_t k = 0; k < e.sections.size(); k++)
+    {
+        ImGui::PushID((int)k + 1000);
+        ImGui::SeparatorText(StripInline(e.sections[k].title).c_str());
+        Markdown(e.sections[k].body, m_mono, false);
+        ImGui::PopID();
     }
 
     // Interactive parts.
@@ -691,6 +1104,10 @@ void App::DrawOpcodeEntry(const OpcodeRef& e)
         }
         if (ImGui::CollapsingHeader(ICON_PULSE "  Flags lab", ImGuiTreeNodeFlags_DefaultOpen)) DrawOpcodeFlagsLab(e);
     }
+    if (!e.forms.empty() &&
+        ImGui::CollapsingHeader((std::string(ICON_LAYERS "  Encoded forms (") + std::to_string(e.forms.size()) + ")###forms").c_str()))
+        DrawOpcodeForms(e);
+    DocLinks(e.see);
 
     // Instructions this entry talks about, then its neighbours.
     std::vector<int> mentioned;
@@ -881,6 +1298,65 @@ void App::DrawOpcodeTryIt(const OpcodeRef& e)
             ImGui::TextColored(wr ? kColChanged : kColOk, "%s", rd && wr ? "read + write" : wr ? "write" : rd ? "read" : "-");
         }
         ImGui::EndTable();
+    }
+}
+
+// Every encoded form of the instruction (from the downloaded docs): bytes coloured by part.
+void App::DrawOpcodeForms(const OpcodeRef& e)
+{
+    ImGui::SetNextItemWidth(Px(260));
+    ImGui::InputTextWithHint("##formfilter", "Filter: r64, imm8, xmm, 48 8B ...", m_opcFormFilter, sizeof(m_opcFormFilter));
+    ImGui::SameLine();
+    ImGui::TextDisabled("Click a row to copy its bytes.");
+    const std::string f = Lower(Trim(m_opcFormFilter));
+    bool flagsDiffer = false;
+    for (const auto& form : e.forms) flagsDiffer |= form.flags != e.forms.front().flags;
+    const int cols = flagsDiffer ? 6 : 5;
+    if (!ImGui::BeginTable("##forms", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit))
+        return;
+    ImGui::TableSetupColumn("Operands");
+    ImGui::TableSetupColumn("Example");
+    ImGui::TableSetupColumn("Bytes");
+    ImGui::TableSetupColumn("Len");
+    ImGui::TableSetupColumn("Ext", flagsDiffer ? 0 : ImGuiTableColumnFlags_WidthStretch);
+    if (flagsDiffer) ImGui::TableSetupColumn("Flags", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableHeadersRow();
+    for (size_t k = 0; k < e.forms.size(); k++)
+    {
+        const OpcodeForm& form = e.forms[k];
+        if (!f.empty() && Lower(form.operands + " " + form.text + " " + form.bytes + " " + form.ext).find(f) == std::string::npos) continue;
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::PushID((int)k);
+        if (m_mono) ImGui::PushFont(m_mono);
+        if (ImGui::Selectable(form.operands.empty() ? "-" : form.operands.c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
+            ImGui::SetClipboardText(form.bytes.c_str());
+        ImGui::SetItemTooltip("Copy %s", form.bytes.c_str());
+        ImGui::TableNextColumn();
+        Syntax::Instruction(form.text.c_str());
+        ImGui::TableNextColumn();
+        LayoutBytes(form.bytes, form.layout);
+        if (m_mono) ImGui::PopFont();
+        ImGui::TableNextColumn();
+        ImGui::Text("%d", form.length);
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", form.ext.c_str());
+        if (flagsDiffer)
+        {
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", form.flags.c_str());
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
+    static const struct { char role; const char* name; } kLegend[] = {
+        { 'p', "prefix" }, { 'r', "REX / VEX" }, { 'o', "opcode" }, { 'm', "ModRM" }, { 's', "SIB" }, { 'd', "displacement" }, { 'i', "immediate" },
+    };
+    ImGui::TextDisabled("Bytes:");
+    for (const auto& l : kLegend)
+    {
+        ImGui::SameLine();
+        ImGui::TextColored(ByteRoleColor(l.role), "%s", l.name);
     }
 }
 
@@ -1084,7 +1560,8 @@ void App::DrawHookGuide()
     }
 
     const float listW = std::max(Px(260), ImGui::GetContentRegionAvail().x * 0.30f);
-    ImGui::BeginChild("##hglist", ImVec2(listW, 0), ImGuiChildFlags_Borders);
+    const float barH = ImGui::GetFrameHeightWithSpacing();
+    ImGui::BeginChild("##hglist", ImVec2(listW, -barH), ImGuiChildFlags_Borders);
     if (hits.empty()) ImGui::TextDisabled("Nothing matches. Try fewer words.");
     std::string lastCat;
     for (const Hit& h : hits)
@@ -1109,7 +1586,7 @@ void App::DrawHookGuide()
     ImGui::EndChild();
 
     ImGui::SameLine();
-    ImGui::BeginChild("##hgdetail", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("##hgdetail", ImVec2(0, -barH), ImGuiChildFlags_Borders);
     if (m_hgSelected >= 0 && m_hgSelected < (int)docs.size())
     {
         const HookDoc& d = docs[m_hgSelected];
@@ -1132,7 +1609,8 @@ void App::DrawHookGuide()
         if (!d.details.empty())
         {
             ImGui::SeparatorText(api ? "What it does" : "Details");
-            Prose(d.details, m_mono);
+            if (d.markdown) Markdown(d.details, m_mono, true);
+            else Prose(d.details, m_mono);
         }
         if (!d.example.empty())
         {
@@ -1154,8 +1632,16 @@ void App::DrawHookGuide()
         if (!d.notes.empty())
         {
             ImGui::Spacing();
-            Callout("##notes", Syntax::kCall, ICON_WARNING "  Watch out", d.notes);
+            Callout("##notes", Syntax::kCall, ICON_WARNING "  Watch out", d.markdown ? StripInline(d.notes) : d.notes);
         }
+        for (size_t k = 0; k < d.sections.size(); k++)
+        {
+            ImGui::PushID((int)k + 1000);
+            ImGui::SeparatorText(StripInline(d.sections[k].title).c_str());
+            Markdown(d.sections[k].body, m_mono, true);
+            ImGui::PopID();
+        }
+        DocLinks(d.see);
         ImGui::SeparatorText(("More in " + d.category).c_str());
         int shown = 0;
         for (int i = 0; i < (int)docs.size(); i++)
@@ -1169,5 +1655,7 @@ void App::DrawHookGuide()
         }
     }
     ImGui::EndChild();
+    const bool valid = m_hgSelected >= 0 && m_hgSelected < (int)docs.size();
+    DocsBar(valid ? "hooks/" + (docs[m_hgSelected].id.empty() ? Slug(docs[m_hgSelected].title) : docs[m_hgSelected].id) : "hooks");
     ImGui::End();
 }

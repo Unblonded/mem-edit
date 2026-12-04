@@ -1837,6 +1837,7 @@ void App::Frame()
     if (m_showAbout) DrawAbout();
     if (m_showDecompile) DrawDecompile();
     if (m_showCalc) DrawCalculator();
+    PollDocs(); // before anything reads OpcodeReference() / HookDocs() this frame
     if (m_showOpcodes) DrawOpcodes();
     if (m_showHookGuide) DrawHookGuide();
     CppPollAll();
