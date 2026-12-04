@@ -324,6 +324,13 @@ void AobScanner::Reset()
 {
     Cancel();
     if (m_thread.joinable()) m_thread.join();
+    {
+        // A scan that was cancelled above still posted what it had found; drop it so the next
+        // Update() doesn't bring it back.
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_pendingReady = false;
+        m_pending.clear();
+    }
     m_results.clear();
     m_lastError.clear();
     m_truncated = false;

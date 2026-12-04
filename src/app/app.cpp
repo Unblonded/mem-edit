@@ -488,11 +488,12 @@ void App::Detach()
     m_detours.Clear();
     m_patchmgr.Clear();
     m_instructions.clear();
+    m_aob.Reset(); // results are addresses in the old process; also stops a scan still reading it
+    if (m_watchResolveTag) WatchResolveDone(); // its scan thread reads through m_proc too
     m_proc.Close();
     m_scanner.Reset();
     m_regions.clear();
     m_resSel.Clear();
-    m_aob.Reset(); // results are addresses in the old process
     m_aobSel.Clear();
     m_aobModules.clear();
     m_aobScope = 0;
@@ -570,6 +571,15 @@ void App::InjectPath(const std::wstring& path, InjectMethod method)
 void App::UnloadInjected(InjectedDll& d)
 {
     if (d.state == InjectedDll::Unloading || d.state == InjectedDll::Injecting) return;
+    if (d.method == InjectMethod::ManualMap)
+    {
+        // A manual-mapped image isn't in the loader's module list, so there is nothing to
+        // FreeLibrary: it keeps running. Say so instead of marking it unloaded (and offering to
+        // map a second copy).
+        d.error = "Manual-mapped DLLs can't be unloaded";
+        Log("Can't unload " + d.name + ": it was manual-mapped, so it stays loaded until the game exits");
+        return;
+    }
     d.state = InjectedDll::Unloading;
     d.error.clear();
     d.when = ClockNow();
@@ -577,22 +587,13 @@ void App::UnloadInjected(InjectedDll& d)
     unsigned long pid = m_proc.Pid();
     std::wstring dllPath = d.path;
     std::string dllName = d.name;
-    InjectMethod method = d.method;
-    std::thread([this, pid, dllPath, dllName, method]() {
+    std::thread([this, pid, dllPath, dllName]() {
         std::string err;
-        bool ok = false;
-        if (method == InjectMethod::ManualMap)
-        {
-            ok = true; // manual-mapped DLLs aren't in the module list; nothing to FreeLibrary
-        }
-        else
-        {
-            HANDLE proc = (HANDLE)OpenForInjection(pid, err);
-            const size_t sep = dllPath.find_last_of(L"\\/");
-            const wchar_t* file = sep != std::wstring::npos ? dllPath.c_str() + sep + 1 : dllPath.c_str();
-            ok = proc && EjectDll(proc, file, 5000, err);
-            if (proc) CloseHandle(proc);
-        }
+        HANDLE proc = (HANDLE)OpenForInjection(pid, err);
+        const size_t sep = dllPath.find_last_of(L"\\/");
+        const wchar_t* file = sep != std::wstring::npos ? dllPath.c_str() + sep + 1 : dllPath.c_str();
+        const bool ok = proc && EjectDll(proc, file, 5000, err);
+        if (proc) CloseHandle(proc);
         std::string when = ClockNow();
         std::string logMsg = ok ? "Unloaded " + dllName
                                 : "Unload " + dllName + " failed: " + err;
@@ -2694,16 +2695,25 @@ void App::WatchResolvePointer(int idx, bool toTable)
     std::string err;
     if (m_watchPtrScan.Start(m_proc, opts, err))
     {
-        m_watchResolveIdx = idx;
+        m_watchResolveTag = ++m_watchResolveNext;
+        w.resolveTag = m_watchResolveTag;
         m_watchResolveToTable = toTable;
         Log("Scanning for pointer paths to " + ToHex(w.address) + "...");
     }
     else Log("Pointer scan failed: " + err);
 }
 
+int App::WatchResolveIndex() const
+{
+    if (!m_watchResolveTag) return -1;
+    for (int i = 0; i < (int)m_watches.size(); i++)
+        if (m_watches[i].resolveTag == m_watchResolveTag) return i;
+    return -1;
+}
+
 void App::WatchPollResolve()
 {
-    if (m_watchResolveIdx < 0) return;
+    if (!m_watchResolveTag) return;
     m_watchPtrScan.Update();
     if (m_watchPtrScan.Busy()) return;
 
@@ -2712,7 +2722,7 @@ void App::WatchPollResolve()
     if (!err.empty() && results.empty())
     {
         Log("Pointer resolve: " + err);
-        m_watchResolveIdx = -1;
+        WatchResolveDone();
         return;
     }
 
@@ -2727,18 +2737,20 @@ void App::WatchPollResolve()
     if (!best)
     {
         Log("No static pointer path found (" + std::to_string(results.size()) + " non-static paths)");
-        m_watchResolveIdx = -1;
+        WatchResolveDone();
         return;
     }
 
     const std::string expr = best->Expression();
+    const int idx = WatchResolveIndex(); // the entry may have moved, or been deleted, meanwhile
+    if (idx < 0) Log("Pointer path found (" + expr + "), but its address-list entry was removed");
 
     if (m_watchResolveToTable)
     {
         // Create a cheat table entry directly with the pointer path.
-        if (m_watchResolveIdx < (int)m_watches.size())
+        if (idx >= 0)
         {
-            const WatchEntry& w = m_watches[m_watchResolveIdx];
+            const WatchEntry& w = m_watches[idx];
             CtEntry e;
             e.id = m_table.nextId++;
             e.kind = CtKind::Value;
@@ -2757,15 +2769,21 @@ void App::WatchPollResolve()
     else
     {
         // Update the watch entry's expression in place.
-        if (m_watchResolveIdx < (int)m_watches.size())
+        if (idx >= 0)
         {
-            WatchEntry& w = m_watches[m_watchResolveIdx];
+            WatchEntry& w = m_watches[idx];
             w.expression = expr;
             Log("Resolved pointer path: " + expr);
         }
     }
 
-    m_watchResolveIdx = -1;
+    WatchResolveDone();
+}
+
+void App::WatchResolveDone()
+{
+    for (auto& w : m_watches) w.resolveTag = 0;
+    m_watchResolveTag = 0;
     m_watchPtrScan.Reset();
 }
 
@@ -2849,6 +2867,7 @@ void App::DrawAddressList()
             {
                 WatchEntry copy = w;
                 copy.frozen = false;
+                copy.resolveTag = 0;
                 out.push_back(std::move(copy)); // the copies become the selection
             }
         }
@@ -3000,7 +3019,7 @@ void App::DrawAddressList()
 
             ImGui::TableNextColumn();
             if (m_mono) ImGui::PushFont(m_mono);
-            if (m_watchResolveIdx == i)
+            if (m_watchResolveTag && w.resolveTag == m_watchResolveTag)
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(100, 200, 255, 255));
                 ImGui::TextUnformatted(ICON_SEARCH " Scanning...");
@@ -3112,9 +3131,9 @@ void App::DrawAddressList()
                     if (ImGui::MenuItem("Dereference (wrap in [ ])")) w.expression = "[" + w.expression + "]";
                     if (ImGui::MenuItem(ICON_ADD "  Duplicate", "Ctrl+D")) dupIdx = i;
                     if (ImGui::MenuItem(ICON_PIN "  Add to cheat table")) TableAddWatches(true);
-                    if (ImGui::MenuItem(ICON_SEARCH "  Find pointer path", nullptr, false, w.resolved && m_watchResolveIdx < 0))
+                    if (ImGui::MenuItem(ICON_SEARCH "  Find pointer path", nullptr, false, w.resolved && !m_watchResolveTag))
                         WatchResolvePointer(i, false);
-                    if (ImGui::MenuItem(ICON_PIN "  Add to table (find pointer)", nullptr, false, w.resolved && m_watchResolveIdx < 0))
+                    if (ImGui::MenuItem(ICON_PIN "  Add to table (find pointer)", nullptr, false, w.resolved && !m_watchResolveTag))
                         WatchResolvePointer(i, true);
                     ImGui::Separator();
                     if (ImGui::MenuItem("Move up", nullptr, false, i > 0)) { moveFrom = i; moveTo = i - 1; }
@@ -3139,6 +3158,7 @@ void App::DrawAddressList()
         WatchEntry copy = m_watches[dupIdx];
         copy.frozen = false;
         copy.selected = false;
+        copy.resolveTag = 0;
         m_watches.insert(m_watches.begin() + dupIdx + 1, std::move(copy));
     }
     if (removeIdx >= 0) m_watches.erase(m_watches.begin() + removeIdx);
@@ -3446,14 +3466,15 @@ void App::StartTrace(uint64_t address, int size, TraceKind kind)
     if (!m_proc.IsOpen()) return;
     // Already watching this live? Just bring its tab forward. Stopped tabs don't count: starting
     // again gives a fresh tab next to the old results.
-    for (auto& t : m_traces)
-    {
-        if (t.Running() && t.address == address && t.kind == kind)
+    for (const auto* list : {&m_traces, &m_tracesPending})
+        for (auto& t : *list)
         {
-            m_traceFocus = t.id;
-            return;
+            if (t.Running() && t.address == address && t.kind == kind)
+            {
+                m_traceFocus = t.id;
+                return;
+            }
         }
-    }
     TraceWindow t;
     t.id = m_nextTraceId++;
     t.kind = kind;
@@ -3473,7 +3494,8 @@ void App::StartTrace(uint64_t address, int size, TraceKind kind)
     }
     if (!StartTraceSlot(t)) return;
     m_traceFocus = t.id;
-    m_traces.push_back(t);
+    if (m_drawingTraces) m_tracesPending.push_back(std::move(t));
+    else m_traces.push_back(std::move(t));
 }
 
 bool App::StartTraceSlot(TraceWindow& t)
@@ -3709,6 +3731,7 @@ void App::DrawTraceWindows()
     ImGui::SetNextWindowSize(ImVec2(Px(760), Px(480)), ImGuiCond_FirstUseEver);
     Glass::PrepareWindow(kWinDebugger);
     if (m_traceFocus) ImGui::SetNextWindowFocus();
+    const int focusAtStart = m_traceFocus;
     if (!ImGui::Begin(kWinDebugger))
     {
         ImGui::End();
@@ -3719,6 +3742,7 @@ void App::DrawTraceWindows()
                            ImGuiTabBarFlags_TabListPopupButton;
     if (ImGui::BeginTabBar("##traces", tbf))
     {
+    m_drawingTraces = true;
     for (auto& t : m_traces)
     {
         std::string title = std::string(t.Running() ? "" : "[stopped] ") +
@@ -3846,10 +3870,15 @@ void App::DrawTraceWindows()
         ImGui::EndChild();
         ImGui::EndTabItem();
     }
+        m_drawingTraces = false;
         ImGui::EndTabBar();
     }
     ImGui::End();
-    m_traceFocus = 0;
+    // A trace started (or re-focused) from a menu above is appended now and its tab gets selected
+    // next frame; a focus request that was already served this frame is cleared.
+    for (auto& t : m_tracesPending) m_traces.push_back(std::move(t));
+    m_tracesPending.clear();
+    if (m_traceFocus == focusAtStart) m_traceFocus = 0;
 
     // Stop frees the breakpoint and keeps the tab; closing the tab also discards it.
     for (auto it = m_traces.begin(); it != m_traces.end();)

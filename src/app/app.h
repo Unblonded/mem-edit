@@ -63,6 +63,7 @@ struct WatchEntry
     bool resolved = false;
     std::string error;
     bool selected = false; // row selection in the address list; follows the entry when sorted
+    uint64_t resolveTag = 0; // nonzero while "Find pointer path" runs for this entry (survives sort/delete of others)
 };
 
 // One "find out what writes/accesses this address" tab in the Debugger window. Stopping frees the
@@ -211,7 +212,10 @@ private:
 
     // Pointer-path resolve for watch entries (background scan).
     PointerScanner m_watchPtrScan;
-    int m_watchResolveIdx = -1;      // which watch entry is being resolved (-1 = none)
+    uint64_t m_watchResolveTag = 0;  // resolveTag of the watch entry being resolved (0 = none)
+    uint64_t m_watchResolveNext = 0;
+    int WatchResolveIndex() const;   // index of that entry now, -1 if none / it was removed
+    void WatchResolveDone();         // stop/forget the resolve scan
     bool m_watchResolveToTable = false; // send result to cheat table instead of updating expression
     void WatchResolvePointer(int idx, bool toTable);
     void WatchPollResolve();
@@ -244,6 +248,10 @@ private:
     std::vector<TraceWindow> m_traces;
     int m_nextTraceId = 1;
     int m_traceFocus = 0;   // select this tab id on the next frame
+    // Traces started from a menu inside the Debugger's tab loop wait here: appending to m_traces
+    // while that loop walks it would invalidate the loop's references.
+    std::vector<TraceWindow> m_tracesPending;
+    bool m_drawingTraces = false;
     bool StartTraceSlot(TraceWindow& t); // (re)arm a breakpoint for a tab; false + log on failure
     void StopTrace(TraceWindow& t);
 
