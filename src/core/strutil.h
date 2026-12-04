@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -17,12 +18,30 @@ template <class Path> inline bool ReadTextFile(const Path& path, std::string& ou
     out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     return true;
 }
+// Writes a temp file next to `path` and then replaces it, so a failed write (disk full, share gone)
+// leaves the old file intact instead of a truncated one; the flush on close is checked too.
 template <class Path> inline bool WriteTextFile(const Path& path, const std::string& text)
 {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(text.data(), (std::streamsize)text.size());
-    return (bool)f;
+    const std::filesystem::path dst(path);
+    std::filesystem::path tmp = dst;
+    tmp += L".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(text.data(), (std::streamsize)text.size());
+        f.close();
+        if (!f)
+        {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, dst, ec); // MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows
+    if (!ec) return true;
+    std::filesystem::remove(tmp, ec);
+    return false;
 }
 // Keeps a growing log bounded: past `maxBytes`, drops whole lines from the front down to ~`keepBytes`.
 inline void TrimLog(std::string& log, size_t maxBytes, size_t keepBytes)

@@ -93,7 +93,10 @@ static void PutBytes(ParsedValue& pv, T v)
     pv.ok = true;
 }
 
-static bool ParseInteger(const std::string& s, bool hex, bool isSigned, uint64_t& out)
+// size: the value's width in bytes. A positive value must fit its unsigned range (so hex bit
+// patterns like FF for an Int8 work) and a negative one its signed range; anything wider used to be
+// truncated silently ("300" as a Byte scanned for 44).
+static bool ParseInteger(const std::string& s, bool hex, bool isSigned, int size, uint64_t& out)
 {
     if (s.empty()) return false;
     const char* p = s.c_str();
@@ -106,11 +109,15 @@ static bool ParseInteger(const std::string& s, bool hex, bool isSigned, uint64_t
     errno = 0;
     unsigned long long v = strtoull(p, &end, base);
     if (*end != 0 || errno == ERANGE) return false;
+    const int bits = size * 8;
     if (neg)
     {
         if (!isSigned) return false;
-        v = (unsigned long long)(-(long long)v);
+        if (v > (1ull << (bits - 1))) return false; // below the signed minimum
+        v = 0ull - v;
     }
+    else if (bits < 64 && v > (1ull << bits) - 1)
+        return false;
     out = v;
     return true;
 }
@@ -129,7 +136,7 @@ ParsedValue ParseValue(ValueType t, const std::string& textIn, bool hexInput)
     {
         uint64_t v;
         bool sgn = t == ValueType::Int8 || t == ValueType::Int16 || t == ValueType::Int32 || t == ValueType::Int64;
-        if (!ParseInteger(text, hexInput, sgn, v)) return pv;
+        if (!ParseInteger(text, hexInput, sgn, (int)ValueTypeSize(t), v)) return pv;
         switch (ValueTypeSize(t))
         {
         case 1: PutBytes<uint8_t>(pv, (uint8_t)v); break;
@@ -147,8 +154,12 @@ ParsedValue ParseValue(ValueType t, const std::string& textIn, bool hexInput)
         double d = strtod(text.c_str(), &end);
         if (*end != 0) return pv;
         // Tolerance follows the precision the user typed: "1.5" matches [1.45, 1.55).
-        size_t dot = text.find('.');
-        int decimals = dot == std::string::npos ? 0 : (int)(text.size() - dot - 1);
+        // With an exponent ("1.5e3", "1e-5") the last typed digit is worth 10^(exp - decimals).
+        const size_t ePos = text.find_first_of("eE");
+        const std::string mant = text.substr(0, ePos);
+        const size_t dot = mant.find('.');
+        int decimals = dot == std::string::npos ? 0 : (int)(mant.size() - dot - 1);
+        if (ePos != std::string::npos) decimals -= atoi(text.c_str() + ePos + 1);
         pv.floatTolerance = 0.5 * std::pow(10.0, -decimals);
         if (t == ValueType::Float) PutBytes<float>(pv, (float)d);
         else PutBytes<double>(pv, d);
