@@ -233,6 +233,35 @@ bool CppHook::Attach(const Process& proc, std::string& error)
     return true;
 }
 
+void CppHook::Release()
+{
+    if (m_thread.joinable()) m_thread.join();
+    m_busy = false;
+    if (m_block) UnmapViewOfFile(m_block);
+    if (m_mapping) CloseHandle(m_mapping);
+    if (m_process) CloseHandle(m_process);
+    m_block = nullptr;
+    m_mapping = nullptr;
+    m_process = nullptr;
+    m_pid = 0;
+}
+
+bool CppHook::LiveInGame(DWORD pid, uint32_t channel)
+{
+    wchar_t name[64];
+    MappingName(pid, channel, name, 64);
+    HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+    if (!h) return false;
+    bool live = false;
+    if (auto* b = (const cpphookipc::Block*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(cpphookipc::Block)))
+    {
+        live = b->magic == kMagic && b->version == kVersion && b->ready && b->loadGen > 0 && !b->stop;
+        UnmapViewOfFile(b);
+    }
+    CloseHandle(h);
+    return live;
+}
+
 void CppHook::Detach()
 {
     if (m_thread.joinable()) m_thread.join();
@@ -562,6 +591,12 @@ void CppHook::ApplyWorker(std::vector<Site> sites, std::string source)
         s.trampoline = sites[i].trampoline;
         s.skipTo = sites[i].skipTo;
         s.flags = sites[i].flags;
+        s.cave = sites[i].cave;
+        if (sites[i].original.size() <= sizeof(s.original))
+        {
+            s.originalLen = (uint8_t)sites[i].original.size();
+            memcpy(s.original, sites[i].original.data(), sites[i].original.size());
+        }
     }
     m_block->siteCount = n;
 

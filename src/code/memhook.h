@@ -48,6 +48,7 @@
 #include <cstring>
 #include <algorithm>
 #include <exception>
+#include <source_location>
 #include <vector>
 #include <initializer_list>
 #include <type_traits>
@@ -329,9 +330,11 @@ inline uint64_t Original(const char* hookExpr)
 //   if (Button("Teleport")) { ... }   // true the frame the user clicks it
 //   Text("Status: active");           // display-only label
 //   Separator();
-//   Header("Movement");               // collapsing header
+//   Header("Movement");               // a heading
 //
 // Values survive rebuilds (F5): the slot's data lives in shared memory, found by label each time.
+// The initial value goes in the first time a label is used (per game run); after that the value is
+// the user's, so calling these on every hit is fine.
 
 inline cpphookipc::GuiWidget* GuiSlot(const char* label, cpphookipc::GuiType type)
 {
@@ -362,12 +365,21 @@ inline cpphookipc::GuiWidget* GuiSlot(const char* label, cpphookipc::GuiType typ
     return w;
 }
 
+// True the first time a slot is used in this run of the game: that's when the script's initial value goes in.
+// From then on the value is the user's, whatever it is (0 included), and it survives rebuilds.
+inline bool GuiFirst(cpphookipc::GuiWidget* w)
+{
+    if (w->flags & cpphookipc::kGuiFlagInit) return false;
+    w->flags |= cpphookipc::kGuiFlagInit;
+    return true;
+}
+
 inline int& Checkbox(const char* label, bool initial = false)
 {
     static int fallback = 0;
     cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiCheckbox);
     if (!w) return fallback;
-    if (w->ival == 0 && initial) w->ival = 1;
+    if (GuiFirst(w)) w->ival = initial ? 1 : 0;
     return w->ival;
 }
 
@@ -378,7 +390,7 @@ inline int& SliderInt(const char* label, int mn, int mx, int initial = 0)
     if (!w) return fallback;
     w->imin = mn;
     w->imax = mx;
-    if (w->ival == 0 && initial) w->ival = initial;
+    if (GuiFirst(w)) w->ival = initial;
     if (w->ival < mn) w->ival = mn;
     if (w->ival > mx) w->ival = mx;
     return w->ival;
@@ -391,7 +403,7 @@ inline float& SliderFloat(const char* label, float mn, float mx, float initial =
     if (!w) return fallback;
     w->fmin = mn;
     w->fmax = mx;
-    if (w->fval == 0.0f && initial != 0.0f) w->fval = initial;
+    if (GuiFirst(w)) w->fval = initial;
     if (w->fval < mn) w->fval = mn;
     if (w->fval > mx) w->fval = mx;
     return w->fval;
@@ -412,11 +424,11 @@ inline void Text(const char* label)
     (void)w;
 }
 
-inline void Separator()
+// Named after where it is in your code, so calling it on every hit reuses the same slot.
+inline void Separator(std::source_location at = std::source_location::current())
 {
-    static int sepId = 0;
     char buf[32];
-    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "##sep%d", sepId++);
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "##sep@%u:%u", (unsigned)at.line(), (unsigned)at.column());
     GuiSlot(buf, cpphookipc::kGuiSeparator);
 }
 
@@ -430,7 +442,7 @@ inline int& InputInt(const char* label, int initial = 0)
     static int fallback = 0;
     cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiInputInt);
     if (!w) return fallback;
-    if (w->ival == 0 && initial) w->ival = initial;
+    if (GuiFirst(w)) w->ival = initial;
     return w->ival;
 }
 
@@ -439,26 +451,37 @@ inline float& InputFloat(const char* label, float initial = 0.0f)
     static float fallback = 0;
     cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiInputFloat);
     if (!w) return fallback;
-    if (w->fval == 0.0f && initial != 0.0f) w->fval = initial;
+    if (GuiFirst(w)) w->fval = initial;
     return w->fval;
 }
 
+// items: "Pistol\0Rifle\0Shotgun\0" - each item ends in \0, and the list ends in an extra \0 (a string
+// literal adds that last one itself).
 inline int& Combo(const char* label, const char* items, int initial = 0)
 {
     static int fallback = 0;
     cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiCombo);
     if (!w) return fallback;
-    if (items) strncpy_s(w->text, items, _TRUNCATE);
-    if (w->ival == 0 && initial) w->ival = initial;
+    if (items)
+    {
+        char list[sizeof(w->text)] = {};
+        for (size_t n = 0; n + 2 < sizeof(list) && (items[n] || items[n + 1]); n++) list[n] = items[n];
+        if (memcmp(w->text, list, sizeof(list))) memcpy(w->text, list, sizeof(list)); // always ends in \0\0
+    }
+    if (GuiFirst(w)) w->ival = initial;
     return w->ival;
 }
 
+// Returns the colour as float[3] (R, G, B from 0 to 1) that follows the user's edits.
 inline float* ColorEdit(const char* label, float r = 1, float g = 1, float b = 1)
 {
     static float fallback[3] = { 1, 1, 1 };
     cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiColorEdit);
     if (!w) return fallback;
-    if (w->fval == 0.0f && w->fval2 == 0.0f && w->fval3 == 0.0f) { w->fval = r; w->fval2 = g; w->fval3 = b; }
+    if (GuiFirst(w)) { w->fval = r; w->fval2 = g; w->fval3 = b; }
+    static_assert(offsetof(cpphookipc::GuiWidget, fval2) == offsetof(cpphookipc::GuiWidget, fval) + sizeof(float) &&
+                  offsetof(cpphookipc::GuiWidget, fval3) == offsetof(cpphookipc::GuiWidget, fval) + 2 * sizeof(float),
+                  "R, G, B must be next to each other");
     return &w->fval;
 }
 

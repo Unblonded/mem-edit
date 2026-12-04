@@ -19,7 +19,7 @@
 namespace cpphookipc
 {
 constexpr uint32_t kMagic = 0x4b48504a;   // 'JPHK'
-constexpr uint32_t kVersion = 7;
+constexpr uint32_t kVersion = 9;
 constexpr uint32_t kArgsMax = 4096;
 constexpr uint32_t kLogMax = 1u << 16;
 constexpr uint32_t kMaxSites = 16;         // HOOK()s per script
@@ -50,19 +50,22 @@ struct GuiWidget
 {
     char label[48];
     GuiType type;
-    uint8_t flags;      // reserved
+    uint8_t flags;      // kGuiFlag* below
     uint8_t _pad[2];
     int32_t ival;        // checkbox, slider int, input int, combo index
     int32_t imin, imax;  // int slider/input range
     float fval;          // slider float, input float, color R
+    float fval2, fval3;  // color G, B: right after R, so ColorEdit can hand out &fval as float[3]
     float fmin, fmax;    // float slider range
-    float fval2, fval3;  // color G, B
     volatile uint32_t clicks;    // button: host increments
     volatile uint32_t dllSeen;   // button: DLL's last-seen click count
     char text[128];      // text/header display, combo items
 };
 
 constexpr uint32_t kMaxGui = 48;
+
+// GuiWidget::flags
+constexpr uint8_t kGuiFlagInit = 1; // the script's initial value is in; from then on the value is the user's (even 0)
 
 // ---- Watch ------------------------------------------------------------------
 // One Watch() name and its latest value.
@@ -84,6 +87,10 @@ struct Site
     uint64_t skipTo;               // runs the stolen code AFTER the hooked instruction, then continues
     uint32_t flags;                // kSite* below
     uint32_t _pad;
+    // So a later x90 (after this one closed and left the script running) can take the hook over:
+    uint64_t cave;                 // host: the detour's code cave (its slot is at cave + 8)
+    uint8_t originalLen;           // host: how many bytes at `address` the detour's jump replaced
+    uint8_t original[31];          // host: those bytes, to put back when the hook is removed
 };
 
 // Site::flags
@@ -118,7 +125,7 @@ struct Block
     GuiWidget gui[kMaxGui];
 };
 
-// "Local\\x90_cpphook6_<pid>" for the C++ Hooks window (channel 0), "..._<pid>_<channel>" for each
+// "Local\\x90_cpphook9_<pid>" for the C++ Hooks window (channel 0), "..._<pid>_<channel>" for each
 // cheat-table script, so every script has its own block and DLL. Both sides derive the same name.
 // The layout version is in the name, so a target still holding an older block never gets mixed up.
 // No CRT calls: the injected DLL also uses this before its C runtime is up.
@@ -133,7 +140,7 @@ inline void MappingName(uint32_t pid, uint32_t channel, wchar_t* out, size_t cou
         do { d[k++] = (wchar_t)(L'0' + v % 10); v /= 10; } while (v && k < 10);
         while (k) put(d[--k]);
     };
-    for (const wchar_t* p = L"Local\\x90_cpphook7_"; *p; p++) put(*p);
+    for (const wchar_t* p = L"Local\\x90_cpphook9_"; *p; p++) put(*p);
     num(pid);
     if (channel) { put(L'_'); num(channel); }
     out[n] = 0;

@@ -326,6 +326,7 @@ void App::TableDeactivateAll(bool processAlive)
         if (processAlive && e.kind == CtKind::Cpp)
             for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
         e.hookEntries.clear();
+        if (e.cpp) e.cpp->Detach(); // stops its DLL (dropping it alone would leave the script running)
         e.cpp.reset();
         e.builtSource.clear();
         e.asmState = AsmState{}; // allocations belonged to that process
@@ -1375,6 +1376,7 @@ void App::TableDeleteEntry(int id)
         {
             if (c.active && c.cpp && c.cpp->Loaded()) c.cpp->StartRun("@x90:disable", err);
             for (uint64_t h : c.hookEntries) m_detours.Remove(m_proc, h);
+            if (c.cpp) c.cpp->Detach();
         }
         m_tableMulti.erase(c.id);
         if (m_tableSel == c.id) m_tableSel = 0;

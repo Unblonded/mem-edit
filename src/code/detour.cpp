@@ -750,3 +750,10 @@ void DetourManager::RestoreAll(const Process& proc)
 }
 
 void DetourManager::Clear() { m_detours.clear(); }
+
+bool DetourManager::Adopt(const Detour& d)
+{
+    if (Find(d.entry)) return false;
+    m_detours.push_back(d);
+    return true;
+}

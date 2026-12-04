@@ -435,6 +435,7 @@ void App::Attach(DWORD pid)
     if (!mods.empty()) m_hex.GoTo(mods.front().base, false);
     m_regionsRefreshed = -100;
     TableAutoLoad();
+    CppReconnect(); // scripts and the in-game menu an earlier x90 left running in this game
 }
 
 void App::Detach()
@@ -762,7 +763,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // FPS overlay
         I("OverlayShow", m_ovlShow, 0, 0x1FF), I("OverlayCorner", m_ovlCorner, 0, 3),
         I("OverlaySize", m_ovlScalePct, 50, 300), I("OverlayBackground", m_ovlOpacity, 0, 255),
-        B("OverlayOnlyFocused", m_ovlOnlyFocused),
+        B("OverlayOnlyFocused", m_ovlOnlyFocused), I("OverlayMenuKey", m_ovlMenuKey, 1, 254),
         I("TablePanelHeight", m_tablePanelH, 0, 4000),
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
@@ -1776,6 +1777,7 @@ void App::Frame()
     if (m_showStructs) DrawStructures();
     if (m_showGraph) DrawGraph();
     if (m_showSpeed) DrawSpeedhack();
+    TickOverlay();
     if (m_showOverlay) DrawOverlay();
     if (m_showUnity) DrawUnity();
     if (m_showStrings) DrawStrings();
@@ -4733,9 +4735,85 @@ bool App::CppPrepareSites(const std::string& source, const char* kind, std::vect
             if (!mine) owned.push_back(a);
             det = m_detours.Find(a);
         }
-        sites.push_back({ d.expr, a, det->trampoline, det->skipTo, SkipMovesStack(det->original) ? cpphookipc::kSiteSkipMovesStack : 0u });
+        sites.push_back({ d.expr, a, det->trampoline, det->skipTo,
+                          SkipMovesStack(det->original) ? cpphookipc::kSiteSkipMovesStack : 0u, det->cave, det->original });
     }
     return true;
+}
+
+// A script an earlier x90 left running (it was closed, not detached): its HOOKs' detours become ours, so
+// F5 reuses them instead of hooking the same instructions twice, and Detach / switching off removes them.
+// Only hooks whose jump is still in place are taken over.
+void App::CppAdopt(CppHook& h, std::vector<uint64_t>& owned, std::vector<CppHook::Site>* applied)
+{
+    const cpphookipc::Block* b = h.SharedBlock();
+    if (!b) return;
+    const uint32_t n = std::min<uint32_t>((uint32_t)b->siteCount, cpphookipc::kMaxSites);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const cpphookipc::Site& s = b->sites[i];
+        if (!s.address || !s.cave || !s.originalLen || s.originalLen > sizeof(s.original)) continue;
+        if (m_detours.Find(s.address)) continue;
+        std::vector<uint8_t> now(s.originalLen);
+        if (!m_proc.ReadExact(s.address, now.data(), now.size())) continue;
+        uint64_t to = 0;
+        if (now.size() >= 5 && now[0] == 0xE9)
+        {
+            int32_t rel;
+            memcpy(&rel, &now[1], 4);
+            to = s.address + 5 + (int64_t)rel;
+        }
+        else if (now.size() >= 14 && now[0] == 0xFF && now[1] == 0x25 && !now[2] && !now[3] && !now[4] && !now[5])
+            memcpy(&to, &now[6], 8);
+        if (to != s.cave) continue; // not our jump any more
+        uint64_t slot = 0;
+        m_proc.ReadPointer(s.cave + 8, slot);
+        Detour d;
+        d.entry = s.address;
+        d.original.assign(s.original, s.original + s.originalLen);
+        d.hook = now;
+        d.target = slot;
+        d.cave = s.cave;
+        d.stolenLen = s.originalLen;
+        d.kind = "C++ hook";
+        d.slotHook = true;
+        d.trampoline = s.trampoline;
+        d.skipTo = s.skipTo;
+        d.location = m_proc.Symbolize(s.address);
+        if (!m_detours.Adopt(d)) continue;
+        if (std::find(owned.begin(), owned.end(), s.address) == owned.end()) owned.push_back(s.address);
+        const std::string expr(s.expr, strnlen(s.expr, sizeof(s.expr)));
+        if (CppIsAobHook(expr)) m_cppAob[expr] = { m_proc.Pid(), s.address, {} }; // its bytes are our jump now
+        if (applied) applied->push_back({ expr, s.address, s.trampoline, s.skipTo, s.flags, s.cave, d.original });
+    }
+}
+
+void App::CppReconnect()
+{
+    if (!m_proc.IsOpen() || !m_proc.Is64()) return;
+    CppEnsureTabs();
+    const DWORD pid = m_proc.Pid();
+    std::string err;
+    int scripts = 0;
+    for (int i = 0; i < (int)m_cppTabs.size(); i++)
+        CppWithTab(i, [&] {
+            if (!CppHook::LiveInGame(pid, m_cpp->Channel()) || !m_cpp->Attach(m_proc, err)) return;
+            m_cppAppliedSites.clear();
+            CppAdopt(*m_cpp, m_cppHooked, &m_cppAppliedSites);
+            scripts++;
+        });
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.kind != CtKind::Cpp || !CppHook::LiveInGame(pid, (uint32_t)e.id)) return;
+        if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
+        if (!e.cpp->Attach(m_proc, err)) return;
+        CppAdopt(*e.cpp, e.hookEntries, nullptr);
+        // On unless its last command was to switch off.
+        e.active = strncmp(e.cpp->SharedBlock()->args, "@x90:disable", 12) != 0;
+        e.builtSource.clear(); // switching it on again rebuilds
+        scripts++;
+    });
+    if (scripts) Log("Reconnected to " + std::to_string(scripts) + " C++ script(s) still running in the game");
+    if (OverlayHost::Running(pid)) StartOverlayAgent(); // logs that it reconnected
 }
 
 namespace
@@ -4790,6 +4868,20 @@ void App::CppWithTab(int i, const std::function<void()>& fn)
     m_cppCur = was;
 }
 
+// A tab's DLL channel comes from its file name, so the same tab finds its script again after x90
+// restarts (CppReconnect): hooks.cpp is 0, hooks-N.cpp is 0x40000000 + N.
+uint32_t App::CppTabChannel(const CppTab& t)
+{
+    const char* f = t.file.c_str();
+    if (_stricmp(f, "hooks.cpp") == 0) return 0;
+    unsigned n = 0;
+    char tail[8] = "";
+    if (sscanf_s(f, "hooks-%u%7s", &n, tail, (unsigned)sizeof(tail)) == 2 && _stricmp(tail, ".cpp") == 0 && n > 0 &&
+        n < 0x0FFFFFFF)
+        return 0x40000000u + n;
+    return m_cppNextChannel++;
+}
+
 void App::CppEnsureTabs()
 {
     if (m_cppTabs.empty())
@@ -4802,8 +4894,15 @@ void App::CppEnsureTabs()
     }
     if (m_cppActive < 0 || m_cppActive >= (int)m_cppTabs.size()) m_cppActive = m_cppCur = 0;
     // The m_cpp* members hold the active tab; every other tab owns its hook (its own DLL channel).
+    if (!m_cppChannelsSet)
+    {
+        // First time: the hook x90 started with goes to whichever tab is active, so give it that tab's channel.
+        m_cppChannelsSet = true;
+        const uint32_t ch = CppTabChannel(m_cppTabs[m_cppActive]);
+        if (m_cpp->Channel() != ch && !m_cpp->Attached()) m_cpp = std::make_unique<CppHook>(ch);
+    }
     for (int i = 0; i < (int)m_cppTabs.size(); i++)
-        if (i != m_cppActive && !m_cppTabs[i].hook) m_cppTabs[i].hook = std::make_unique<CppHook>(m_cppNextChannel++);
+        if (i != m_cppActive && !m_cppTabs[i].hook) m_cppTabs[i].hook = std::make_unique<CppHook>(CppTabChannel(m_cppTabs[i]));
 }
 
 void App::CppSwitchTab(int i)
@@ -4833,7 +4932,7 @@ int App::CppNewTab(const std::string& name)
     t.name = name;
     t.file = file;
     t.uid = m_cppNextUid++;
-    t.hook = std::make_unique<CppHook>(m_cppNextChannel++);
+    t.hook = std::make_unique<CppHook>(CppTabChannel(t));
     m_cppTabs.push_back(std::move(t));
     const int i = (int)m_cppTabs.size() - 1;
     CppSwitchTab(i);
@@ -5475,119 +5574,6 @@ void App::DrawCppWatches(const CppHook& hook)
         ImGui::PopID();
     }
     ImGui::EndTable();
-}
-
-// -------------------------------------------------------------------------------------
-// Script GUI: renders the widgets that C++ scripts declare through memhook.h's Checkbox(),
-// SliderInt(), Button(), etc. Each active CppHook's shared block is scanned for widgets.
-// -------------------------------------------------------------------------------------
-void App::DrawScriptGui()
-{
-    if (!Glass::BeginPanel(kWinScriptGui, &m_showScriptGui, ImVec2(Px(380), Px(500)))) return;
-
-    // Collect all active CppHook blocks: the C++ Hooks window's tabs + cheat table Cpp entries.
-    struct Source { const char* name; cpphookipc::Block* blk; };
-    std::vector<Source> sources;
-    for (int t = 0; t < (int)m_cppTabs.size(); t++)
-    {
-        CppHook* h = (t == m_cppCur) ? m_cpp.get() : m_cppTabs[t].hook.get();
-        if (h && h->Loaded())
-        {
-            cpphookipc::Block* b = h->SharedBlock();
-            if (b && b->guiCount > 0)
-                sources.push_back({ m_cppTabs[t].name.empty() ? "C++ Hooks" : m_cppTabs[t].name.c_str(), b });
-        }
-    }
-    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
-        if (e.kind == CtKind::Cpp && e.cpp && e.cpp->Loaded())
-        {
-            cpphookipc::Block* b = e.cpp->SharedBlock();
-            if (b && b->guiCount > 0)
-                sources.push_back({ e.name.c_str(), b });
-        }
-    });
-
-    if (sources.empty())
-    {
-        ImGui::TextDisabled("No script has declared any GUI widgets yet.");
-        ImGui::Spacing();
-        ImGui::TextWrapped("Use Checkbox(), SliderInt(), SliderFloat(), Button(), Combo(), etc. in a C++ script "
-                           "to add controls here. They appear as soon as the script is compiled and loaded.");
-        ImGui::End();
-        return;
-    }
-
-    for (size_t si = 0; si < sources.size(); si++)
-    {
-        cpphookipc::Block* blk = sources[si].blk;
-        const uint32_t count = std::min((uint32_t)blk->guiCount, cpphookipc::kMaxGui);
-        if (!count) continue;
-
-        if (sources.size() > 1)
-        {
-            if (si > 0) ImGui::Spacing();
-            ImGui::SeparatorText(sources[si].name);
-        }
-
-        for (uint32_t i = 0; i < count; i++)
-        {
-            cpphookipc::GuiWidget& w = blk->gui[i];
-            ImGui::PushID((int)(si * cpphookipc::kMaxGui + i));
-
-            switch (w.type)
-            {
-            case cpphookipc::kGuiCheckbox:
-            {
-                bool v = w.ival != 0;
-                if (ImGui::Checkbox(w.label, &v)) w.ival = v ? 1 : 0;
-                break;
-            }
-            case cpphookipc::kGuiSliderInt:
-                ImGui::SliderInt(w.label, &w.ival, w.imin, w.imax);
-                break;
-            case cpphookipc::kGuiSliderFloat:
-                ImGui::SliderFloat(w.label, &w.fval, w.fmin, w.fmax, "%.3f");
-                break;
-            case cpphookipc::kGuiButton:
-                if (ImGui::Button(w.label)) w.clicks++;
-                break;
-            case cpphookipc::kGuiText:
-                ImGui::TextUnformatted(w.label);
-                break;
-            case cpphookipc::kGuiSeparator:
-                ImGui::Separator();
-                break;
-            case cpphookipc::kGuiInputInt:
-                ImGui::InputInt(w.label, &w.ival);
-                break;
-            case cpphookipc::kGuiInputFloat:
-                ImGui::InputFloat(w.label, &w.fval, 0.0f, 0.0f, "%.3f");
-                break;
-            case cpphookipc::kGuiCombo:
-            {
-                // items are null-separated in w.text, double-null terminated
-                // ImGui::Combo accepts this format directly
-                ImGui::Combo(w.label, &w.ival, w.text);
-                break;
-            }
-            case cpphookipc::kGuiColorEdit:
-            {
-                float col[3] = { w.fval, w.fval2, w.fval3 };
-                if (ImGui::ColorEdit3(w.label, col)) { w.fval = col[0]; w.fval2 = col[1]; w.fval3 = col[2]; }
-                break;
-            }
-            case cpphookipc::kGuiHeader:
-                ImGui::SeparatorText(w.label);
-                break;
-            default:
-                break;
-            }
-
-            ImGui::PopID();
-        }
-    }
-
-    ImGui::End();
 }
 
 int App::RecommendCaveBytes() const

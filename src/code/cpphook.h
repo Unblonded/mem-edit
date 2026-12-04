@@ -24,11 +24,19 @@ public:
     static bool ParseHooks(const std::string& source, std::vector<HookDecl>& out, std::string& error);
 
     // A hooked address handed to a build: the detour's code-cave entry points for that HOOK.
-    struct Site { std::string expr; uint64_t address = 0, trampoline = 0, skipTo = 0; uint32_t flags = 0; };
+    struct Site
+    {
+        std::string expr;
+        uint64_t address = 0, trampoline = 0, skipTo = 0;
+        uint32_t flags = 0;
+        uint64_t cave = 0;             // the detour's cave, and the bytes its jump replaced: published in the
+        std::vector<uint8_t> original; // shared block so a later x90 can take the hook over
+    };
 
     // Channel 0 is the C++ Hooks window; each cheat-table script uses its own (see MappingName).
     explicit CppHook(uint32_t channel = 0) : m_channel(channel) {}
-    ~CppHook() { Detach(); }
+    // x90 closing: let go of the game but leave the script running in it (see Release).
+    ~CppHook() { Release(); }
     uint32_t Channel() const { return m_channel; }
 
     bool Available(std::string& whyNot) const; // is a C++ compiler (cl.exe via vswhere) reachable? Never blocks.
@@ -39,7 +47,10 @@ public:
 
     // Opens the target and creates the shared block. Safe to call repeatedly for the same pid.
     bool Attach(const Process& proc, std::string& error);
-    void Detach();
+    void Detach();  // stops the script's command loop (its HOOKs are removed by the caller) and lets go
+    void Release(); // lets go but leaves the script running in the game, for a later x90 to pick up
+    // Is a script from an earlier x90 still loaded in `pid` on this channel (block ready, a build loaded)?
+    static bool LiveInGame(DWORD pid, uint32_t channel);
     bool Attached() const { return m_block != nullptr; }
     DWORD Pid() const { return m_pid; }
 

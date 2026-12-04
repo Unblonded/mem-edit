@@ -295,7 +295,11 @@ private:
     int m_cppActive = 0;                   // tab shown in the window
     int m_cppCur = 0;                      // tab whose state is in the m_cpp* members right now
     uint32_t m_cppNextUid = 1;
-    uint32_t m_cppNextChannel = 0x40000001; // hook channels for tabs after the first (0)
+    uint32_t m_cppNextChannel = 0x50000001; // channels for tabs whose file isn't hooks[-N].cpp (see CppTabChannel)
+    bool m_cppChannelsSet = false;
+    uint32_t CppTabChannel(const CppTab& t);
+    void CppAdopt(CppHook& h, std::vector<uint64_t>& owned, std::vector<CppHook::Site>* applied);
+    void CppReconnect(); // on attach: take over scripts (and the overlay) an earlier x90 left running
     int m_cppSelectTab = -2;               // select this tab in the tab bar next frame (-2: the active one)
     int m_cppCloseTab = -1;                // tab waiting for "close?" confirmation
     int m_cppRenameTab = -1;               // tab being renamed
@@ -316,7 +320,11 @@ private:
     void DrawCppOutputWindow();
     bool m_showCppHook = false;
     bool m_showScriptGui = false;
-    void DrawScriptGui();
+    void DrawScriptGui();                  // overlayview.cpp
+    // Every loaded C++ script (C++ Hooks tabs, cheat-table scripts) with its shared block, for the Script
+    // GUI window and the in-game menu.
+    struct ScriptSource { std::string name; uint32_t channel = 0; cpphookipc::Block* blk = nullptr; };
+    std::vector<ScriptSource> ScriptSources();
     char m_cppEntry[256] = "";            // address/expression for Insert HOOK
     std::vector<uint64_t> m_cppHooked;     // detours this window installed (one per HOOK it has applied)
     std::vector<CppHook::Site> m_cppAppliedSites; // the HOOKs of the build that is running
@@ -460,6 +468,12 @@ private:
     int m_ovlOpacity = 170;                        // background, 0..255
     bool m_ovlOnlyFocused = true;
     bool m_ovlHidden = false;                      // this session only
+    // The agent serves two things; it stays in the game while either is wanted (this session).
+    bool m_ovlStats = false;                       // the FPS panel
+    bool m_ovlMenu = false;                        // the in-game Script GUI menu
+    int m_ovlMenuKey = 0x2D;                       // VK_INSERT: shows / hides the menu in the game
+    void TickOverlay();                            // every frame: follow the agent, push settings
+    bool StartOverlayAgent();                      // inject (or reconnect); logs why not
 
     // Unity classes (unityview.cpp)
     void DrawUnity();

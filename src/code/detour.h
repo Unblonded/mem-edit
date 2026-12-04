@@ -78,6 +78,9 @@ public:
     void Remove(const Process& proc, uint64_t entry);  // restores original, frees the cave
     void RestoreAll(const Process& proc);
     void Clear();                                       // forget all (does not free - process gone)
+    // Takes over a detour another x90 session installed (it left the script running when it closed):
+    // from now on it's removed, retargeted and restored like one of ours. False if the address is taken.
+    bool Adopt(const Detour& d);
 
     const Detour* Find(uint64_t entry) const;
     // The detour whose cave's free region contains `addr` (where you'd write your own code),

@@ -175,6 +175,7 @@
     <ClInclude Include="src\code\unity_ipc.h" />
     <ClInclude Include="src\code\overlay.h" />
     <ClInclude Include="src\code\overlay_ipc.h" />
+    <ClInclude Include="src\code\scriptgui_draw.h" />
     <ClInclude Include="src\code\unitydump.h" />
     <ClInclude Include="src\code\embedded.h" />
     <ClInclude Include="src\code\speedhack.h" />
