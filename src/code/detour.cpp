@@ -847,6 +847,30 @@ void DetourManager::Remove(const Process& proc, uint64_t entry)
             // only while none of them is executing the patched bytes or the cave: a thread on the
             // 2nd stolen instruction would run jump bytes mid-instruction, one in a freed cave faults.
             const uint64_t caveEnd = it->cave + std::max<size_t>(it->caveSize, 1);
+            if (it->slotHook && it->cave)
+            {
+                // A C++ hook's cave is never freed. The script's hook body runs outside the cave (in the
+                // script DLL, where no IP check can see it) and may still jump to the trampoline or
+                // skipTo, or call Original(), after this returns; a thread may also be parked in the
+                // dispatch. So point the slot at the trampoline (the dispatch becomes a passthrough),
+                // put the original bytes back, and leave the cave allocated: its trampoline replays the
+                // stolen instructions and jumps back to entry + stolen, which is correct original code
+                // again. Costs one small allocation per removed hook, in exchange for no crash.
+                const uint64_t tramp = it->trampoline ? it->trampoline : it->cave + 16;
+                proc.Write(it->cave + 8, &tramp, 8);
+                for (int attempt = 0; attempt < 20; attempt++)
+                {
+                    if (attempt) Sleep(1);
+                    SuspendedThreads st(proc.Pid(), proc.Is64());
+                    // Only the patched entry bytes matter now: a thread mid-way through them would run
+                    // the tail of the jump instruction. Threads in the cave are fine, it stays.
+                    if (st.AnyIn(entry + 1, entry + it->original.size(), 0, 0) && attempt < 19) continue;
+                    proc.Write(entry, it->original.data(), it->original.size());
+                    break;
+                }
+                m_detours.erase(it);
+                return;
+            }
             bool restored = false, idle = false;
             for (int attempt = 0; attempt < 20 && !idle; attempt++)
             {

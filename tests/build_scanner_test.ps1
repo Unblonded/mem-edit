@@ -1,0 +1,30 @@
+# Builds and runs the value scanner edge-case test (it scans its own memory).
+#
+#   .\tests\build_scanner_test.ps1          # build + run
+#   .\tests\build_scanner_test.ps1 -NoRun   # build only
+#
+# Output goes to obj\tests\scanner_test.exe.
+param([switch]$NoRun)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$out = Join-Path $root 'obj\tests'
+New-Item -ItemType Directory -Force $out | Out-Null
+
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = & $vswhere -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+if (-not (Test-Path $vcvars)) { throw 'vcvarsall.bat not found' }
+
+$common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX'
+$src = @('tests\scanner_test.cpp', 'src\scan\scanner.cpp', 'src\core\target.cpp', 'src\core\values.cpp') |
+    ForEach-Object { "`"$(Join-Path $root $_)`"" }
+$bat = Join-Path $out 'build_scanner_x64.bat'
+"@call `"$vcvars`" x64 >nul`r`ncd /d `"$out`" && cl $common /I`"$root\src`" $($src -join ' ') /Fe:scanner_test.exe /link user32.lib advapi32.lib`r`n" |
+    Set-Content -Encoding ascii $bat
+& cmd.exe /c $bat
+if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+
+if (-not $NoRun) {
+    & (Join-Path $out 'scanner_test.exe')
+    exit $LASTEXITCODE
+}

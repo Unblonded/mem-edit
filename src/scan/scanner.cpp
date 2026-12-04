@@ -113,6 +113,33 @@ inline bool MatchNum(const Ctx& c, T cur, T prev)
     }
 }
 
+// Lower-case mapping for every UTF-16 code unit (invariant locale), built once. Per-byte tolower on
+// UTF-16 is wrong both ways: it never folds non-ASCII (É/é) and it folds the low byte of an unrelated
+// unit (U+0141 'Ł' is 41 01, so it matched U+0161 'š', 61 01).
+const wchar_t* Utf16Lower()
+{
+    static const std::vector<wchar_t> table = [] {
+        std::vector<wchar_t> t(0x10000);
+        for (size_t i = 0; i < t.size(); i++) t[i] = (wchar_t)i;
+        // Surrogates are left alone: halves of a pair have no case of their own.
+        std::vector<wchar_t> src(t.begin(), t.end());
+        for (size_t i = 0xD800; i < 0xE000; i++) src[i] = L' ';
+        std::vector<wchar_t> dst(src.size());
+        if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, src.data(), (int)src.size(), dst.data(),
+                          (int)dst.size(), nullptr, nullptr, 0) == (int)dst.size())
+        {
+            for (size_t i = 0; i < t.size(); i++)
+                if (i < 0xD800 || i >= 0xE000) t[i] = dst[i];
+        }
+        else
+        {
+            for (size_t i = 'A'; i <= 'Z'; i++) t[i] = (wchar_t)(i + 32);
+        }
+        return t;
+    }();
+    return table.data();
+}
+
 inline bool PatternAt(const Ctx& c, const uint8_t* p)
 {
     const auto& v = c.v1;
@@ -121,6 +148,26 @@ inline bool PatternAt(const Ctx& c, const uint8_t* p)
     {
         for (size_t i = 0; i < n; i++)
             if (v.mask[i] && p[i] != v.bytes[i]) return false;
+    }
+    else if (c.type == ValueType::WString)
+    {
+        const wchar_t* lower = Utf16Lower();
+        size_t i = 0;
+        for (; i + 1 < n; i += 2)
+        {
+            if (v.mask[i] && v.mask[i + 1])
+            {
+                const wchar_t a = (wchar_t)(p[i] | (p[i + 1] << 8));
+                const wchar_t b = (wchar_t)(v.bytes[i] | (v.bytes[i + 1] << 8));
+                if (lower[a] != lower[b]) return false;
+            }
+            else
+            {
+                if (v.mask[i] && p[i] != v.bytes[i]) return false;
+                if (v.mask[i + 1] && p[i + 1] != v.bytes[i + 1]) return false;
+            }
+        }
+        if (i < n && v.mask[i] && p[i] != v.bytes[i]) return false;
     }
     else
     {
@@ -313,8 +360,32 @@ bool BuildCtx(const ScanOptions& o, Ctx& c, std::string& err)
         c.tol = c.v1.floatTolerance;
         if (c.cmp == ScanCompare::Between)
         {
-            double x = NumericAsDouble(o.type, c.a), y = NumericAsDouble(o.type, c.b);
-            if (x > y) std::swap(c.a, c.b);
+            // Ordered in the value's own type: through double, 64-bit values past 2^53 round, so
+            // 18446744073709551615 and ...614 compared equal and a reversed range stayed reversed.
+            auto greater = [&]() -> bool {
+                auto cmp = [&](auto tag) {
+                    using T = decltype(tag);
+                    T x, y;
+                    memcpy(&x, c.a, sizeof(T));
+                    memcpy(&y, c.b, sizeof(T));
+                    return x > y;
+                };
+                switch (o.type)
+                {
+                case ValueType::Int8: return cmp(int8_t{});
+                case ValueType::UInt8: return cmp(uint8_t{});
+                case ValueType::Int16: return cmp(int16_t{});
+                case ValueType::UInt16: return cmp(uint16_t{});
+                case ValueType::Int32: return cmp(int32_t{});
+                case ValueType::UInt32: return cmp(uint32_t{});
+                case ValueType::Int64: return cmp(int64_t{});
+                case ValueType::UInt64: return cmp(uint64_t{});
+                case ValueType::Float: return cmp(float{});
+                case ValueType::Double: return cmp(double{});
+                default: return false;
+                }
+            };
+            if (greater()) std::swap(c.a, c.b);
         }
     }
     else
@@ -665,8 +736,11 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
     const size_t vs = c.vsize;
     const size_t overlap = vs > 0 ? vs - 1 : 0;
 
-    std::vector<WorkItem> items;
-    uint64_t total = 0;
+    // Adjacent regions that both qualify are scanned as one range, so a value that starts in the last
+    // bytes of one region and ends in the next (same allocation, a protection change mid-way, or two
+    // allocations back to back) is still found.
+    struct Range { uint64_t b, e; };
+    std::vector<Range> ranges;
     for (const auto& r : proc->QueryRegions(true))
     {
         if (!IsReadable(r.protect)) continue;
@@ -675,15 +749,29 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
         if (r.type == MEM_IMAGE && !o.includeImage) continue;
         if (r.type == MEM_PRIVATE && !o.includePrivate) continue;
         if (r.type == MEM_MAPPED && !o.includeMapped) continue;
-        uint64_t b = std::max(r.base, o.startAddress);
-        // Candidates are aligned relative to the chunk base: keep that on the step (a typed Start of
-        // ...1002 would otherwise test ...1002, ...1006 and miss every 4-aligned value).
-        if (c.step > 1) b = (b + c.step - 1) / c.step * c.step;
-        uint64_t e = std::min(r.base + r.size, o.endAddress);
+        const uint64_t b = std::max(r.base, o.startAddress), e = std::min(r.base + r.size, o.endAddress);
         if (b >= e) continue;
-        for (uint64_t x = b; x < e; x += kChunk)
+        if (!ranges.empty() && ranges.back().e == b) ranges.back().e = e;
+        else ranges.push_back({ b, e });
+    }
+
+    // Candidates are aligned relative to the chunk base, so every chunk base must be aligned and every
+    // chunk a whole number of steps long: 1 MB is not a multiple of 3 or 12, and with a non-power-of-two
+    // alignment every chunk after the first was tested at misaligned addresses.
+    const uint64_t chunkLen = c.step > 1 ? std::max<uint64_t>(c.step, kChunk / c.step * c.step) : kChunk;
+    std::vector<WorkItem> items;
+    uint64_t total = 0;
+    for (const Range& rg : ranges)
+    {
+        // Keep the step on absolute addresses (a typed Start of ...1002 would otherwise test ...1002,
+        // ...1006 and miss every 4-aligned value).
+        uint64_t b = rg.b;
+        if (c.step > 1) b = (b + c.step - 1) / c.step * c.step;
+        const uint64_t e = rg.e;
+        if (b >= e) continue;
+        for (uint64_t x = b; x < e; x += chunkLen)
         {
-            uint32_t span = (uint32_t)std::min<uint64_t>(kChunk, e - x);
+            uint32_t span = (uint32_t)std::min<uint64_t>(chunkLen, e - x);
             uint32_t memLen = (uint32_t)std::min<uint64_t>(span + overlap, e - x);
             items.push_back({ x, span, memLen });
             total += span;
