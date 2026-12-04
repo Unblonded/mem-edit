@@ -687,6 +687,8 @@ void App::RegisterSettings()
         else if (strncmp(line, "CppLibs=", 8) == 0) app->m_cppLibs = line + 8;
         else if (strncmp(line, "PtrMaxOffset=", 13) == 0)
             snprintf(app->m_ptrMaxOffset, sizeof(app->m_ptrMaxOffset), "%s", line + 13);
+        else if (strncmp(line, "PtrEndOffsets=", 14) == 0)
+            snprintf(app->m_ptrEnds, sizeof(app->m_ptrEnds), "%s", line + 14);
         else if (const char* eq = strchr(line, '='))
         {
             const std::string key(line, eq - line);
@@ -718,6 +720,7 @@ void App::RegisterSettings()
         out->appendf("KeepUndo=%d\n", app->m_scanner.KeepUndo() ? 1 : 0);
         out->appendf("TempFile=%d\n", app->m_scanner.UseTempFile() ? 1 : 0);
         out->appendf("PtrMaxOffset=%s\n", app->m_ptrMaxOffset);
+        out->appendf("PtrEndOffsets=%s\n", app->m_ptrEnds);
         if (!app->m_lastProcName.empty()) out->appendf("LastProcess=%s\n", app->m_lastProcName.c_str());
         for (const auto& [game, path] : app->m_gameTables) out->appendf("GameTable=%s|%s\n", game.c_str(), path.c_str());
         for (const auto& t : app->m_cppTabs) out->appendf("CppTab=%s|%s\n", t.name.c_str(), t.file.c_str());
@@ -757,7 +760,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // Debugger, pointer scan, AOB scan, signatures
         I("Debugger", m_debuggerMode, 0, 1),
         I("PtrMaxDepth", m_ptrMaxDepth, 1, 16), B("PtrAllowNegative", m_ptrAllowNeg),
-        B("PtrLastOffsetKnown", m_ptrUseLastOff), I("PtrMaxResults", m_ptrMaxResults, 1, 10000000),
+        B("PtrEndsWith", m_ptrUseEnds), I("PtrMaxResults", m_ptrMaxResults, 1, 10000000),
         B("PtrThreadStacks", m_ptrThreadStacks), I("PtrStackThreads", m_ptrStackThreads, 1, 64),
         I("PtrStackSize", m_ptrStackSize, 0x10, 0x100000), B("PtrStopAtStatic", m_ptrStopAtStatic),
         B("PtrSkipCode", m_ptrSkipCode), B("PtrIncludeMapped", m_ptrIncludeMapped), B("PtrPause", m_ptrPause),
@@ -790,6 +793,7 @@ uint64_t App::SettingsHash()
     mix(m_scanner.KeepUndo());
     mix(m_scanner.UseTempFile());
     for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
+    for (const char* c = m_ptrEnds; *c; c++) mix((uint8_t)*c);
     for (char c : m_lastProcName) mix((uint8_t)c);
     for (const auto& [game, path] : m_gameTables)
     {
@@ -1010,6 +1014,14 @@ void App::DrawSettings()
         ImGui::SetNextItemWidth(fieldW);
         ImGui::InputText("Max offset (hex)", m_ptrMaxOffset, sizeof(m_ptrMaxOffset), ImGuiInputTextFlags_CharsHexadecimal);
         ImGui::Checkbox("Allow negative offsets", &m_ptrAllowNeg);
+        ImGui::Checkbox("Paths end with", &m_ptrUseEnds);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!m_ptrUseEnds);
+        ImGui::SetNextItemWidth(fieldW);
+        ImGui::InputTextWithHint("##ptrendsset", "8, ?, 18", m_ptrEnds, sizeof(m_ptrEnds));
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Hex offsets in path order, the last one last; ? = any offset at that level. Only paths\n"
+                              "ending with them are searched, and Keep still-valid drops the others.");
         ImGui::SetNextItemWidth(fieldW);
         if (ImGui::InputInt("Max results", &m_ptrMaxResults, 1000, 10000)) m_ptrMaxResults = ImClamp(m_ptrMaxResults, 1, 10000000);
         ImGui::SetItemTooltip("Paths kept, shortest first. The total found is still counted.");
@@ -5985,10 +5997,13 @@ void App::OpenPointerScan(uint64_t target, const int64_t* knownLastOffset)
     m_showPtrScan = true;
     snprintf(m_ptrTarget, sizeof(m_ptrTarget), "%llX", (unsigned long long)target);
     m_ptrOpts.target = target;
-    m_ptrUseLastOff = knownLastOffset != nullptr;
     if (knownLastOffset)
-        snprintf(m_ptrLastOff, sizeof(m_ptrLastOff), "%s%llX", *knownLastOffset < 0 ? "-" : "",
-                 (unsigned long long)(*knownLastOffset < 0 ? -*knownLastOffset : *knownLastOffset));
+    {
+        // Only the last offset is known from the instruction; the levels above it are open.
+        m_ptrUseEnds = true;
+        snprintf(m_ptrEnds, sizeof(m_ptrEnds), "%s", FormatEndOffsets(EndOffsets{ *knownLastOffset }).c_str());
+    }
+    else m_ptrUseEnds = false;
     ImGui::SetWindowFocus(kWinPtrScan);
 }
 
@@ -6017,8 +6032,9 @@ static std::string PtrCount(double n)
 std::string App::PointerScanSummary() const
 {
     const PointerScanStats& st = m_ptrScan.Stats();
-    std::string s = PtrCount((double)m_ptrScan.Results().size()) + " paths";
+    std::string s = PtrCount((double)m_ptrScan.Results().size()) + (m_ptrScan.Results().size() == 1 ? " path" : " paths");
     if (st.truncatedResults) s += " (the first of about " + PtrCount(st.totalPaths) + ")";
+    if (!m_ptrScan.Ends().empty()) s += " ending ..." + FormatEndOffsets(m_ptrScan.Ends());
     s += ", " + std::to_string(st.depthReached) + " levels, " + PtrCount((double)st.mapSize) + " pointers, " +
          std::to_string((int)m_ptrScan.LastDurationMs()) + " ms";
     if (st.droppedLive) s += "; " + PtrCount((double)st.droppedLive) + " changed while scanning and were dropped";
@@ -6029,6 +6045,15 @@ std::string App::PointerScanSummary() const
 void App::PointerRescan()
 {
     std::string err;
+    // With "ends with" ticked, a rescan also narrows the list to that ending (e.g. paths loaded from a
+    // file, or a scan made before the ending was known).
+    EndOffsets ends;
+    if (m_ptrUseEnds && !ParseEndOffsets(m_ptrEnds, ends, err))
+    {
+        m_ptrStatus = "Bad path ending: " + err;
+        return;
+    }
+    const std::string endsWhat = ends.empty() ? std::string() : " and end with " + FormatEndOffsets(ends);
     if (m_ptrRescanBy == 0)
     {
         uint64_t nt = 0;
@@ -6037,8 +6062,8 @@ void App::PointerRescan()
             m_ptrStatus = "Bad new address: " + err;
             return;
         }
-        m_ptrRescanWhat = "still reach " + ToHex(nt);
-        if (!m_ptrScan.StartRescanAddress(m_proc, nt, err)) m_ptrStatus = err;
+        m_ptrRescanWhat = "still reach " + ToHex(nt) + endsWhat;
+        if (!m_ptrScan.StartRescanAddress(m_proc, nt, err, ends)) m_ptrStatus = err;
         else m_ptrStatus = "Checking paths...";
         return;
     }
@@ -6063,8 +6088,8 @@ void App::PointerRescan()
         if (IsFloat(t)) return std::fabs(NumericAsDouble(t, buf) - want) <= tol;
         return memcmp(buf, wantBytes.data(), size) == 0;
     };
-    m_ptrRescanWhat = std::string("end on ") + m_ptrValue;
-    if (!m_ptrScan.StartRescan(m_proc, keep, err)) m_ptrStatus = err;
+    m_ptrRescanWhat = std::string("lead to the value ") + m_ptrValue + endsWhat;
+    if (!m_ptrScan.StartRescan(m_proc, keep, err, 0, ends)) m_ptrStatus = err;
     else m_ptrStatus = "Checking paths...";
 }
 
@@ -6075,9 +6100,9 @@ void App::DrawPointerScan()
 
     const bool busy = m_ptrScan.Busy();
     const bool attached = m_proc.IsOpen();
-    // Room for the "last offset is" checkbox (box, inner gap, label) plus a gap, so the inputs line up after it.
+    // Room for the "ends with" checkbox (box, inner gap, label) plus a gap, so the inputs line up after it.
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float labelW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("last offset is").x +
+    const float labelW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("ends with").x +
                          style.ItemSpacing.x * 2 + style.WindowPadding.x;
 
     ImGui::TextDisabled("Finds pointer paths (module+offset -> ... -> address) that survive a restart of the game.");
@@ -6117,13 +6142,40 @@ void App::DrawPointerScan()
     ImGui::Checkbox("negative offsets", &m_ptrAllowNeg);
     ImGui::SetItemTooltip("Also offsets down to -max offset, for pointers into the middle of an object.");
 
-    ImGui::Checkbox("last offset is", &m_ptrUseLastOff);
-    ImGui::SetItemTooltip("Known from \"find out what writes to this address\": the offset in the instruction's\n"
-                          "[register + offset]. Only paths ending with it are searched: much faster, far fewer junk paths.");
+    ImGui::Checkbox("ends with", &m_ptrUseEnds);
+    ImGui::SetItemTooltip("Only paths ending with these offsets, as Cheat Engine's \"pointers must end with\n"
+                          "specific offsets\". The last one is known from \"find out what writes to this address\"\n"
+                          "(the offset in the instruction's [register + offset]); the ones before it from tracing\n"
+                          "further back. Each given offset prunes a whole level of the search: much faster, far\n"
+                          "fewer junk paths. Keep still-valid applies it too.");
     ImGui::SameLine(labelW);
-    ImGui::BeginDisabled(!m_ptrUseLastOff);
-    ImGui::SetNextItemWidth(Px(90));
-    ImGui::InputTextWithHint("##lastoff", "hex, -hex", m_ptrLastOff, sizeof(m_ptrLastOff), ImGuiInputTextFlags_CharsNoBlank);
+    ImGui::BeginDisabled(!m_ptrUseEnds);
+    ImGui::SetNextItemWidth(Px(150));
+    ImGui::InputTextWithHint("##ptrends", "8, ?, 18", m_ptrEnds, sizeof(m_ptrEnds));
+    {
+        EndOffsets ends;
+        std::string e;
+        const bool ok = ParseEndOffsets(m_ptrEnds, ends, e);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            if (!ok) ImGui::SetTooltip("%s", e.c_str());
+            else if (ends.empty()) ImGui::SetTooltip("Hex offsets in path order, last one last; ? = any offset at that level.");
+            else
+            {
+                // Show the shape of the paths this allows: [[[base]+?]+8]+18
+                std::string shape(ends.size(), '[');
+                shape += "base";
+                for (size_t i = ends.size(); i-- > 0;)
+                    shape += "]" + (ends[i] ? (*ends[i] < 0 ? "" : std::string("+")) + FormatEndOffsets(EndOffsets{ *ends[i] }) : "+any");
+                ImGui::SetTooltip("Paths shaped ...%s\n(at least %zu levels)", shape.c_str(), ends.size());
+            }
+        }
+        if (!ok && m_ptrUseEnds)
+        {
+            ImGui::SameLine();
+            ErrorText("?");
+        }
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
     {
@@ -6152,25 +6204,21 @@ void App::DrawPointerScan()
     if (ImGui::Button(ICON_SEARCH " Scan"))
     {
         uint64_t target = 0, maxOff = 0;
-        int64_t lastOff = 0;
-        std::string err;
-        const bool neg = m_ptrLastOff[0] == '-';
-        uint64_t lv = 0;
+        EndOffsets ends;
+        std::string err, endErr;
         if (!EvaluateAddress(m_proc, m_ptrTarget, target, &err)) m_ptrStatus = "Bad target: " + err;
         else if (!ParseHexU64(m_ptrMaxOffset, maxOff) || maxOff == 0 || maxOff > 0x1000000)
             m_ptrStatus = "Max offset must be a hex number from 1 to 1000000";
-        else if (m_ptrUseLastOff && (!ParseHexU64(m_ptrLastOff + (neg ? 1 : 0), lv) || lv > 0x7FFFFFFF))
-            m_ptrStatus = std::string("The last offset isn't a hex number: ") + m_ptrLastOff;
+        else if (m_ptrUseEnds && !ParseEndOffsets(m_ptrEnds, ends, endErr))
+            m_ptrStatus = "Bad path ending: " + endErr;
         else
         {
-            lastOff = neg ? -(int64_t)lv : (int64_t)lv;
             m_ptrOpts = PointerScanOptions();
             m_ptrOpts.target = target;
             m_ptrOpts.maxDepth = ImClamp(m_ptrMaxDepth, 1, 16);
             m_ptrOpts.maxOffset = maxOff;
             m_ptrOpts.allowNegative = m_ptrAllowNeg;
-            m_ptrOpts.knownLastOffset = m_ptrUseLastOff;
-            m_ptrOpts.lastOffset = lastOff;
+            m_ptrOpts.endOffsets = ends;
             m_ptrOpts.maxResults = (size_t)std::max(1, m_ptrMaxResults);
             m_ptrOpts.threadStacks = m_ptrThreadStacks;
             m_ptrOpts.stackThreads = m_ptrStackThreads;
@@ -6191,9 +6239,17 @@ void App::DrawPointerScan()
         std::wstring path;
         std::string err;
         if (PickFile(m_hwnd, false, L"Pointer paths (*.x90p)\0*.x90p\0All files\0*.*\0", L"x90p", path))
+        {
             m_ptrStatus = m_ptrScan.Load(path, err)
                               ? PtrCount((double)m_ptrScan.Results().size()) + " paths loaded: Keep still-valid checks them"
                               : "Could not load: " + err;
+            if (err.empty() && !m_ptrScan.Ends().empty())
+            {
+                // The paths were scanned with an ending: show it, so a new scan or a rescan keeps it.
+                m_ptrUseEnds = true;
+                snprintf(m_ptrEnds, sizeof(m_ptrEnds), "%s", FormatEndOffsets(m_ptrScan.Ends()).c_str());
+            }
+        }
     }
     ImGui::SetItemTooltip("Open pointer paths saved earlier, to check which still work after a restart.");
     ImGui::SameLine();
@@ -6258,7 +6314,7 @@ void App::DrawPointerScan()
     };
 
     ImGui::Separator();
-    ImGui::TextColored(kColAccent, "%s paths", PtrCount((double)results.size()).c_str());
+    ImGui::TextColored(kColAccent, "%s %s", PtrCount((double)results.size()).c_str(), results.size() == 1 ? "path" : "paths");
     if (ImGui::IsItemHovered() && m_ptrScan.Stats().mapSize)
     {
         const PointerScanStats& st = m_ptrScan.Stats();
@@ -6303,7 +6359,7 @@ void App::DrawPointerScan()
     ImGui::EndDisabled();
     ImGui::SetItemTooltip(m_ptrRescanBy == 0
                               ? "After the game restarts, attach again, find the value's new address, type it here,\n"
-                                "and keep only the paths that still reach it."
+                                "and keep only the paths that still reach it (and, with \"ends with\" ticked, end that way)."
                               : "After the game restarts, attach again, type what the value is right now (e.g. your\n"
                                 "health), and keep only the paths that end on it. Change the value in the game and\n"
                                 "do it again to weed out the ones that matched by chance.");

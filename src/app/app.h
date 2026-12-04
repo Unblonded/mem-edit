@@ -109,13 +109,13 @@ private:
     void DrawTraceWindows();
     void StartTrace(uint64_t address, int size, TraceKind kind);
     void DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits); // one Instruction tab's body
-    bool m_ptrUseLastOff = false;  // pointer scan: last offset known
-    char m_ptrLastOff[24] = "0";
+    bool m_ptrUseEnds = false;     // pointer scan: paths must end with m_ptrEnds
+    char m_ptrEnds[128] = "";      // path order, e.g. "8, ?, 18" (see ParseEndOffsets); rescans use it too
     void DrawDecompile();
     void DrawCalculator();
     void DrawOpcodes();
     void DrawPointerScan();
-    // knownLastOffset: the offset the writing instruction uses (from a trace) - narrows the scan.
+    // knownLastOffset: the offset the writing instruction uses (from a trace) - becomes the path ending.
     void OpenPointerScan(uint64_t target, const int64_t* knownLastOffset = nullptr);
     void DrawPointerScanFrom(uint64_t target, const TraceHit& h); // trace-row menu item when h has an offset
     void OpenOpcodes(const std::string& query); // Opcodes window searching for `query`

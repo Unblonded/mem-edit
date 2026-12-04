@@ -307,7 +307,9 @@ struct Reference
     }
 
     // Every static path to target: keys in the same form as Key().
-    bool Paths(uint64_t target, int maxDepth, int64_t maxOff, bool neg, bool known, int64_t lastOff, bool stop,
+    // `ends` (last first): the offset at depth d must be ends[d] where given, and a path needs at least
+    // ends.size() offsets, so a static slot nearer than that is not a base (and is walked through).
+    bool Paths(uint64_t target, int maxDepth, int64_t maxOff, bool neg, const EndOffsets& ends, bool stop,
                std::set<std::string>& out, uint64_t visitCap = 200000000)
     {
         std::vector<uint64_t> chain{ target };
@@ -315,8 +317,9 @@ struct Reference
         bool ok = true;
         std::function<void(uint64_t, int)> dfs = [&](uint64_t node, int depth) {
             if (!ok) return;
-            const int64_t lo = (depth == 0 && known) ? lastOff : (neg ? -maxOff : 0);
-            const int64_t hi = (depth == 0 && known) ? lastOff : maxOff;
+            const bool pinned = depth < (int)ends.size() && ends[depth].has_value();
+            const int64_t lo = pinned ? *ends[depth] : (neg ? -maxOff : 0);
+            const int64_t hi = pinned ? *ends[depth] : maxOff;
             // node - v in [lo, hi]  =>  v in [node - hi, node - lo]
             const uint64_t vlo = (int64_t)node - hi < 0 ? 0 : node - hi;
             const uint64_t vhi = node - lo;
@@ -328,7 +331,7 @@ struct Reference
                 if (std::find(chain.begin(), chain.end(), l) != chain.end()) continue;
                 const int64_t off = (int64_t)(node - it->first);
                 suffix.push_back(off);
-                const Mod* m = StaticMod(l);
+                const Mod* m = depth + 1 >= (int)ends.size() ? StaticMod(l) : nullptr;
                 if (m)
                 {
                     PointerChain c;
@@ -372,8 +375,8 @@ static void CompareWithReference(const Process& p, uint64_t target, PointerScanO
     ref.Build(frozen);
     std::set<std::string> want;
     const auto t1 = std::chrono::steady_clock::now();
-    const bool refOk = ref.Paths(target, o.maxDepth, (int64_t)o.maxOffset, o.allowNegative, o.knownLastOffset, o.lastOffset,
-                                 o.stopAtStatic, want);
+    const bool refOk = ref.Paths(target, o.maxDepth, (int64_t)o.maxOffset, o.allowNegative, o.endOffsets, o.stopAtStatic,
+                                 want);
     const double refMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     frozen.Resume();
 
@@ -404,6 +407,231 @@ static void CompareWithReference(const Process& p, uint64_t target, PointerScanO
 }
 
 // ---------------------------------------------------------------------------
+// Path endings
+
+static uint64_t Work(const PointerScanner& s)
+{
+    uint64_t n = 0;
+    for (uint64_t k : s.Stats().levelNodes) n += k;
+    return n;
+}
+
+static EndOffsets Ends(const char* text)
+{
+    EndOffsets e;
+    std::string err;
+    if (!ParseEndOffsets(text, e, err)) printf("  bad ending in the test itself: %s (%s)\n", text, err.c_str());
+    return e;
+}
+
+static bool AllEndWith(const PointerScanner& s, const EndOffsets& e, const char* what)
+{
+    size_t bad = 0;
+    for (const auto& c : s.Results())
+        if (!c.EndsWith(e) && bad++ < 3) printf("    %s: %s doesn't end with %s\n", what, Show(c).c_str(), FormatEndOffsets(e).c_str());
+    CHECK(bad == 0, "%s: %zu of %zu paths don't end with %s", what, bad, s.Results().size(), FormatEndOffsets(e).c_str());
+    return bad == 0;
+}
+
+static void TestEndings(const Process& proc, const Answers& a, const std::string& mod, bool is32, const std::string& tmpDir)
+{
+    std::string err;
+    const uint64_t heroHp = a.Hex("hero_hp"), deepVal = a.Hex("deep_value_addr");
+    const std::string kHero = ModKey(mod, a.Hex("world_rva"), { 8, 0x18 });
+    const std::string kDeep = ModKey(mod, a.Hex("deep_rva"), { 0x10, 0x18, 8, -0x20, 0, 0x2C });
+
+    // Parsing: path order in, last first out; ? = any; bad input refused with a reason.
+    {
+        EndOffsets e;
+        CHECK(ParseEndOffsets("8, 18", e, err) && e.size() == 2 && e[0] == 0x18 && e[1] == 8, "parse '8, 18'");
+        CHECK(ParseEndOffsets(" -20 ,?, 0x2C ", e, err) && e.size() == 3 && e[0] == 0x2C && !e[1] && e[2] == -0x20,
+              "parse '-20, ?, 0x2C'");
+        CHECK(ParseEndOffsets("+8,*", e, err) && e.size() == 2 && !e[0] && e[1] == 8, "parse '+8,*'");
+        CHECK(ParseEndOffsets("", e, err) && e.empty(), "parse ''");
+        CHECK(!ParseEndOffsets("8,,18", e, err), "parse '8,,18' accepted");
+        CHECK(!ParseEndOffsets("zz", e, err), "parse 'zz' accepted");
+        CHECK(!ParseEndOffsets("8,", e, err), "parse '8,' accepted");
+        CHECK(!ParseEndOffsets("100000000", e, err), "parse of a too-large offset accepted");
+        CHECK(FormatEndOffsets(Ends("-20, ?, 2C")) == "-20, ?, 2C", "format: '%s'", FormatEndOffsets(Ends("-20, ?, 2C")).c_str());
+        PointerChain c;
+        c.offsets = { 0x10, 0x18, 8, -0x20, 0, 0x2C };
+        CHECK(c.EndsWith({}) && c.EndsWith(Ends("2C")) && c.EndsWith(Ends("-20, 0, 2C")) && c.EndsWith(Ends("8, ?, ?, 2C")) &&
+                  c.EndsWith(Ends("10, 18, 8, -20, 0, 2C")),
+              "EndsWith: a matching ending refused");
+        CHECK(!c.EndsWith(Ends("0, 0, 2C")) && !c.EndsWith(Ends("2D")) && !c.EndsWith(Ends("?, 10, 18, 8, -20, 0, 2C")),
+              "EndsWith: a wrong (or too long) ending accepted");
+    }
+
+    // An ending longer than the max depth is refused up front.
+    {
+        PointerScanner s;
+        PointerScanOptions o;
+        o.target = heroHp;
+        o.maxDepth = 2;
+        o.endOffsets = Ends("8, 8, 18");
+        CHECK(!s.Start(proc, o, err), "an ending of 3 offsets was accepted with max depth 2");
+    }
+
+    Process frozen;
+    frozen.Open(proc.Pid(), err);
+    CHECK(frozen.Suspend(), "endings: couldn't suspend TestTarget");
+
+    // Deep chain [[[[[[exe+g_deep]+10]+18]+8]-20]+0]+2C: right endings find it, wrong ones exclude it,
+    // and every extra pinned level cuts the work.
+    {
+        PointerScanOptions o;
+        o.target = deepVal;
+        o.maxDepth = 6;
+        o.maxOffset = 0x100;
+        o.allowNegative = true;
+        o.maxResults = 3000000;
+        struct Case { const char* ends; bool found; };
+        const Case cases[] = {
+            { "2C", true }, { "0, 2C", true }, { "-20, 0, 2C", true }, { "8, ?, 0, 2C", true },
+            { "10, 18, 8, -20, 0, 2C", true }, { "-18, 0, 2C", false }, { "8, 2C", false },
+        };
+        uint64_t work1 = 0;
+        for (const Case& t : cases)
+        {
+            PointerScanner s;
+            o.endOffsets = Ends(t.ends);
+            char what[96];
+            snprintf(what, sizeof(what), "deep, ends with %s", t.ends);
+            const bool ok = Scan(s, frozen, o);
+            CHECK(ok, "%s: scan", what);
+            if (!ok) continue;
+            CheckAllResolve(frozen, s, deepVal, what);
+            AllEndWith(s, o.endOffsets, what);
+            CHECK(Has(s, kDeep) == t.found, "%s: the deep chain is %s", what, t.found ? "missing" : "there");
+            CHECK(!s.Stats().truncatedResults, "%s: capped", what);
+            CHECK(s.Ends() == o.endOffsets, "%s: Ends() not recorded", what);
+            if (work1 == 0) work1 = Work(s);
+            else if (std::string(t.ends) == "-20, 0, 2C")
+                CHECK(Work(s) * 2 < work1, "%s: pruning: %llu nodes vs %llu with the last offset only", what,
+                      (unsigned long long)Work(s), (unsigned long long)work1);
+            Note("%-40s %7zu paths, %9llu nodes searched, %5.0f ms, deep chain %s", what, s.Results().size(),
+                 (unsigned long long)Work(s), s.LastDurationMs(), Has(s, kDeep) ? "found" : "excluded");
+        }
+    }
+
+    // Pruning, against no ending at all: hero hp ...+8]+18 at depth 5.
+    {
+        PointerScanner none, two;
+        PointerScanOptions o;
+        o.target = heroHp;
+        o.maxDepth = is32 ? 4 : 5;
+        o.maxResults = 5000000;
+        CHECK(Scan(none, frozen, o), "pruning: scan without an ending");
+        o.endOffsets = Ends("8, 18");
+        CHECK(Scan(two, frozen, o), "pruning: scan ending 8, 18");
+        CHECK(Has(two, kHero), "ending 8, 18: %s missing", kHero.c_str());
+        AllEndWith(two, o.endOffsets, "ending 8, 18");
+        CHECK(Work(two) * 10 < Work(none), "pruning: %llu nodes with the ending, %llu without (less than 10x fewer)",
+              (unsigned long long)Work(two), (unsigned long long)Work(none));
+        std::string lv1, lv2;
+        for (uint64_t k : none.Stats().levelNodes) lv1 += std::to_string(k) + " ";
+        for (uint64_t k : two.Stats().levelNodes) lv2 += std::to_string(k) + " ";
+        Note("pruning, hero hp depth %d: no ending %llu nodes (%s) %.0f ms, %zu paths; ending 8, 18: %llu nodes (%s) %.0f ms, %zu paths",
+             o.maxDepth, (unsigned long long)Work(none), lv1.c_str(), none.LastDurationMs(), none.Results().size(),
+             (unsigned long long)Work(two), lv2.c_str(), two.LastDurationMs(), two.Results().size());
+    }
+
+    // Exactly the right paths: the ending scan equals the full scan filtered by the ending (walking through
+    // every static slot, so both see the same paths), and the brute-force reference agrees.
+    {
+        PointerScanner full, ends;
+        PointerScanOptions o;
+        o.target = heroHp;
+        o.maxDepth = 3;
+        o.maxResults = 5000000;
+        o.stopAtStatic = false;
+        CHECK(Scan(full, frozen, o), "filter equality: full scan");
+        CHECK(!full.Stats().truncatedResults, "filter equality: full scan capped");
+        for (const char* e : { "8, 18", "?, 18", "?, ?, 18", "8, ?" })
+        {
+            o.endOffsets = Ends(e);
+            CHECK(Scan(ends, frozen, o), "filter equality %s: scan", e);
+            std::set<std::string> want, got;
+            for (const auto& c : full.Results())
+                if (c.EndsWith(o.endOffsets)) want.insert(Key(c));
+            for (const auto& c : ends.Results()) got.insert(Key(c));
+            CHECK(want == got, "ending %s: %zu paths, the full scan has %zu with that ending", e, got.size(), want.size());
+            Note("ending %-9s (through statics, depth 3): %6zu paths = the full scan's %zu with that ending", e, got.size(),
+                 want.size());
+        }
+    }
+    frozen.Resume();
+    {
+        PointerScanOptions o;
+        o.maxDepth = 4;
+        o.endOffsets = Ends("8, 18");
+        CompareWithReference(proc, heroHp, o, "hero hp, depth 4, ending 8, 18");
+        o.maxDepth = 6;
+        o.maxOffset = is32 ? 0x80 : 0x100;
+        o.allowNegative = true;
+        o.endOffsets = Ends("-20, ?, 2C");
+        CompareWithReference(proc, deepVal, o, "deep value, depth 6, ending -20, ?, 2C");
+        o.maxDepth = 3;
+        o.maxOffset = 0x1000;
+        o.allowNegative = false;
+        o.endOffsets = Ends("?, ?, 18");
+        CompareWithReference(proc, heroHp, o, "hero hp, depth 3, ending ?, ?, 18");
+    }
+
+    // Rescans narrow by an ending too, without reading the paths that don't have it; the ending is kept
+    // and saved with the paths.
+    {
+        Process fz;
+        fz.Open(proc.Pid(), err);
+        CHECK(fz.Suspend(), "rescan ending: suspend");
+        PointerScanner s;
+        PointerScanOptions o;
+        o.target = heroHp;
+        o.maxResults = 5000000;
+        o.maxDepth = is32 ? 3 : 4;
+        CHECK(Scan(s, fz, o), "rescan ending: scan");
+        const std::vector<PointerChain> all = s.Results();
+        const EndOffsets e = Ends("8, 18");
+        size_t want = 0;
+        for (const auto& c : all) want += c.EndsWith(e);
+        CHECK(s.StartRescanAddress(fz, heroHp, err, e) && RunJob(s) && s.LastError().empty(), "rescan ending: rescan");
+        CHECK(s.Results().size() == want, "rescan ending 8, 18: %zu kept, %zu paths have that ending", s.Results().size(), want);
+        AllEndWith(s, e, "rescan ending 8, 18");
+        CHECK(Has(s, kHero), "rescan ending 8, 18: %s lost", kHero.c_str());
+        CHECK(s.Ends() == e, "rescan ending: Ends() is '%s'", FormatEndOffsets(s.Ends()).c_str());
+        Note("rescan with ending 8, 18: %zu of %zu paths kept (exactly those with the ending)", s.Results().size(), all.size());
+
+        // Saved with the paths, and back on load.
+        const std::string f = tmpDir + "\\ends.x90p";
+        CHECK(s.Save(Utf8ToWide(f), err), "ending save: %s", err.c_str());
+        PointerScanner l;
+        CHECK(l.Load(Utf8ToWide(f), err) && l.Ends() == e && l.Results().size() == s.Results().size(),
+              "ending load: %s, ends '%s'", err.c_str(), FormatEndOffsets(l.Ends()).c_str());
+        {
+            std::ifstream in(f);
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(text.find("\nends|8, 18\n") != std::string::npos, "ending save: no 'ends|8, 18' line");
+        }
+        {
+            std::ofstream out(f, std::ios::binary);
+            out << "x90 pointer paths 2\ntarget|10\nends|8,,18\nM|game.exe|10|8,18\n";
+        }
+        CHECK(!l.Load(Utf8ToWide(f), err), "ending load: a bad ending line was accepted");
+        DeleteFileA(f.c_str());
+
+        // A wrong ending drops the real chain; the synchronous Filter agrees with the background rescan.
+        PointerScanner w;
+        CHECK(Scan(w, fz, o), "rescan wrong ending: scan");
+        const EndOffsets bad = Ends("10, 18");
+        size_t wantBad = 0;
+        for (const auto& c : w.Results()) wantBad += c.EndsWith(bad);
+        CHECK(w.Filter(fz, heroHp, bad) == wantBad, "Filter with ending 10, 18: %zu kept, want %zu", w.Results().size(), wantBad);
+        CHECK(!Has(w, kHero), "wrong ending 10, 18: %s survived", kHero.c_str());
+        AllEndWith(w, bad, "Filter ending 10, 18");
+        Note("rescan with the wrong ending 10, 18: %zu paths left, the real chain dropped", w.Results().size());
+        fz.Resume();
+    }
+}
 
 static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
 {
@@ -466,8 +694,7 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         o.target = deepVal;
         o.maxDepth = 6;
         o.maxOffset = 0x100;
-        o.knownLastOffset = true; // as from "find what writes": the value sits at +2C of its object
-        o.lastOffset = 0x2C;
+        o.endOffsets = { 0x2C }; // as from "find what writes": the value sits at +2C of its object
         o.maxResults = 3000000;
         o.allowNegative = false;
         CHECK(ScanChecked(s, proc, o, "deep, no negative"), "deep scan, no negative offsets");
@@ -489,8 +716,7 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         PointerScanOptions o;
         o.target = bigVal;
         o.maxOffset = 0x1000;
-        o.knownLastOffset = true;
-        o.lastOffset = 4;
+        o.endOffsets = { 4 };
         o.maxResults = 3000000;
         CHECK(ScanChecked(s, proc, o, "big 1000"), "big scan 1000");
         CHECK(!Has(s, kBig), "big: found offset 1A40 with max offset 1000");
@@ -539,9 +765,9 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         o.maxDepth = 3;
         CompareWithReference(proc, heroHp, o, "hero hp, depth 3");
         o.maxDepth = 4;
-        if (is32) { o.knownLastOffset = true; o.lastOffset = 0x18; }
+        if (is32) o.endOffsets = { 0x18 };
         CompareWithReference(proc, heroHp, o, is32 ? "hero hp, depth 4, last offset 18" : "hero hp, depth 4");
-        o.knownLastOffset = false;
+        o.endOffsets.clear();
         o.maxDepth = 3;
         o.allowNegative = true;
         if (is32) o.maxOffset = 0x400;
@@ -552,20 +778,17 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         CompareWithReference(proc, heroHp, o, "hero hp, depth 3, through statics");
         o.stopAtStatic = true;
         o.maxDepth = is32 ? 4 : 5;
-        o.knownLastOffset = true;
-        o.lastOffset = 0x18;
+        o.endOffsets = { 0x18 };
         if (is32) o.maxOffset = 0x400;
         CompareWithReference(proc, heroHp, o, is32 ? "hero hp, depth 4, last offset 18, max 400" : "hero hp, depth 5, last offset 18");
         o.maxOffset = 0x1000;
-        o.knownLastOffset = is32;
-        o.lastOffset = 0;
+        o.endOffsets = is32 ? EndOffsets{ 0 } : EndOffsets{};
         o.maxDepth = 4;
         CompareWithReference(proc, ammo, o, is32 ? "weapon ammo, depth 4, last offset 0" : "weapon ammo, depth 4");
         o.maxDepth = 6;
         o.allowNegative = true;
         o.maxOffset = is32 ? 0x80 : 0x100;
-        o.knownLastOffset = is32;
-        o.lastOffset = 0x2C;
+        o.endOffsets = is32 ? EndOffsets{ 0x2C } : EndOffsets{};
         CompareWithReference(proc, deepVal, o, is32 ? "deep value, depth 6, +-80, last offset 2C" : "deep value, depth 6, +-100");
     }
 
@@ -581,8 +804,7 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         o.maxResults = 5000000;
         Scan(full, frozen, o);
         CHECK(!full.Stats().truncatedResults, "last offset: the full scan was capped");
-        o.knownLastOffset = true;
-        o.lastOffset = 0x18;
+        o.endOffsets = { 0x18 };
         Scan(known, frozen, o);
         frozen.Resume();
         std::set<std::string> a1, a2;
@@ -594,6 +816,9 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         Note("last offset 18: %zu paths, identical to the %zu of the full scan's %zu that end in +18", a2.size(), a1.size(),
              full.Results().size());
     }
+
+    // --- 4b. Path endings ("pointers must end with specific offsets"), several levels, ? wildcards. ---
+    TestEndings(proc, a, mod, is32, tmpDir);
 
     // --- 5. Result cap keeps the shortest; cancel leaves the results alone. ---
     {
@@ -685,8 +910,7 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         od.target = deepVal;
         od.maxDepth = 6;
         od.maxOffset = 0x100;
-        od.knownLastOffset = true;
-        od.lastOffset = 0x2C;
+        od.endOffsets = { 0x2C };
         od.maxResults = 3000000;
         od.allowNegative = true;
         CHECK(Scan(d, proc, od), "save: deep scan");
@@ -768,6 +992,26 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         CHECK(home > 0, "restart by value: no survivor reaches the deep value's new address");
         Note("restart, rescan by value %d: %zu of %zu deep paths survive", uv, d.Results().size(), dBefore);
         ShowSome(d);
+
+        // The same rescan with an ending: only the survivors that end that way, the real chain among them.
+        PointerScanner de;
+        CHECK(de.Load(Utf8ToWide(saveDeep), err), "restart: load deep again");
+        const EndOffsets e = Ends("-20, 0, 2C");
+        CHECK(de.StartRescan(proc2,
+                             [uv](const Process& p, uint64_t addr) {
+                                 int32_t v = 0;
+                                 return p.ReadExact(addr, &v, 4) && v == uv;
+                             },
+                             err, 0, e) && RunJob(de),
+              "restart: value rescan with an ending");
+        size_t wantE = 0;
+        for (const auto& ch : d.Results()) wantE += ch.EndsWith(e);
+        CHECK(de.Results().size() == wantE, "restart by value, ending -20, 0, 2C: %zu kept, %zu of the plain rescan's end so",
+              de.Results().size(), wantE);
+        CHECK(Has(de, kDeep), "restart by value, ending -20, 0, 2C: %s didn't survive", kDeep.c_str());
+        AllEndWith(de, e, "restart by value, ending -20, 0, 2C");
+        Note("restart, rescan by value with ending -20, 0, 2C: %zu of %zu deep paths survive", de.Results().size(), dBefore);
+        ShowSome(de);
     }
     proc2.Close();
     game2.Kill();

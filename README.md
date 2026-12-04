@@ -47,8 +47,10 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
   an instruction out and restore it later. Closing the last window detaches without stopping the target.
 - **Pointer scan** – finds static `module+offset -> ... -> address` paths to a value: every path within the max
   depth / max offset (negative offsets optional), shortest first, from module images and optionally thread stacks
-  (`THREADSTACK0-1A8`), multithreaded and cancellable, each one re-checked against the live game. A known last offset
-  (from "find what writes") narrows it down. After the game restarts, *Keep still-valid* keeps only the paths that
+  (`THREADSTACK0-1A8`), multithreaded and cancellable, each one re-checked against the live game. *Ends with* (like
+  Cheat Engine's "pointers must end with specific offsets") takes the offsets a path must end with, e.g. `8, ?, 18`
+  (the last one from "find what writes"); each given offset prunes a whole level of the search, and rescans apply it
+  too. After the game restarts, *Keep still-valid* keeps only the paths that
   still reach it, by its new address or just by the value it holds now (no need to find the address again). Paths
   save to / load from `.x90p` files, so they survive closing x90 too. `tests\build_pointerscan_test.ps1` checks it
   against TestTarget (and an independent brute-force search).

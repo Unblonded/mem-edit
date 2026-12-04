@@ -6,9 +6,20 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
+
+// The offsets a path must end with, LAST FIRST: [0] is the offset added at the very end (the 0x48 of the
+// instruction [rcx+0x48] that writes the value), [1] the one before it, and so on. An empty entry
+// accepts any offset at that level. A path needs at least size() offsets to match.
+using EndOffsets = std::vector<std::optional<int64_t>>;
+
+// As the user types it, in path order (the same order as the path shows): "8, 18" = ...+8]+18,
+// "-20, ?, 2C" = ...-20]+any]+2C. Hex, optional sign and 0x; "?" or "*" for any offset.
+bool ParseEndOffsets(const std::string& text, EndOffsets& out, std::string& error);
+std::string FormatEndOffsets(const EndOffsets& ends);
 
 // A multi-level pointer path that resolves to a target:
 //     [[[base]+off0]+off1]...+offLast
@@ -28,6 +39,8 @@ struct PointerChain
     uint64_t resolved = 0;         // where the path led at the scan / last rescan (0 = not checked yet)
 
     bool Static() const { return kind != Base::Absolute; }
+    // True when the offsets end with `ends` (see EndOffsets); always true for an empty `ends`.
+    bool EndsWith(const EndOffsets& ends) const;
     // "game.exe+1F08", "THREADSTACK0-1A8" or "7FF6A0001000"
     std::string BaseText() const;
     // An expression EvaluateAddress understands, for the address list / cheat table:
@@ -41,10 +54,12 @@ struct PointerScanOptions
     int maxDepth = 5;                // pointer reads per path; depth 1 = [base]+off
     uint64_t maxOffset = 0x1000;     // largest offset added at each level
     bool allowNegative = false;      // also offsets down to -maxOffset (pointers into the middle of an object)
-    // The last offset is known (from the instruction that writes the value, e.g. the 0x48 in [rcx+0x48]):
-    // only paths ending with it are searched, which is much faster and finds far fewer junk paths.
-    bool knownLastOffset = false;
-    int64_t lastOffset = 0;
+    // Paths must end with these offsets (last first; e.g. the last one known from the instruction that
+    // writes the value, the 0x48 in [rcx+0x48]). Each given level is searched with that one offset
+    // instead of the whole window, so the search is pruned from the target up: much faster, far fewer
+    // junk paths. Static slots closer to the target than ends.size() reads are walked through, not
+    // treated as bases (a path that short can't end with every given offset).
+    EndOffsets endOffsets;
     size_t maxResults = 100000;      // paths kept (shortest first); the total is still counted
 
     // Bases
@@ -92,10 +107,13 @@ public:
     // Background rescan: re-resolves every path in the live process (modules and thread stacks
     // re-anchored to where they are now) and keeps those whose end address passes `keep`. `keep` runs on
     // worker threads, so it must only capture by value and use the Process it is given.
+    // A non-empty `ends` also drops every path that doesn't end with those offsets (checked first, so
+    // those paths aren't even read).
     using Keep = std::function<bool(const Process& proc, uint64_t resolved)>;
-    bool StartRescan(const Process& proc, Keep keep, std::string& error, uint64_t newTarget = 0);
+    bool StartRescan(const Process& proc, Keep keep, std::string& error, uint64_t newTarget = 0,
+                     const EndOffsets& ends = {});
     // Convenience: keep the paths that now lead exactly to newTarget.
-    bool StartRescanAddress(const Process& proc, uint64_t newTarget, std::string& error);
+    bool StartRescanAddress(const Process& proc, uint64_t newTarget, std::string& error, const EndOffsets& ends = {});
 
     void Cancel();
     // Call once per frame. Returns true on the frame a job (scan or rescan) finished and its results
@@ -117,10 +135,12 @@ public:
     uint64_t PointerMapSize() const { return m_stats.mapSize; }
     uint64_t LastTarget() const { return m_lastTarget; }
     size_t RescanBefore() const { return m_rescanBefore; }
+    // The ending every current path is known to have: the scan's, narrowed by rescans, or from a file.
+    const EndOffsets& Ends() const { return m_ends; }
 
     // Synchronous rescans on the calling thread (small lists, tests).
-    size_t Filter(const Process& proc, uint64_t newTarget);
-    size_t FilterWhere(const Process& proc, const Keep& keep);
+    size_t Filter(const Process& proc, uint64_t newTarget, const EndOffsets& ends = {});
+    size_t FilterWhere(const Process& proc, const Keep& keep, const EndOffsets& ends = {});
 
     // The paths as a text file, to check them again after the game or x90 restarted.
     bool Save(const std::wstring& path, std::string& error) const;
@@ -133,13 +153,14 @@ public:
 
 private:
     void Run(DWORD pid, PointerScanOptions opts);
-    void RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep keep);
+    void RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep keep, EndOffsets ends);
     void SetPhase(const std::string& p);
     void Finish(std::unique_ptr<std::vector<PointerChain>> res, const PointerScanStats* stats, double ms,
                 const std::string& error, uint64_t target);
 
     std::vector<PointerChain> m_results;
     PointerScanStats m_stats;
+    EndOffsets m_ends;
     uint64_t m_lastTarget = 0;
     uint64_t m_generation = 0;
     size_t m_rescanBefore = 0;
@@ -164,4 +185,6 @@ private:
     std::string m_pendingError;
     double m_pendingMs = 0;
     uint64_t m_pendingTarget = 0;
+    EndOffsets m_pendingEnds;        // the job's ending (scan options or rescan filter)
+    bool m_pendingHasEnds = false;   // a scan always sets it; a rescan only when it filtered by an ending
 };

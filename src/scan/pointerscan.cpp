@@ -177,6 +177,84 @@ std::string PointerChain::Expression() const
     return s;
 }
 
+bool PointerChain::EndsWith(const EndOffsets& ends) const
+{
+    if (ends.size() > offsets.size()) return false;
+    for (size_t i = 0; i < ends.size(); i++)
+        if (ends[i] && *ends[i] != offsets[offsets.size() - 1 - i]) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Path endings
+
+bool ParseEndOffsets(const std::string& text, EndOffsets& out, std::string& error)
+{
+    EndOffsets pathOrder;
+    size_t i = 0;
+    const size_t n = text.size();
+    auto space = [](char c) { return c == ' ' || c == '\t'; };
+    for (;;)
+    {
+        while (i < n && space(text[i])) i++;
+        size_t j = i;
+        while (j < n && text[j] != ',') j++;
+        size_t e = j;
+        while (e > i && space(text[e - 1])) e--;
+        std::string tok = text.substr(i, e - i);
+        const bool last = j >= n;
+        if (tok.empty())
+        {
+            // "" alone is "no ending"; an empty field between commas is a typo.
+            if (last && pathOrder.empty()) break;
+            error = "an offset is missing between commas";
+            return false;
+        }
+        if (tok == "?" || tok == "*" || tok == "??") pathOrder.push_back(std::nullopt);
+        else
+        {
+            bool neg = false;
+            size_t p = 0;
+            if (tok[p] == '+' || tok[p] == '-') { neg = tok[p] == '-'; p++; }
+            if (tok.size() >= p + 2 && tok[p] == '0' && (tok[p + 1] == 'x' || tok[p + 1] == 'X')) p += 2;
+            const std::string digits = tok.substr(p);
+            uint64_t u = 0;
+            if (digits.empty() || digits.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
+                !ParseHexU64(digits, u))
+            {
+                error = "\"" + tok + "\" isn't a hex offset (or ? for any)";
+                return false;
+            }
+            if (u > 0x7FFFFFFF)
+            {
+                error = "\"" + tok + "\" is too large for an offset";
+                return false;
+            }
+            pathOrder.push_back(neg ? -(int64_t)u : (int64_t)u);
+        }
+        if (last) break;
+        i = j + 1;
+    }
+    if (pathOrder.size() > 16)
+    {
+        error = "more than 16 offsets";
+        return false;
+    }
+    out.assign(pathOrder.rbegin(), pathOrder.rend());
+    return true;
+}
+
+std::string FormatEndOffsets(const EndOffsets& ends)
+{
+    std::string s;
+    for (size_t i = ends.size(); i-- > 0;)
+    {
+        if (!s.empty()) s += ", ";
+        s += ends[i] ? SignedHex(*ends[i]) : "?";
+    }
+    return s;
+}
+
 // ---------------------------------------------------------------------------
 // Job plumbing
 
@@ -220,6 +298,7 @@ void PointerScanner::Reset()
     m_results.clear();
     m_stats = {};
     m_lastTarget = 0;
+    m_ends.clear();
     m_lastError.clear();
     m_rescanBefore = 0;
     m_generation++;
@@ -236,6 +315,14 @@ bool PointerScanner::Start(const Process& proc, const PointerScanOptions& opts, 
     if (opts.maxOffset > 0x7FFFFFFF) { error = "Max offset is too large."; return false; }
     if (opts.maxResults == 0) { error = "Max results must be at least 1."; return false; }
     if (opts.target > proc.MaxAddress()) { error = "The target is outside the process's address space."; return false; }
+    if ((int)opts.endOffsets.size() > opts.maxDepth)
+    {
+        error = "The path ending has " + std::to_string(opts.endOffsets.size()) + " offsets, more than the max depth (" +
+                std::to_string(opts.maxDepth) + ").";
+        return false;
+    }
+    for (const auto& e : opts.endOffsets)
+        if (e && (*e > 0x7FFFFFFF || *e < -0x7FFFFFFF)) { error = "An ending offset is too large."; return false; }
 
     if (m_thread.joinable()) m_thread.join();
     m_cancel = false;
@@ -248,13 +335,29 @@ bool PointerScanner::Start(const Process& proc, const PointerScanOptions& opts, 
         m_phase = "Starting";
         m_jobRescan = false;
         m_pendingReady = false;
+        m_pendingEnds = opts.endOffsets;
+        m_pendingHasEnds = true;
     }
     const DWORD pid = proc.Pid();
     m_thread = std::thread([this, pid, opts]() { Run(pid, opts); });
     return true;
 }
 
-bool PointerScanner::StartRescan(const Process& proc, Keep keep, std::string& error, uint64_t newTarget)
+// The ending paths have after filtering by `filter` when they already had `known`: per level, the
+// filter's offset where it gives one, else what was known.
+static EndOffsets MergeEnds(const EndOffsets& known, const EndOffsets& filter)
+{
+    EndOffsets m(std::max(known.size(), filter.size()));
+    for (size_t i = 0; i < m.size(); i++)
+    {
+        if (i < filter.size() && filter[i]) m[i] = filter[i];
+        else if (i < known.size()) m[i] = known[i];
+    }
+    return m;
+}
+
+bool PointerScanner::StartRescan(const Process& proc, Keep keep, std::string& error, uint64_t newTarget,
+                                 const EndOffsets& ends)
 {
     if (m_busy) { error = "A pointer scan is already running."; return false; }
     if (!proc.IsOpen()) { error = "No process attached."; return false; }
@@ -272,18 +375,21 @@ bool PointerScanner::StartRescan(const Process& proc, Keep keep, std::string& er
         m_jobRescan = true;
         m_pendingReady = false;
         m_pendingTarget = newTarget;
+        m_pendingHasEnds = !ends.empty();
+        if (m_pendingHasEnds) m_pendingEnds = MergeEnds(m_ends, ends);
     }
     const DWORD pid = proc.Pid();
     std::vector<PointerChain> copy = m_results; // the worker owns its copy; the UI keeps showing these
-    m_thread = std::thread([this, pid, c = std::move(copy), keep = std::move(keep)]() mutable {
-        RunRescan(pid, std::move(c), std::move(keep));
+    m_thread = std::thread([this, pid, c = std::move(copy), keep = std::move(keep), ends]() mutable {
+        RunRescan(pid, std::move(c), std::move(keep), std::move(ends));
     });
     return true;
 }
 
-bool PointerScanner::StartRescanAddress(const Process& proc, uint64_t newTarget, std::string& error)
+bool PointerScanner::StartRescanAddress(const Process& proc, uint64_t newTarget, std::string& error,
+                                        const EndOffsets& ends)
 {
-    return StartRescan(proc, [newTarget](const Process&, uint64_t r) { return r == newTarget; }, error, newTarget);
+    return StartRescan(proc, [newTarget](const Process&, uint64_t r) { return r == newTarget; }, error, newTarget, ends);
 }
 
 void PointerScanner::Finish(std::unique_ptr<std::vector<PointerChain>> res, const PointerScanStats* stats, double ms,
@@ -315,6 +421,7 @@ bool PointerScanner::Update()
         m_pending.reset();
         if (m_pendingHasStats) m_stats = m_pendingStats;
         if (m_pendingTarget) m_lastTarget = m_pendingTarget;
+        if (m_pendingHasEnds) m_ends = m_pendingEnds;
         m_generation++;
     }
     m_lastMs = m_pendingMs;
@@ -500,10 +607,16 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
 
         // --- Levels ---
         const int64_t maxOff = (int64_t)o.maxOffset;
+        // Level k adds the k-th offset from the end: a given ending pins it to one value, which is where
+        // the pruning comes from (each level only holds slots that can still end the right way).
         auto windowFor = [&](int k) {
-            if (k == 1 && o.knownLastOffset) return Window{ o.lastOffset, o.lastOffset };
+            const size_t i = (size_t)(k - 1);
+            if (i < o.endOffsets.size() && o.endOffsets[i]) return Window{ *o.endOffsets[i], *o.endOffsets[i] };
             return Window{ o.allowNegative ? -maxOff : 0, maxOff };
         };
+        // A path of k reads has k offsets, so with an ending of n offsets a static slot on a level below n
+        // can't start a path: walk through it like any other slot instead.
+        const int minLevel = std::max<int>(1, (int)o.endOffsets.size());
         auto isStatic = [&](uint64_t a) { return FindStatic(statics, a) >= 0; };
 
         std::vector<Level> levels(1);
@@ -563,7 +676,7 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
             std::sort(std::execution::par_unseq, lv.nodes.begin(), lv.nodes.end(),
                       [](const Entry& a, const Entry& b) { return a.l < b.l; });
             lv.isStatic.resize(n);
-            for (size_t i = 0; i < n; i++) lv.isStatic[i] = isStatic(lv.nodes[i].l) ? 1 : 0;
+            for (size_t i = 0; i < n; i++) lv.isStatic[i] = k >= minLevel && isStatic(lv.nodes[i].l) ? 1 : 0;
 
             // Path counts: a node's count is the sum over its children; prefix sums make that one subtraction.
             lv.prefix.resize(n + 1);
@@ -702,7 +815,7 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
     catch (const std::bad_alloc&)
     {
         Finish(nullptr, nullptr, elapsed(),
-               "Out of memory. Lower the max depth or max offset, give the last offset, or keep stop-at-static on.", 0);
+               "Out of memory. Lower the max depth or max offset, give the offsets the path ends with, or keep stop-at-static on.", 0);
     }
     catch (const std::exception& e)
     {
@@ -713,7 +826,7 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
 // ---------------------------------------------------------------------------
 // Rescans
 
-void PointerScanner::RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep keep)
+void PointerScanner::RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep keep, EndOffsets ends)
 {
     const auto t0 = std::chrono::steady_clock::now();
     auto elapsed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
@@ -736,6 +849,7 @@ void PointerScanner::RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep
             for (size_t i = b; i < e && !m_cancel; i++)
             {
                 PointerChain& ch = chains[i];
+                if (!ch.EndsWith(ends)) continue; // the wrong ending: not even read
                 uint64_t r = 0, base = 0;
                 if (Resolve(proc, ch, r, &base, &tops) && keep(proc, r))
                 {
@@ -759,21 +873,24 @@ void PointerScanner::RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep
     }
 }
 
-size_t PointerScanner::Filter(const Process& proc, uint64_t newTarget)
+size_t PointerScanner::Filter(const Process& proc, uint64_t newTarget, const EndOffsets& ends)
 {
-    const size_t n = FilterWhere(proc, [newTarget](const Process&, uint64_t r) { return r == newTarget; });
+    if (m_busy) return m_results.size();
+    const size_t n = FilterWhere(proc, [newTarget](const Process&, uint64_t r) { return r == newTarget; }, ends);
     m_lastTarget = newTarget;
     return n;
 }
 
-size_t PointerScanner::FilterWhere(const Process& proc, const Keep& keep)
+size_t PointerScanner::FilterWhere(const Process& proc, const Keep& keep, const EndOffsets& ends)
 {
     if (m_busy) return m_results.size(); // a job is about to replace them anyway
     const std::vector<uint64_t> tops = proc.ThreadStackTops();
     std::vector<PointerChain> kept;
     kept.reserve(m_results.size());
+    if (!ends.empty()) m_ends = MergeEnds(m_ends, ends);
     for (auto& ch : m_results)
     {
+        if (!ch.EndsWith(ends)) continue;
         uint64_t r = 0, base = 0;
         if (Resolve(proc, ch, r, &base, &tops) && keep(proc, r))
         {
@@ -791,7 +908,8 @@ size_t PointerScanner::FilterWhere(const Process& proc, const Keep& keep)
 // ---------------------------------------------------------------------------
 // Files
 //
-// A header line, a target line, then one path per line (numbers hex, offsets signed):
+// A header line, a target line, optionally the ending every path has (ends|8, ?, 18, path order), then
+// one path per line (numbers hex, offsets signed):
 //   M|module|baseOffset|off,off,...     a module base
 //   T|thread|baseOffset|off,off,...     THREADSTACKn base (baseOffset is negative)
 //   A|address|off,off,...               an absolute base (only valid in the same run of the game)
@@ -805,6 +923,7 @@ bool PointerScanner::Save(const std::wstring& path, std::string& error) const
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) { error = "can't write the file"; return false; }
     f << kPtrFileHeader2 << "\n" << "target|" << ToHex(m_lastTarget) << "\n";
+    if (!m_ends.empty()) f << "ends|" << FormatEndOffsets(m_ends) << "\n";
     for (const auto& ch : m_results)
     {
         switch (ch.kind)
@@ -848,6 +967,7 @@ bool PointerScanner::Load(const std::wstring& path, std::string& error)
 
     std::vector<PointerChain> chains;
     uint64_t target = 0;
+    EndOffsets ends;
     int lineNo = 1;
     while (std::getline(f, line))
     {
@@ -856,6 +976,16 @@ bool PointerScanner::Load(const std::wstring& path, std::string& error)
         if (line.empty()) continue;
         const auto parts = split(line, '|');
         if (parts.size() == 2 && parts[0] == "target") { ParseHexU64(parts[1], target); continue; }
+        if (!v1 && parts.size() == 2 && parts[0] == "ends")
+        {
+            std::string e;
+            if (!ParseEndOffsets(parts[1], ends, e))
+            {
+                error = "line " + std::to_string(lineNo) + ": bad path ending (" + e + ")";
+                return false;
+            }
+            continue;
+        }
         PointerChain ch;
         std::string offs;
         bool ok = false;
@@ -897,6 +1027,7 @@ bool PointerScanner::Load(const std::wstring& path, std::string& error)
     }
     m_results = std::move(chains);
     m_lastTarget = target;
+    m_ends = std::move(ends);
     m_stats = {};
     m_rescanBefore = 0;
     m_generation++;
