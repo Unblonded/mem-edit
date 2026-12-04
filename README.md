@@ -45,9 +45,15 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
   Attaches as a debugger and sets a hardware breakpoint (DR0–DR3, so up to 4 at once) on every thread. Each instruction
   that touches the address is listed with a hit count, Zydis disassembly, and the registers at that moment. You can NOP
   an instruction out and restore it later. Closing the last window detaches without stopping the target.
-- **Pointer scan** – finds static `module+offset -> ... -> address` paths to a value. After the game restarts,
-  *Keep still-valid* keeps only the paths that still reach it, by its new address or just by the value it holds now
-  (no need to find the address again). Paths save to / load from `.x90p` files, so they survive closing x90 too.
+- **Pointer scan** – finds static `module+offset -> ... -> address` paths to a value: every path within the max
+  depth / max offset (negative offsets optional), shortest first, from module images and optionally thread stacks
+  (`THREADSTACK0-1A8`), multithreaded and cancellable, each one re-checked against the live game. *Ends with* (like
+  Cheat Engine's "pointers must end with specific offsets") takes the offsets a path must end with, e.g. `8, ?, 18`
+  (the last one from "find what writes"); each given offset prunes a whole level of the search, and rescans apply it
+  too. After the game restarts, *Keep still-valid* keeps only the paths that
+  still reach it, by its new address or just by the value it holds now (no need to find the address again). Paths
+  save to / load from `.x90p` files, so they survive closing x90 too. `tests\build_pointerscan_test.ps1` checks it
+  against TestTarget (and an independent brute-force search).
 - **Cheat tables** – x90 remembers the table you used with each game and opens it again when you attach (a setting).
   When a game update breaks an `aobscan` signature, the signature check finds the closest code now and offers to
   write a fresh signature into the script, one at a time or all the clear-cut ones at once.

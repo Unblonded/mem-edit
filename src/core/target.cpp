@@ -197,8 +197,13 @@ void Process::Close()
     m_pid = 0;
     m_name.clear();
     m_suspended = false;
-    std::lock_guard<std::mutex> lock(m_modMutex);
-    m_modules.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_modMutex);
+        m_modules.clear();
+    }
+    std::lock_guard<std::mutex> lock(m_stackMutex);
+    m_stackTops.clear();
+    m_stackTopsTick = 0;
 }
 
 bool Process::IsAlive() const
@@ -399,6 +404,107 @@ bool Process::FindModule(const std::string& rawName, ModuleInfo& out) const
     return false;
 }
 
+namespace
+{
+struct ThreadBasicInfo // THREAD_BASIC_INFORMATION
+{
+    LONG exitStatus;
+    PVOID tebBaseAddress;
+    struct { HANDLE process, thread; } clientId;
+    ULONG_PTR affinityMask;
+    LONG priority;
+    LONG basePriority;
+};
+typedef LONG(NTAPI* NtQueryInformationThreadFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+} // namespace
+
+std::vector<uint64_t> Process::ThreadStackTops() const
+{
+    std::vector<uint64_t> tops;
+    if (!m_handle) return tops;
+    static auto query = (NtQueryInformationThreadFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+    if (!query) return tops;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return tops;
+    // The kernel32 a WOW64 game's threads run through is the 32-bit one, below 4 GB.
+    ModuleInfo k32;
+    bool haveK32 = false;
+    {
+        std::lock_guard<std::mutex> lock(m_modMutex);
+        for (const auto& m : m_modules)
+            if (_stricmp(m.name.c_str(), "kernel32.dll") == 0 && m.base + m.size - 1 <= MaxAddress())
+            {
+                k32 = m;
+                haveK32 = true;
+                break;
+            }
+    }
+    THREADENTRY32 te{ sizeof(te) };
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+    {
+        if (te.th32OwnerProcessID != m_pid) continue;
+        HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (!th) th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        uint64_t top = 0;
+        if (th)
+        {
+            ThreadBasicInfo tbi{};
+            if (query(th, 0 /*ThreadBasicInformation*/, &tbi, sizeof(tbi), nullptr) >= 0 && tbi.tebBaseAddress)
+            {
+                const uint64_t teb = (uint64_t)tbi.tebBaseAddress;
+                if (m_is64)
+                    ReadExact(teb + 8, &top, 8); // NT_TIB64.StackBase
+                else
+                {
+                    uint32_t t32 = 0; // a WOW64 thread's 32-bit TEB sits 0x2000 past its 64-bit one
+                    if (ReadExact(teb + 0x2000 + 4, &t32, 4)) top = t32; // NT_TIB32.StackBase
+                }
+            }
+            CloseHandle(th);
+        }
+        // Windows starts each thread a random distance below StackBase, so StackBase itself doesn't keep
+        // the thread's frames at a fixed offset across runs. Anchor at the outermost return address into
+        // kernel32 (BaseThreadInitThunk calling the thread's start routine) instead: everything the
+        // thread's own code keeps on its stack sits a fixed distance below that. Falls back to StackBase.
+        if (top && haveK32)
+        {
+            const int ps = PointerSize();
+            uint8_t buf[0x1000];
+            const uint64_t lo = top - sizeof(buf);
+            if (ReadExact(lo, buf, sizeof(buf)))
+                for (int off = (int)sizeof(buf) - ps; off >= 0; off -= ps)
+                {
+                    uint64_t v = 0;
+                    memcpy(&v, buf + off, ps);
+                    if (v >= k32.base && v < k32.base + k32.size)
+                    {
+                        top = lo + off;
+                        break;
+                    }
+                }
+        }
+        // Keep a slot for a thread we can't read, so later threads keep their numbers.
+        tops.push_back(top);
+    }
+    CloseHandle(snap);
+    return tops;
+}
+
+bool Process::ThreadStackTop(int index, uint64_t& out) const
+{
+    if (index < 0) return false;
+    std::lock_guard<std::mutex> lock(m_stackMutex);
+    const ULONGLONG now = GetTickCount64();
+    if (m_stackTops.empty() || now - m_stackTopsTick > 1000)
+    {
+        m_stackTops = ThreadStackTops();
+        m_stackTopsTick = now;
+    }
+    if (index >= (int)m_stackTops.size() || !m_stackTops[index]) return false;
+    out = m_stackTops[index];
+    return true;
+}
+
 typedef LONG(NTAPI* NtProcFn)(HANDLE);
 
 static NtProcFn GetNtFn(const char* name)
@@ -518,6 +624,14 @@ struct ExprParser
         if (proc.FindModule(tok, m))
         {
             out = m.base;
+            return true;
+        }
+        // THREADSTACKn: the top of the n-th thread's stack (pointer scan bases).
+        if (tok.size() > 11 && _strnicmp(tok.c_str(), "THREADSTACK", 11) == 0 &&
+            tok.find_first_not_of("0123456789", 11) == std::string::npos)
+        {
+            const int n = atoi(tok.c_str() + 11);
+            if (!proc.ThreadStackTop(n, out)) return Fail("No thread " + tok.substr(11) + " in the target");
             return true;
         }
         if (tok[0] == '#')

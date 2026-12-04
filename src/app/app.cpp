@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <psapi.h>
+#include <array>
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -470,6 +471,10 @@ void App::Detach()
     StopUnityFind();
     m_unity.Reset();
     m_strScan.Reset();
+    // A pointer scan reads the game through its own handle; stop it, but keep its paths for a rescan
+    // after the game restarts.
+    m_ptrScan.Cancel();
+    m_watchPtrScan.Cancel();
     m_strSel = -1;
     m_strViewFor = nullptr;
     m_strModule.clear();
@@ -694,6 +699,8 @@ void App::RegisterSettings()
         else if (strncmp(line, "CppLibs=", 8) == 0) app->m_cppLibs = line + 8;
         else if (strncmp(line, "PtrMaxOffset=", 13) == 0)
             snprintf(app->m_ptrMaxOffset, sizeof(app->m_ptrMaxOffset), "%s", line + 13);
+        else if (strncmp(line, "PtrEndOffsets=", 14) == 0)
+            snprintf(app->m_ptrEnds, sizeof(app->m_ptrEnds), "%s", line + 14);
         else if (const char* eq = strchr(line, '='))
         {
             const std::string key(line, eq - line);
@@ -725,6 +732,7 @@ void App::RegisterSettings()
         out->appendf("KeepUndo=%d\n", app->m_scanner.KeepUndo() ? 1 : 0);
         out->appendf("TempFile=%d\n", app->m_scanner.UseTempFile() ? 1 : 0);
         out->appendf("PtrMaxOffset=%s\n", app->m_ptrMaxOffset);
+        out->appendf("PtrEndOffsets=%s\n", app->m_ptrEnds);
         if (!app->m_lastProcName.empty()) out->appendf("LastProcess=%s\n", app->m_lastProcName.c_str());
         for (const auto& [game, path] : app->m_gameTables) out->appendf("GameTable=%s|%s\n", game.c_str(), path.c_str());
         for (const auto& t : app->m_cppTabs) out->appendf("CppTab=%s|%s\n", t.name.c_str(), t.file.c_str());
@@ -737,6 +745,8 @@ void App::RegisterSettings()
     };
     ImGui::AddSettingsHandler(&h);
 }
+
+static std::string PtrCount(double n); // "1,234,567" (pointer scan counts)
 
 std::vector<App::SavedSetting> App::SettingsTable()
 {
@@ -762,7 +772,10 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // Debugger, pointer scan, AOB scan, signatures
         I("Debugger", m_debuggerMode, 0, 1),
         I("PtrMaxDepth", m_ptrMaxDepth, 1, 16), B("PtrAllowNegative", m_ptrAllowNeg),
-        B("PtrLastOffsetKnown", m_ptrUseLastOff),
+        B("PtrEndsWith", m_ptrUseEnds), I("PtrMaxResults", m_ptrMaxResults, 1, 10000000),
+        B("PtrThreadStacks", m_ptrThreadStacks), I("PtrStackThreads", m_ptrStackThreads, 1, 64),
+        I("PtrStackSize", m_ptrStackSize, 0x10, 0x100000), B("PtrStopAtStatic", m_ptrStopAtStatic),
+        B("PtrSkipCode", m_ptrSkipCode), B("PtrIncludeMapped", m_ptrIncludeMapped), B("PtrPause", m_ptrPause),
         B("AobExecutableOnly", m_aobExecOnly), B("AobWritableOnly", m_aobWritableOnly),
         B("AobMapped", m_aobIncludeMapped),
         B("SigWildcardRelative", m_sigOpts.wildcardRelative), B("SigWildcardWide", m_sigOpts.wildcardWide),
@@ -792,6 +805,7 @@ uint64_t App::SettingsHash()
     mix(m_scanner.KeepUndo());
     mix(m_scanner.UseTempFile());
     for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
+    for (const char* c = m_ptrEnds; *c; c++) mix((uint8_t)*c);
     for (char c : m_lastProcName) mix((uint8_t)c);
     for (const auto& [game, path] : m_gameTables)
     {
@@ -1019,6 +1033,43 @@ void App::DrawSettings()
         ImGui::SetNextItemWidth(fieldW);
         ImGui::InputText("Max offset (hex)", m_ptrMaxOffset, sizeof(m_ptrMaxOffset), ImGuiInputTextFlags_CharsHexadecimal);
         ImGui::Checkbox("Allow negative offsets", &m_ptrAllowNeg);
+        ImGui::Checkbox("Paths end with", &m_ptrUseEnds);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!m_ptrUseEnds);
+        ImGui::SetNextItemWidth(fieldW);
+        ImGui::InputTextWithHint("##ptrendsset", "8, ?, 18", m_ptrEnds, sizeof(m_ptrEnds));
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Hex offsets in path order, the last one last; ? = any offset at that level. Only paths\n"
+                              "ending with them are searched, and Keep still-valid drops the others.");
+        ImGui::SetNextItemWidth(fieldW);
+        if (ImGui::InputInt("Max results", &m_ptrMaxResults, 1000, 10000)) m_ptrMaxResults = ImClamp(m_ptrMaxResults, 1, 10000000);
+        ImGui::SetItemTooltip("Paths kept, shortest first. The total found is still counted.");
+        ImGui::Checkbox("Stop at static slots", &m_ptrStopAtStatic);
+        ImGui::SetItemTooltip("Don't continue a path through a slot in a module: [[game.exe+A]+8]+10 where game.exe+A\n"
+                              "points into the module is a longer spelling of a shorter static path. Off finds every\n"
+                              "path, many more of them.");
+        ImGui::Checkbox("Thread stacks as bases", &m_ptrThreadStacks);
+        ImGui::SetItemTooltip("Also start paths near the top of a thread's stack (THREADSTACK0-1A8): the locals of a\n"
+                              "game's main loop. The thread number is its creation order, main thread first.");
+        ImGui::BeginDisabled(!m_ptrThreadStacks);
+        ImGui::Indent();
+        ImGui::SetNextItemWidth(fieldW);
+        if (ImGui::InputInt("Threads", &m_ptrStackThreads)) m_ptrStackThreads = ImClamp(m_ptrStackThreads, 1, 64);
+        ImGui::SetNextItemWidth(fieldW);
+        if (ImGui::InputScalar("Stack bytes (hex)", ImGuiDataType_S32, &m_ptrStackSize, nullptr, nullptr, "%X",
+                               ImGuiInputTextFlags_CharsHexadecimal))
+            m_ptrStackSize = ImClamp(m_ptrStackSize, 0x10, 0x100000);
+        ImGui::Unindent();
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Ignore code pages", &m_ptrSkipCode);
+        ImGui::SetItemTooltip("Read-only executable memory neither holds nor is the target of pointer-path links:\n"
+                              "skipping it makes the scan faster and smaller.");
+        ImGui::SameLine();
+        ImGui::Checkbox("Mapped memory##ptr", &m_ptrIncludeMapped);
+        ImGui::SetItemTooltip("Also look for pointers in mapped (file / shared) memory.");
+        ImGui::Checkbox("Pause the game while reading its memory", &m_ptrPause);
+        ImGui::SetItemTooltip("Suspends the game for the snapshot (usually under a second), so every pointer is read\n"
+                              "at the same moment. Paths that changed while reading are dropped either way.");
         ImGui::SeparatorText("AOB scan");
         ImGui::Checkbox("Executable only##aob", &m_aobExecOnly);
         ImGui::SameLine();
@@ -1712,15 +1763,14 @@ void App::Frame()
                 std::to_string((int)m_scanner.LastDurationMs()) + " ms");
     }
 
-    bool ptrWasBusy = m_ptrScan.Busy();
-    m_ptrScan.Update();
-    if (ptrWasBusy && !m_ptrScan.Busy())
+    if (m_ptrScan.Update()) // a scan or rescan just finished and its results are in
     {
-        if (!m_ptrScan.LastError().empty()) Log("Pointer scan: " + m_ptrScan.LastError());
-        else
-            Log("Pointer scan: " + std::to_string(m_ptrScan.Results().size()) + " paths from " +
-                std::to_string(m_ptrScan.PointerMapSize()) + " pointers in " +
-                std::to_string((int)m_ptrScan.LastDurationMs()) + " ms");
+        if (!m_ptrScan.LastError().empty()) m_ptrStatus = m_ptrScan.LastError();
+        else if (m_ptrScan.LastWasRescan())
+            m_ptrStatus = PtrCount((double)m_ptrScan.Results().size()) + " of " + PtrCount((double)m_ptrScan.RescanBefore()) +
+                          " paths " + m_ptrRescanWhat;
+        else m_ptrStatus = PointerScanSummary();
+        Log("Pointer scan: " + m_ptrStatus);
     }
 
     bool aobWasBusy = m_aob.Busy();
@@ -2705,9 +2755,11 @@ void App::WatchResolvePointer(int idx, bool toTable)
     if (!w.resolved) return;
     PointerScanOptions opts;
     opts.target = w.address;
-    opts.maxDepth = 4;
-    opts.maxOffset = 0x800;
-    opts.staticOnly = true;
+    opts.maxDepth = std::min(m_ptrMaxDepth, 5);
+    uint64_t maxOff = 0;
+    opts.maxOffset = ParseHexU64(m_ptrMaxOffset, maxOff) && maxOff && maxOff <= 0x1000000 ? maxOff : 0x1000;
+    opts.allowNegative = m_ptrAllowNeg;
+    opts.skipCode = m_ptrSkipCode;
     opts.maxResults = 500;
     std::string err;
     if (m_watchPtrScan.Start(m_proc, opts, err))
@@ -2747,7 +2799,7 @@ void App::WatchPollResolve()
     const PointerChain* best = nullptr;
     for (const auto& ch : results)
     {
-        if (!ch.staticBase) continue;
+        if (!ch.Static()) continue;
         if (!best || ch.offsets.size() < best->offsets.size()) best = &ch;
     }
 
@@ -6033,10 +6085,13 @@ void App::OpenPointerScan(uint64_t target, const int64_t* knownLastOffset)
     m_showPtrScan = true;
     snprintf(m_ptrTarget, sizeof(m_ptrTarget), "%llX", (unsigned long long)target);
     m_ptrOpts.target = target;
-    m_ptrUseLastOff = knownLastOffset != nullptr;
     if (knownLastOffset)
-        snprintf(m_ptrLastOff, sizeof(m_ptrLastOff), "%s%llX", *knownLastOffset < 0 ? "-" : "",
-                 (unsigned long long)(*knownLastOffset < 0 ? -*knownLastOffset : *knownLastOffset));
+    {
+        // Only the last offset is known from the instruction; the levels above it are open.
+        m_ptrUseEnds = true;
+        snprintf(m_ptrEnds, sizeof(m_ptrEnds), "%s", FormatEndOffsets(EndOffsets{ *knownLastOffset }).c_str());
+    }
+    else m_ptrUseEnds = false;
     ImGui::SetWindowFocus(kWinPtrScan);
 }
 
@@ -6053,99 +6108,215 @@ void App::DrawPointerScanFrom(uint64_t target, const TraceHit& h)
                           (unsigned long long)(h.fieldOffset < 0 ? -h.fieldOffset : h.fieldOffset));
 }
 
+// Thousands separators for the pointer scan's counts.
+static std::string PtrCount(double n)
+{
+    if (n >= 1e15) { char b[32]; snprintf(b, sizeof(b), "%.2e", n); return b; }
+    std::string s = std::to_string((unsigned long long)(n + 0.5));
+    for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert((size_t)i, ",");
+    return s;
+}
+
+std::string App::PointerScanSummary() const
+{
+    const PointerScanStats& st = m_ptrScan.Stats();
+    std::string s = PtrCount((double)m_ptrScan.Results().size()) + (m_ptrScan.Results().size() == 1 ? " path" : " paths");
+    if (st.truncatedResults) s += " (the first of about " + PtrCount(st.totalPaths) + ")";
+    if (!m_ptrScan.Ends().empty()) s += " ending ..." + FormatEndOffsets(m_ptrScan.Ends());
+    s += ", " + std::to_string(st.depthReached) + " levels, " + PtrCount((double)st.mapSize) + " pointers, " +
+         std::to_string((int)m_ptrScan.LastDurationMs()) + " ms";
+    if (st.droppedLive) s += "; " + PtrCount((double)st.droppedLive) + " changed while scanning and were dropped";
+    if (st.truncatedNodes) s += "; stopped at level " + std::to_string(st.depthReached) + " (search too large)";
+    return s;
+}
+
 void App::PointerRescan()
 {
-    const size_t before = m_ptrScan.Results().size();
-    size_t left = 0;
+    std::string err;
+    // With "ends with" ticked, a rescan also narrows the list to that ending (e.g. paths loaded from a
+    // file, or a scan made before the ending was known).
+    EndOffsets ends;
+    if (m_ptrUseEnds && !ParseEndOffsets(m_ptrEnds, ends, err))
+    {
+        m_ptrStatus = "Bad path ending: " + err;
+        return;
+    }
+    const std::string endsWhat = ends.empty() ? std::string() : " and end with " + FormatEndOffsets(ends);
     if (m_ptrRescanBy == 0)
     {
         uint64_t nt = 0;
-        std::string err;
         if (!EvaluateAddress(m_proc, m_ptrNewTarget, nt, &err))
         {
             m_ptrStatus = "Bad new address: " + err;
             return;
         }
-        left = m_ptrScan.Filter(m_proc, nt);
-        m_ptrStatus = std::to_string(left) + " of " + std::to_string(before) + " paths still reach " + ToHex(nt);
+        m_ptrRescanWhat = "still reach " + ToHex(nt) + endsWhat;
+        if (!m_ptrScan.StartRescanAddress(m_proc, nt, err, ends)) m_ptrStatus = err;
+        else m_ptrStatus = "Checking paths...";
+        return;
     }
-    else
+    const ValueType t = m_ptrValueType;
+    const size_t size = ValueTypeSize(t);
+    const ParsedValue pv = ParseValue(t, m_ptrValue, false);
+    if (!IsNumeric(t) || !size || size > 8 || !pv.ok || pv.bytes.size() < size)
     {
-        const ValueType t = m_ptrValueType;
-        const size_t size = ValueTypeSize(t);
-        const ParsedValue pv = ParseValue(t, m_ptrValue, false);
-        if (!IsNumeric(t) || !size || size > 8 || !pv.ok || pv.bytes.size() < size)
-        {
-            m_ptrStatus = std::string("Not a valid ") + ValueTypeName(t) + ": " + m_ptrValue;
-            return;
-        }
-        const double want = NumericAsDouble(t, pv.bytes.data());
-        left = m_ptrScan.FilterWhere(m_proc, [&](uint64_t a) {
-            uint8_t buf[8] = {};
-            if (!m_proc.ReadExact(a, buf, size)) return false;
-            if (IsFloat(t)) return std::fabs(NumericAsDouble(t, buf) - want) <= pv.floatTolerance;
-            return memcmp(buf, pv.bytes.data(), size) == 0;
-        });
-        m_ptrStatus = std::to_string(left) + " of " + std::to_string(before) + " paths end on " + m_ptrValue;
+        m_ptrStatus = std::string("Not a valid ") + ValueTypeName(t) + ": " + m_ptrValue;
+        return;
     }
-    Log("Pointer scan: " + m_ptrStatus);
+    // Captured by value: this runs on the rescan's worker threads.
+    const double want = NumericAsDouble(t, pv.bytes.data());
+    const double tol = pv.floatTolerance;
+    uint8_t bytes[8] = {};
+    memcpy(bytes, pv.bytes.data(), size);
+    std::array<uint8_t, 8> wantBytes;
+    memcpy(wantBytes.data(), bytes, 8);
+    auto keep = [t, size, want, tol, wantBytes](const Process& p, uint64_t a) {
+        uint8_t buf[8] = {};
+        if (!p.ReadExact(a, buf, size)) return false;
+        if (IsFloat(t)) return std::fabs(NumericAsDouble(t, buf) - want) <= tol;
+        return memcmp(buf, wantBytes.data(), size) == 0;
+    };
+    m_ptrRescanWhat = std::string("lead to the value ") + m_ptrValue + endsWhat;
+    if (!m_ptrScan.StartRescan(m_proc, keep, err, 0, ends)) m_ptrStatus = err;
+    else m_ptrStatus = "Checking paths...";
 }
 
 void App::DrawPointerScan()
 {
-    ImGui::SetNextWindowSize(ImVec2(Px(640), Px(460)), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(Px(760), Px(520)), ImGuiCond_FirstUseEver);
     if (!Glass::BeginPanel(kWinPtrScan, &m_showPtrScan)) return;
 
-    ImGui::TextDisabled("Finds static pointer paths (module+offset -> ... -> address) that survive a restart.");
+    const bool busy = m_ptrScan.Busy();
+    const bool attached = m_proc.IsOpen();
+    // Room for the "ends with" checkbox (box, inner gap, label) plus a gap, so the inputs line up after it.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float labelW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("ends with").x +
+                         style.ItemSpacing.x * 2 + style.WindowPadding.x;
+
+    ImGui::TextDisabled("Finds pointer paths (module+offset -> ... -> address) that survive a restart of the game.");
     ImGui::Spacing();
 
-    ImGui::SetNextItemWidth(Px(200));
-    ImGui::InputText("target", m_ptrTarget, sizeof(m_ptrTarget));
+    ImGui::BeginDisabled(busy);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Target");
+    ImGui::SameLine(labelW);
+    ImGui::SetNextItemWidth(Px(220));
+    ImGui::InputTextWithHint("##ptrtarget", "address or expression", m_ptrTarget, sizeof(m_ptrTarget));
+    ImGui::SetItemTooltip("The address to find paths to: hex, or an expression like [game.exe+1F00]+18.");
     ImGui::SameLine();
-    ImGui::TextDisabled("hex, or an expression");
+    ImGui::SetNextItemWidth(Px(90));
+    if (ImGui::BeginCombo("##ptrvtype", ValueTypeName(m_ptrValueType)))
+    {
+        for (int t = (int)ValueType::Int8; t <= (int)ValueType::Double; t++)
+            if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_ptrValueType == t)) m_ptrValueType = (ValueType)t;
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("The value's type: for the Value column, rescans by value, and entries added to the list.");
 
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Max depth");
+    ImGui::SameLine(labelW);
     ImGui::SetNextItemWidth(Px(120));
-    ImGui::SliderInt("max depth", &m_ptrMaxDepth, 1, 7);
+    ImGui::SliderInt("##ptrdepth", &m_ptrMaxDepth, 1, 16, "%d levels", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetItemTooltip("Pointer reads per path. Each level multiplies the work: 4 to 6 finds most game values.");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(Px(100));
-    ImGui::InputText("max offset", m_ptrMaxOffset, sizeof(m_ptrMaxOffset));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("max offset");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(Px(90));
+    ImGui::InputText("##ptrmaxoff", m_ptrMaxOffset, sizeof(m_ptrMaxOffset), ImGuiInputTextFlags_CharsHexadecimal);
+    ImGui::SetItemTooltip("Largest offset (hex) added at each level: about the size of the biggest structure.");
     ImGui::SameLine();
     ImGui::Checkbox("negative offsets", &m_ptrAllowNeg);
-    ImGui::Checkbox("last offset is", &m_ptrUseLastOff);
-    ImGui::SetItemTooltip("Known from \"find out what writes to this address\": the offset in the instruction's\n"
-                          "[register + offset]. Only paths ending with it are searched.");
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!m_ptrUseLastOff);
-    ImGui::SetNextItemWidth(Px(80));
-    ImGui::InputText("##lastoff", m_ptrLastOff, sizeof(m_ptrLastOff), ImGuiInputTextFlags_CharsNoBlank);
-    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Also offsets down to -max offset, for pointers into the middle of an object.");
 
-    const bool busy = m_ptrScan.Busy();
-    ImGui::BeginDisabled(busy || !m_proc.IsOpen());
-    if (ImGui::Button("Scan"))
+    ImGui::Checkbox("ends with", &m_ptrUseEnds);
+    ImGui::SetItemTooltip("Only paths ending with these offsets, as Cheat Engine's \"pointers must end with\n"
+                          "specific offsets\". The last one is known from \"find out what writes to this address\"\n"
+                          "(the offset in the instruction's [register + offset]); the ones before it from tracing\n"
+                          "further back. Each given offset prunes a whole level of the search: much faster, far\n"
+                          "fewer junk paths. Keep still-valid applies it too.");
+    ImGui::SameLine(labelW);
+    ImGui::BeginDisabled(!m_ptrUseEnds);
+    ImGui::SetNextItemWidth(Px(150));
+    ImGui::InputTextWithHint("##ptrends", "8, ?, 18", m_ptrEnds, sizeof(m_ptrEnds));
     {
-        uint64_t target = 0;
-        std::string err;
-        uint64_t maxOff = 0x800;
-        ParseHexU64(m_ptrMaxOffset, maxOff);
-        if (!EvaluateAddress(m_proc, m_ptrTarget, target, &err))
-            m_ptrStatus = "Bad target: " + err;
+        EndOffsets ends;
+        std::string e;
+        const bool ok = ParseEndOffsets(m_ptrEnds, ends, e);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            if (!ok) ImGui::SetTooltip("%s", e.c_str());
+            else if (ends.empty()) ImGui::SetTooltip("Hex offsets in path order, last one last; ? = any offset at that level.");
+            else
+            {
+                // Show the shape of the paths this allows: [[[base]+?]+8]+18
+                std::string shape(ends.size(), '[');
+                shape += "base";
+                for (size_t i = ends.size(); i-- > 0;)
+                    shape += "]" + (ends[i] ? (*ends[i] < 0 ? "" : std::string("+")) + FormatEndOffsets(EndOffsets{ *ends[i] }) : "+any");
+                ImGui::SetTooltip("Paths shaped ...%s\n(at least %zu levels)", shape.c_str(), ends.size());
+            }
+        }
+        if (!ok && m_ptrUseEnds)
+        {
+            ImGui::SameLine();
+            ErrorText("?");
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    {
+        // The rest lives in Settings > Pointers & AOB; say what's in effect and link there.
+        std::string what = "module";
+        if (m_ptrThreadStacks) what += " + thread stack";
+        what += " bases";
+        if (!m_ptrStopAtStatic) what += ", through static slots";
+        if (!m_ptrSkipCode) what += ", code pages";
+        if (m_ptrIncludeMapped) what += ", mapped";
+        if (m_ptrPause) what += ", game paused";
+        what += ", up to " + PtrCount((double)m_ptrMaxResults);
+        ImGui::TextDisabled("%s", what.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_SETTINGS "##ptropts"))
+        {
+            m_settingsPage = 6;
+            m_showSettings = true;
+        }
+        ImGui::SetItemTooltip("Pointer scan options (Settings > Pointers & AOB)");
+    }
+    ImGui::EndDisabled(); // busy
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(busy || !attached);
+    if (ImGui::Button(ICON_SEARCH " Scan"))
+    {
+        uint64_t target = 0, maxOff = 0;
+        EndOffsets ends;
+        std::string err, endErr;
+        if (!EvaluateAddress(m_proc, m_ptrTarget, target, &err)) m_ptrStatus = "Bad target: " + err;
+        else if (!ParseHexU64(m_ptrMaxOffset, maxOff) || maxOff == 0 || maxOff > 0x1000000)
+            m_ptrStatus = "Max offset must be a hex number from 1 to 1000000";
+        else if (m_ptrUseEnds && !ParseEndOffsets(m_ptrEnds, ends, endErr))
+            m_ptrStatus = "Bad path ending: " + endErr;
         else
         {
+            m_ptrOpts = PointerScanOptions();
             m_ptrOpts.target = target;
-            m_ptrOpts.maxDepth = m_ptrMaxDepth;
-            m_ptrOpts.maxOffset = maxOff ? maxOff : 0x800;
+            m_ptrOpts.maxDepth = ImClamp(m_ptrMaxDepth, 1, 16);
+            m_ptrOpts.maxOffset = maxOff;
             m_ptrOpts.allowNegative = m_ptrAllowNeg;
-            m_ptrOpts.knownLastOffset = m_ptrUseLastOff;
-            {
-                const bool neg = m_ptrLastOff[0] == '-';
-                uint64_t lv = 0;
-                ParseHexU64(m_ptrLastOff + (neg ? 1 : 0), lv);
-                m_ptrOpts.lastOffset = neg ? -(int64_t)lv : (int64_t)lv;
-            }
-            m_ptrOpts.staticOnly = true;
+            m_ptrOpts.endOffsets = ends;
+            m_ptrOpts.maxResults = (size_t)std::max(1, m_ptrMaxResults);
+            m_ptrOpts.threadStacks = m_ptrThreadStacks;
+            m_ptrOpts.stackThreads = m_ptrStackThreads;
+            m_ptrOpts.stackSize = (uint64_t)std::max(0x10, m_ptrStackSize);
+            m_ptrOpts.stopAtStatic = m_ptrStopAtStatic;
+            m_ptrOpts.skipCode = m_ptrSkipCode;
+            m_ptrOpts.includeMapped = m_ptrIncludeMapped;
+            m_ptrOpts.pauseTarget = m_ptrPause;
             if (!m_ptrScan.Start(m_proc, m_ptrOpts, err)) m_ptrStatus = err;
-            else m_ptrStatus = "Scanning...";
+            else m_ptrStatus.clear();
         }
     }
     ImGui::EndDisabled();
@@ -6157,12 +6328,15 @@ void App::DrawPointerScan()
         std::string err;
         if (PickFile(m_hwnd, false, L"Pointer paths (*.x90p)\0*.x90p\0All files\0*.*\0", L"x90p", path))
         {
-            if (m_ptrScan.Load(path, err))
+            m_ptrStatus = m_ptrScan.Load(path, err)
+                              ? PtrCount((double)m_ptrScan.Results().size()) + " paths loaded: Keep still-valid checks them"
+                              : "Could not load: " + err;
+            if (err.empty() && !m_ptrScan.Ends().empty())
             {
-                m_ptrSelected.clear(); // a different list: drop the old selection
-                m_ptrStatus = std::to_string(m_ptrScan.Results().size()) + " paths loaded";
+                // The paths were scanned with an ending: show it, so a new scan or a rescan keeps it.
+                m_ptrUseEnds = true;
+                snprintf(m_ptrEnds, sizeof(m_ptrEnds), "%s", FormatEndOffsets(m_ptrScan.Ends()).c_str());
             }
-            else m_ptrStatus = "Could not load: " + err;
         }
     }
     ImGui::SetItemTooltip("Open pointer paths saved earlier, to check which still work after a restart.");
@@ -6173,7 +6347,7 @@ void App::DrawPointerScan()
         std::wstring path;
         std::string err;
         if (PickFile(m_hwnd, true, L"Pointer paths (*.x90p)\0*.x90p\0", L"x90p", path))
-            m_ptrStatus = m_ptrScan.Save(path, err) ? "Saved " + std::to_string(m_ptrScan.Results().size()) + " paths"
+            m_ptrStatus = m_ptrScan.Save(path, err) ? "Saved " + PtrCount((double)m_ptrScan.Results().size()) + " paths"
                                                     : "Could not save: " + err;
     }
     ImGui::SetItemTooltip("Keep these paths in a file: after the game (or x90) restarts, Load them and\n"
@@ -6183,15 +6357,19 @@ void App::DrawPointerScan()
     if (busy)
     {
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) m_ptrScan.Cancel();
+        const std::string phase = m_ptrScan.Phase();
+        char overlay[96];
+        snprintf(overlay, sizeof(overlay), "%s  %.0f%%", phase.c_str(), m_ptrScan.Progress() * 100.f);
+        ImGui::ProgressBar(m_ptrScan.Progress(), ImVec2(-Px(80), 0), overlay);
         ImGui::SameLine();
-        ImGui::ProgressBar(m_ptrScan.Progress(), ImVec2(Px(160), 0), m_ptrScan.Phase());
+        if (ImGui::Button("Cancel", ImVec2(-FLT_MIN, 0))) m_ptrScan.Cancel();
     }
-
-    if (!m_ptrStatus.empty())
+    if (!attached && !busy) ImGui::TextDisabled("Attach to a process first (Ctrl+O).");
+    if (!m_ptrStatus.empty() && !busy)
     {
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", m_ptrStatus.c_str());
+        const std::string& e = m_ptrScan.LastError();
+        if (!e.empty() && m_ptrStatus == e) ErrorText("%s", m_ptrStatus.c_str());
+        else ImGui::TextDisabled("%s", m_ptrStatus.c_str());
     }
 
     const auto& results = m_ptrScan.Results();
@@ -6203,9 +6381,12 @@ void App::DrawPointerScan()
         m_ptrOrder.resize(results.size());
         for (int i = 0; i < (int)results.size(); i++) m_ptrOrder[i] = i;
         m_ptrAnchor = -1;
+        m_ptrSeenGen = m_ptrScan.Generation();
         resultsChanged = true;
     };
-    if (m_ptrSelected.size() != results.size() || m_ptrOrder.size() != results.size()) syncToResults();
+    if (m_ptrSeenGen != m_ptrScan.Generation() || m_ptrSelected.size() != results.size() ||
+        m_ptrOrder.size() != results.size())
+        syncToResults();
 
     auto addWatchFor = [&](const PointerChain& ch) {
         WatchEntry e;
@@ -6221,15 +6402,31 @@ void App::DrawPointerScan()
     };
 
     ImGui::Separator();
-    ImGui::TextColored(kColAccent, "%zu paths", results.size());
-    ImGui::SameLine();
-    ImGui::TextDisabled("from %llu pointers", (unsigned long long)m_ptrScan.PointerMapSize());
+    ImGui::TextColored(kColAccent, "%s %s", PtrCount((double)results.size()).c_str(), results.size() == 1 ? "path" : "paths");
+    if (ImGui::IsItemHovered() && m_ptrScan.Stats().mapSize)
+    {
+        const PointerScanStats& st = m_ptrScan.Stats();
+        std::string tip = "Pointers in the snapshot: " + PtrCount((double)st.mapSize) + " (" + HumanSize(st.bytesRead) + " read" +
+                          (st.paused ? ", game paused" : "") + ")\n";
+        for (size_t k = 0; k < st.levelNodes.size(); k++)
+            tip += "Slots " + std::to_string(k + 1) + (k ? " reads" : " read") + " away from the target: " +
+                   PtrCount((double)st.levelNodes[k]) + "\n";
+        tip += "Paths within the limits: about " + PtrCount(st.totalPaths);
+        if (st.threadStacks) tip += "\nThread stacks used as bases: " + std::to_string(st.threadStacks);
+        ImGui::SetTooltip("%s", tip.c_str());
+    }
+    if (m_ptrScan.LastTarget())
+    {
+        ImGui::SameLine();
+        ImGui::TextDisabled("to %s", ToHex(m_ptrScan.LastTarget()).c_str());
+    }
 
     // Rescan after a restart: keep only paths that still reach the value, by its new address or by what
     // it holds (then nobody has to find the new address first).
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("After a restart, keep the paths that reach");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(Px(120));
+    ImGui::SetNextItemWidth(Px(110));
     ImGui::Combo("##rescanby", &m_ptrRescanBy, "the address\0a value\0");
     ImGui::SameLine();
     if (m_ptrRescanBy == 0)
@@ -6239,28 +6436,18 @@ void App::DrawPointerScan()
     }
     else
     {
-        ImGui::SetNextItemWidth(Px(90));
-        if (ImGui::BeginCombo("##ptrvtype", ValueTypeName(m_ptrValueType)))
-        {
-            for (int t = (int)ValueType::Int8; t <= (int)ValueType::Double; t++)
-                if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_ptrValueType == t)) m_ptrValueType = (ValueType)t;
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
         ImGui::SetNextItemWidth(Px(110));
         ImGui::InputTextWithHint("##ptrvalue", "value now", m_ptrValue, sizeof(m_ptrValue));
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", ValueTypeName(m_ptrValueType));
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(results.empty() || !m_proc.IsOpen() || busy);
-    if (ImGui::Button("Keep still-valid"))
-    {
-        PointerRescan();
-        syncToResults(); // fewer paths now: the table below must not use the old order this frame
-    }
+    ImGui::BeginDisabled(results.empty() || !attached || busy);
+    if (ImGui::Button("Keep still-valid")) PointerRescan();
     ImGui::EndDisabled();
     ImGui::SetItemTooltip(m_ptrRescanBy == 0
                               ? "After the game restarts, attach again, find the value's new address, type it here,\n"
-                                "and keep only the paths that still reach it."
+                                "and keep only the paths that still reach it (and, with \"ends with\" ticked, end that way)."
                               : "After the game restarts, attach again, type what the value is right now (e.g. your\n"
                                 "health), and keep only the paths that end on it. Change the value in the game and\n"
                                 "do it again to weed out the ones that matched by chance.");
@@ -6280,14 +6467,15 @@ void App::DrawPointerScan()
     ImGui::SameLine();
     ImGui::TextDisabled("%d selected  -  shift/ctrl-click to multi-select", selN);
 
-    if (ImGui::BeginTable("##ptrres", 3,
+    if (ImGui::BeginTable("##ptrres", 4,
                           ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
                           ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Base", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort, Px(180), 0);
-        ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch, 0, 1);
-        ImGui::TableSetupColumn("Resolves to", ImGuiTableColumnFlags_WidthFixed, Px(130), 2);
+        ImGui::TableSetupColumn("Base", ImGuiTableColumnFlags_WidthFixed, Px(190), 0);
+        ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 0, 1);
+        ImGui::TableSetupColumn("Points to", ImGuiTableColumnFlags_WidthFixed, Px(130), 2);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort, Px(100), 3);
         ImGui::TableHeadersRow();
 
         // (Re)sort the display order when the user clicks a header or the results change.
@@ -6295,25 +6483,38 @@ void App::DrawPointerScan()
         {
             if (specs->SpecsDirty || resultsChanged)
             {
-                int col = specs->SpecsCount > 0 ? specs->Specs[0].ColumnUserID : 0;
-                bool asc = specs->SpecsCount == 0 || specs->Specs[0].SortDirection != ImGuiSortDirection_Descending;
-                std::sort(m_ptrOrder.begin(), m_ptrOrder.end(), [&](int a, int b) {
-                    const PointerChain& x = results[a];
-                    const PointerChain& y = results[b];
-                    bool less;
-                    if (col == 1) // Path: by depth then text
-                        less = x.offsets.size() != y.offsets.size() ? x.offsets.size() < y.offsets.size()
-                                                                    : x.Expression() < y.Expression();
-                    else if (col == 2) // Resolves to
-                        less = x.resolved < y.resolved;
-                    else // Base: static first, then module+offset / address
-                        less = x.base < y.base;
-                    return asc ? less : !less;
-                });
+                const int col = specs->SpecsCount > 0 ? specs->Specs[0].ColumnUserID : -1;
+                const bool asc = specs->SpecsCount == 0 || specs->Specs[0].SortDirection != ImGuiSortDirection_Descending;
+                auto baseLess = [](const PointerChain& x, const PointerChain& y) {
+                    if (x.kind != y.kind) return x.kind < y.kind;
+                    if (x.kind == PointerChain::Base::Module && x.module != y.module)
+                        return _stricmp(x.module.c_str(), y.module.c_str()) < 0;
+                    if (x.kind == PointerChain::Base::ThreadStack && x.thread != y.thread) return x.thread < y.thread;
+                    if (x.kind == PointerChain::Base::Absolute) return x.base < y.base;
+                    return x.baseOffset < y.baseOffset;
+                };
+                auto pathLess = [&](const PointerChain& x, const PointerChain& y) {
+                    if (x.offsets.size() != y.offsets.size()) return x.offsets.size() < y.offsets.size();
+                    if (baseLess(x, y)) return true;
+                    if (baseLess(y, x)) return false;
+                    return x.offsets < y.offsets;
+                };
+                auto cmp = [&](const PointerChain& x, const PointerChain& y) {
+                    if (col == 0) return baseLess(x, y) || (!baseLess(y, x) && pathLess(x, y));
+                    if (col == 2) return x.resolved < y.resolved;
+                    return pathLess(x, y);
+                };
+                if (col >= 0) // no sort column = the scan's own order (shortest first)
+                    std::stable_sort(m_ptrOrder.begin(), m_ptrOrder.end(), [&](int a, int b) {
+                        return asc ? cmp(results[a], results[b]) : cmp(results[b], results[a]);
+                    });
+                else
+                    for (int i = 0; i < (int)m_ptrOrder.size(); i++) m_ptrOrder[i] = i;
                 specs->SpecsDirty = false;
             }
         }
 
+        const size_t vsize = ValueTypeSize(m_ptrValueType);
         if (m_mono) ImGui::PushFont(m_mono);
         ImGuiListClipper clip;
         clip.Begin((int)m_ptrOrder.size());
@@ -6321,26 +6522,30 @@ void App::DrawPointerScan()
         {
             for (int d = clip.DisplayStart; d < clip.DisplayEnd; d++)
             {
-                int ri = m_ptrOrder[d];
+                const int ri = m_ptrOrder[d];
                 const PointerChain& ch = results[ri];
                 ImGui::TableNextRow();
                 ImGui::PushID(ri);
 
+                // Where the path leads right now (visible rows only): the live check the list shows.
+                uint64_t live = 0;
+                const bool liveOk = attached && PointerScanner::Resolve(m_proc, ch, live);
+
                 ImGui::TableNextColumn();
-                std::string baseText = ch.staticBase ? (ch.module + "+" + ToHex(ch.baseOffset)) : ToHex(ch.base);
-                if (ch.staticBase) ImGui::PushStyleColor(ImGuiCol_Text, kColOk);
-                bool sel = m_ptrSelected[ri] != 0;
+                const std::string baseText = ch.BaseText();
+                if (ch.Static()) ImGui::PushStyleColor(ImGuiCol_Text, kColOk);
+                const bool sel = m_ptrSelected[ri] != 0;
                 // Render for visuals/hover only; drive selection from IsItemClicked so Ctrl/Shift
                 // clicks register reliably (Selectable's return value can swallow modified clicks).
-                ImGui::Selectable(baseText.c_str(), sel, ImGuiSelectableFlags_SpanAllColumns);
-                if (ch.staticBase) ImGui::PopStyleColor();
+                ImGui::Selectable(baseText.c_str(), sel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
+                if (ch.Static()) ImGui::PopStyleColor();
 
                 if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
                 {
                     ImGuiIO& io = ImGui::GetIO();
                     if (io.KeyShift && m_ptrAnchor >= 0 && m_ptrAnchor < (int)m_ptrOrder.size())
                     {
-                        int a = std::min(m_ptrAnchor, d), b = std::max(m_ptrAnchor, d);
+                        const int a = std::min(m_ptrAnchor, d), b = std::max(m_ptrAnchor, d);
                         if (!io.KeyCtrl) std::fill(m_ptrSelected.begin(), m_ptrSelected.end(), (char)0);
                         for (int k = a; k <= b; k++) m_ptrSelected[m_ptrOrder[k]] = 1;
                     }
@@ -6362,10 +6567,11 @@ void App::DrawPointerScan()
                     m_ptrSelected[ri] = 1;
                     m_ptrAnchor = d;
                 }
-                std::string expr = ch.Expression();
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) addWatchFor(ch);
+                const std::string expr = ch.Expression();
                 if (ImGui::BeginPopupContextItem("##pctx"))
                 {
-                    int sc = selectedCount();
+                    const int sc = selectedCount();
                     if (ImGui::MenuItem(sc > 1 ? "Add selected to address list" : "Add to address list"))
                     {
                         if (sc > 1) { for (size_t k = 0; k < results.size(); k++) if (m_ptrSelected[k]) addWatchFor(results[k]); }
@@ -6377,7 +6583,7 @@ void App::DrawPointerScan()
                             CtEntry e;
                             e.id = m_table.nextId++;
                             e.kind = CtKind::Value;
-                            e.name = c.module.empty() ? "Pointer" : c.module;
+                            e.name = c.kind == PointerChain::Base::Module ? c.module : c.BaseText();
                             e.address = c.Expression();
                             e.type = m_ptrValueType;
                             m_table.entries.push_back(std::move(e));
@@ -6385,10 +6591,13 @@ void App::DrawPointerScan()
                         };
                         if (sc > 1) { for (size_t k = 0; k < results.size(); k++) if (m_ptrSelected[k]) addCtFor(results[k]); }
                         else addCtFor(ch);
+                        if (m_table.game.empty() && attached) m_table.game = m_proc.Name();
                     }
                     if (ImGui::MenuItem(ICON_COPY "  Copy path")) ImGui::SetClipboardText(expr.c_str());
+                    if (ImGui::MenuItem(ICON_SEARCH "  Scan for paths to where this leads", nullptr, false, liveOk && !busy))
+                        OpenPointerScan(live);
                     ImGui::Separator();
-                    if (ch.resolved) DrawAddressTools(ch.resolved, m_ptrValueType, (int)ValueTypeSize(m_ptrValueType));
+                    if (liveOk) DrawAddressTools(live, m_ptrValueType, (int)vsize);
                     ImGui::EndPopup();
                 }
 
@@ -6396,8 +6605,21 @@ void App::DrawPointerScan()
                 Syntax::Expression(expr.c_str());
 
                 ImGui::TableNextColumn();
-                if (ch.resolved) ImGui::TextUnformatted(ToHex(ch.resolved).c_str());
-                else ImGui::TextDisabled("not checked yet"); // loaded from a file, before Keep still-valid
+                if (liveOk)
+                {
+                    // Green: still where the scan / last rescan found it. Red: it leads somewhere else now.
+                    const bool same = !ch.resolved || live == ch.resolved;
+                    ImGui::TextColored(same ? ImGui::GetStyleColorVec4(ImGuiCol_Text) : kColChanged, "%s", ToHex(live).c_str());
+                    if (!same) ImGui::SetItemTooltip("Was %s at the scan / last rescan", ToHex(ch.resolved).c_str());
+                }
+                else if (!attached) ImGui::TextDisabled(ch.resolved ? ToHex(ch.resolved).c_str() : "-");
+                else ImGui::TextColored(kColErr, "broken");
+
+                ImGui::TableNextColumn();
+                uint8_t vb[8] = {};
+                if (liveOk && vsize && vsize <= 8 && m_proc.ReadExact(live, vb, vsize))
+                    ImGui::TextUnformatted(FormatValue(m_ptrValueType, vb, vsize, false).c_str());
+                else ImGui::TextDisabled("?");
 
                 ImGui::PopID();
             }

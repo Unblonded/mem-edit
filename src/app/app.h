@@ -111,13 +111,13 @@ private:
     void DrawTraceWindows();
     void StartTrace(uint64_t address, int size, TraceKind kind);
     void DrawInstructionTrace(TraceWindow& t, const std::vector<TraceHit>& hits); // one Instruction tab's body
-    bool m_ptrUseLastOff = false;  // pointer scan: last offset known
-    char m_ptrLastOff[24] = "0";
+    bool m_ptrUseEnds = false;     // pointer scan: paths must end with m_ptrEnds
+    char m_ptrEnds[128] = "";      // path order, e.g. "8, ?, 18" (see ParseEndOffsets); rescans use it too
     void DrawDecompile();
     void DrawCalculator();
     void DrawOpcodes();
     void DrawPointerScan();
-    // knownLastOffset: the offset the writing instruction uses (from a trace) - narrows the scan.
+    // knownLastOffset: the offset the writing instruction uses (from a trace) - becomes the path ending.
     void OpenPointerScan(uint64_t target, const int64_t* knownLastOffset = nullptr);
     void DrawPointerScanFrom(uint64_t target, const TraceHit& h); // trace-row menu item when h has an offset
     void OpenOpcodes(const std::string& query); // Opcodes window searching for `query`
@@ -656,14 +656,25 @@ private:
     PointerScanOptions m_ptrOpts;
     bool m_showPtrScan = false;
     char m_ptrTarget[64] = "";
-    char m_ptrMaxOffset[16] = "800";
-    int m_ptrMaxDepth = 4;
+    char m_ptrMaxOffset[16] = "1000";
+    int m_ptrMaxDepth = 5;
     bool m_ptrAllowNeg = false;
+    int m_ptrMaxResults = 100000;
+    bool m_ptrThreadStacks = false; // THREADSTACKn bases too
+    int m_ptrStackThreads = 4;
+    int m_ptrStackSize = 0x1000;    // bytes below each stack top that count as a base
+    bool m_ptrStopAtStatic = true;
+    bool m_ptrSkipCode = true;
+    bool m_ptrIncludeMapped = false;
+    bool m_ptrPause = false;        // suspend the game while its memory is read
+    uint64_t m_ptrSeenGen = ~0ull;  // m_ptrScan.Generation() the selection / order arrays belong to
     char m_ptrNewTarget[64] = "";   // "rescan after restart" target
     int m_ptrRescanBy = 0;          // 0: the value's new address, 1: the value it holds
     ValueType m_ptrValueType = ValueType::Int32;
     char m_ptrValue[64] = "";
     void PointerRescan();           // keep the paths that still reach the address / value above
+    std::string m_ptrRescanWhat;    // "reach 1A2B" / "end on 100", for the status when the rescan finishes
+    std::string PointerScanSummary() const;
     std::string m_ptrStatus;
     std::vector<char> m_ptrSelected; // per-result selection flag (index-aligned to results)
     std::vector<int> m_ptrOrder;     // display order (sorted) into results
