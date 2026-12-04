@@ -13,6 +13,7 @@ namespace ImStb
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace
@@ -392,7 +393,33 @@ struct Completion
 };
 Completion g_comp;
 
-// What can complete the word text[wordStart, cur).
+// Snippets: Tab / Enter on the word puts in the code. $0 is where the caret goes; new lines get the
+// current line's indentation.
+struct Snippet
+{
+    const char* trigger;
+    const char* body;
+    const char* about;
+};
+const Snippet kSnippets[] = {
+    { "hook", "HOOK(\"$0\") {\n    \n}", "HOOK(\"address\") { ... }" },
+    { "memhook", "#include \"memhook.h\"\nusing namespace memhook;\n$0", "#include \"memhook.h\" + using namespace" },
+    { "onrun", "void OnRun(const char* args)\n{\n    $0\n}", "void OnRun(const char* args) { ... }" },
+    { "onenable", "void OnEnable()\n{\n    $0\n}", "void OnEnable() { ... }" },
+    { "ondisable", "void OnDisable()\n{\n    $0\n}", "void OnDisable() { ... }" },
+    { "aob", "uint64_t addr = Aob(\"$0\", \"game.exe\");", "find a byte pattern" },
+    { "ptr", "uint64_t p = Ptr(Module(\"game.exe\") + 0x$0, 0x0);", "follow a pointer chain" },
+    { "mem", "Mem<int>($0)", "game memory as a variable" },
+    { "keep", "static int& value = Keep<int>(\"$0\");", "a variable that survives rebuilds" },
+    { "fn", "auto fn = Fn<int(int)>($0);", "call a function in the game" },
+    { "print", "Print(\"$0\\n\");", "text in the output" },
+    { "watch", "Watch(\"$0\", value);", "a live value in the Watch table" },
+    { "forr", "for (int i = 0; i < $0; i++)\n{\n    \n}", "for (int i = 0; i < n; i++) { ... }" },
+    { "newthread", "CreateThread(nullptr, 0, [](LPVOID) -> DWORD {\n    $0\n    return 0;\n}, nullptr, 0, nullptr);",
+      "run code on a thread of its own" },
+    { "pstruct", "#pragma pack(push, 1)\nstruct $0\n{\n    \n};\n#pragma pack(pop)", "a packed struct for game memory" },
+};
+
 // A header / code symbol as a completion entry.
 Syntax::CodeWord WordOf(const HeaderIndex::Symbol& s)
 {
@@ -437,8 +464,9 @@ std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart,
     std::vector<Syntax::CodeWord> out;
     std::unordered_set<std::string> have;
     const std::string prefix = text.substr(wordStart, cur - wordStart);
-    auto consider = [&](const Syntax::CodeWord& w) {
-        if (w.text.size() <= prefix.size() || _strnicmp(w.text.c_str(), prefix.c_str(), prefix.size()) != 0) return;
+    auto consider = [&](const Syntax::CodeWord& w, bool exactOk = false) { // exactOk: snippets still show once typed out
+        if (w.text.size() < prefix.size() || (w.text.size() == prefix.size() && !exactOk) ||
+            _strnicmp(w.text.c_str(), prefix.c_str(), prefix.size()) != 0) return;
         if (!have.insert(w.text).second) return;
         out.push_back(w);
     };
@@ -461,6 +489,20 @@ std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart,
     }
     if (!prefix.empty() && isdigit((unsigned char)prefix[0])) return out;
     const HeaderIndex::Data* headers = assist ? assist->headers.get() : nullptr;
+    const auto qualifier = [&](int end) { // "std::chrono" before the `::` that ends at `end`
+        int a = end;
+        while (a > 1)
+        {
+            int b = a;
+            while (b > 0 && IsWordChar(text[b - 1])) b--;
+            if (b == a) break;
+            a = b;
+            if (a > 1 && text[a - 1] == ':' && text[a - 2] == ':') a -= 2;
+            else break;
+        }
+        while (a < end && text[a] == ':') a++;
+        return text.substr(a, end - a);
+    };
 
     // After `.` / `->`: the members of what's before it, when its type can be worked out
     // ("POINT p; p." / "auto* e = (Entity*)base; e->"), from the headers and the code's own structs.
@@ -487,11 +529,21 @@ std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart,
             return finish(400);
         }
         if (member) return out; // a member of something we know nothing about
-        // std:: and other namespaces: the names themselves (the scanner doesn't track namespaces)
+        // std:: / std::chrono:: and other namespaces: what's declared in them
+        if (headers)
+        {
+            auto it = headers->scopes.find(qualifier(end));
+            if (it != headers->scopes.end())
+            {
+                for (size_t k : it->second) consider(WordOf(headers->symbols[k]));
+                return finish(400);
+            }
+        }
         if (prefix.empty()) return out;
     }
     else if (prefix.size() < 2) return out;
 
+    for (const Snippet& s : kSnippets) consider({ s.trigger, s.body, std::string("snippet  ") + s.about, Syntax::WordKind::Keyword }, true);
     for (const auto& w : Syntax::CppWords()) consider(w);
     if (assist)
         for (const auto& n : assist->names) consider({ n, n, "module", Syntax::WordKind::Name });
@@ -523,6 +575,252 @@ std::vector<Syntax::CodeWord> Candidates(const std::string& text, int wordStart,
     }
     return finish(400);
 }
+
+// ------------------------------------------------------------------------- declarations and calls
+
+// Byte offset of the character under screen point `m` (laid out like the text box), or -1 off the text.
+int OffsetAt(const std::string& text, ImVec2 origin, float lh, ImVec2 m)
+{
+    const int row = (int)floorf((m.y - origin.y) / lh);
+    if (row < 0 || m.x < origin.x) return -1;
+    int at = 0;
+    for (int r = 0; r < row; at++)
+    {
+        if (at >= (int)text.size()) return -1;
+        if (text[at] == '\n') r++;
+    }
+    float x = origin.x;
+    while (at < (int)text.size() && text[at] != '\n')
+    {
+        x += ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + at, text.c_str() + at + 1).x;
+        if (m.x < x) return at;
+        at++;
+    }
+    return -1;
+}
+
+// The word around byte `at`: [a, b). False when there's none.
+bool WordAround(const std::string& text, int at, int& a, int& b)
+{
+    if (at < 0 || at >= (int)text.size() || !IsWordChar(text[at])) return false;
+    a = b = at;
+    while (a > 0 && IsWordChar(text[a - 1])) a--;
+    while (b < (int)text.size() && IsWordChar(text[b])) b++;
+    return !isdigit((unsigned char)text[a]);
+}
+
+std::string TrimWs(const std::string& s)
+{
+    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+// What a name stands for.
+struct Decl
+{
+    std::string text;   // the declaration ("HWND WINAPI CreateWindowExW(DWORD dwExStyle, ...)")
+    std::string via;    // "MessageBox -> MessageBoxW", "member of Entity"
+    std::string where;  // "winuser.h:1234", "line 12"
+    std::string doc;    // documentation (the memhook API)
+    std::string path;   // the header it's in (Ctrl+click opens it)
+    int line = 0;       // its line in `path`, or in the code itself when inCode
+    bool inCode = false;
+};
+
+// What the name text[a, b) refers to: a member after `.` / `->` / `::`, the memhook API, something the
+// code declares, or something from its #includes.
+bool DeclarationAt(const std::string& text, int a, int b, const CodeAssist* assist, Decl& out)
+{
+    if (a >= b) return false;
+    const std::string word = text.substr(a, b - a);
+    const HeaderIndex::Data* headers = assist ? assist->headers.get() : nullptr;
+    const HeaderIndex::FileResult& code = ParsedCode(text);
+    auto fromSymbol = [&](const HeaderIndex::Symbol& s) {
+        out.text = s.detail.empty() ? s.name : s.detail;
+        out.line = s.line;
+        if (s.fileIndex >= 0 && headers && s.fileIndex < (int)headers->paths.size())
+        {
+            out.path = headers->paths[s.fileIndex];
+            out.where = s.file + ":" + std::to_string(s.line);
+        }
+        else
+        {
+            out.inCode = s.line > 0;
+            out.where = s.line > 0 ? "line " + std::to_string(s.line) : "";
+        }
+        if (!s.scope.empty()) out.where += (out.where.empty() ? "" : "   ") + std::string("namespace ") + s.scope;
+        return true;
+    };
+    auto apiDoc = [&](const std::string& name, const std::string& fallback) {
+        std::string d = assist && assist->doc ? assist->doc(name) : std::string();
+        return d.empty() ? fallback : d;
+    };
+
+    int p = a;
+    while (p > 0 && (text[p - 1] == ' ' || text[p - 1] == '\t')) p--;
+    const bool dot = p > 0 && text[p - 1] == '.';
+    const bool arrow = p > 1 && text[p - 1] == '>' && text[p - 2] == '-';
+    const bool scope = p > 1 && text[p - 1] == ':' && text[p - 2] == ':';
+    if (dot || arrow || scope)
+    {
+        const int e = p - (dot ? 1 : 2);
+        int s0 = e;
+        while (s0 > 0 && IsWordChar(text[s0 - 1])) s0--;
+        const std::string lhs = text.substr(s0, e - s0);
+        if (dot && lhs == "ctx" && (s0 == 0 || !IsWordChar(text[s0 - 1])))
+            for (const auto& w : Syntax::CtxMembers())
+                if (w.text == word)
+                {
+                    out.text = "ctx." + word;
+                    out.doc = apiDoc("ctx." + word, w.detail);
+                    out.where = "memhook.h";
+                    return true;
+                }
+        const std::string type = scope ? lhs : HeaderIndex::ExpressionType(text, e, headers, &code);
+        if (const HeaderIndex::Symbol* m = type.empty() ? nullptr : HeaderIndex::MemberOf(type, word, headers, &code))
+        {
+            fromSymbol(*m);
+            out.via = "member of " + type;
+            return true;
+        }
+        if (!scope) return false;
+    }
+    for (const auto& w : Syntax::CppWords())
+        if (w.text == word && w.kind == Syntax::WordKind::Function)
+        {
+            const size_t gap = w.detail.find("  ");
+            out.text = w.detail.substr(0, gap);
+            out.doc = apiDoc(word, gap == std::string::npos ? std::string() : TrimWs(w.detail.substr(gap)));
+            out.where = "memhook.h";
+            return true;
+        }
+    std::string via;
+    if (const HeaderIndex::Symbol* s = HeaderIndex::Lookup(word, headers, &code, &via))
+    {
+        fromSymbol(*s);
+        out.via = via;
+        return true;
+    }
+    return false;
+}
+
+// The call the caret is in: the called name text[nameA, nameB) and the argument being typed (0-based).
+bool CallAt(const std::string& text, int cur, int& nameA, int& nameB, int& arg)
+{
+    struct Open { int at; char c; int commas; };
+    std::vector<Open> st;
+    int start = cur > 6000 ? cur - 6000 : 0;
+    while (start > 0 && start < cur && text[start - 1] != '\n') start++;
+    for (int i = start; i < cur; i++)
+    {
+        const char c = text[i];
+        if (c == '/' && i + 1 < cur && text[i + 1] == '/')
+        {
+            while (i < cur && text[i] != '\n') i++;
+            if (i >= cur) return false;
+            continue;
+        }
+        if (c == '/' && i + 1 < cur && text[i + 1] == '*')
+        {
+            const size_t e = text.find("*/", i + 2);
+            if (e == std::string::npos || (int)e + 1 >= cur) return false;
+            i = (int)e + 1;
+            continue;
+        }
+        if (c == '"' || c == '\'')
+        {
+            int j = i + 1;
+            while (j < cur && text[j] != c && text[j] != '\n') j += text[j] == '\\' ? 2 : 1;
+            if (j >= cur) break; // the caret is in a string argument
+            i = j;
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '{') st.push_back({ i, c, 0 });
+        else if (c == ')' || c == ']' || c == '}') { if (!st.empty()) st.pop_back(); }
+        else if (c == ';') { while (!st.empty() && st.back().c != '{' && st.back().c != '(') st.pop_back(); }
+        else if (c == ',' && !st.empty()) st.back().commas++;
+    }
+    if (st.empty() || st.back().c != '(') return false;
+    arg = st.back().commas;
+    int p = st.back().at;
+    while (p > 0 && (text[p - 1] == ' ' || text[p - 1] == '\t')) p--;
+    if (p > 0 && text[p - 1] == '>') // Mem<int>(  Fn<int(int)>(
+    {
+        int d = 0;
+        for (p--; p >= 0; p--)
+        {
+            if (text[p] == '>') d++;
+            else if (text[p] == '<' && --d == 0) break;
+        }
+        if (p < 0) return false;
+    }
+    nameB = p;
+    nameA = p;
+    while (nameA > 0 && IsWordChar(text[nameA - 1])) nameA--;
+    if (nameA == nameB || isdigit((unsigned char)text[nameA])) return false;
+    const std::string name = text.substr(nameA, nameB - nameA);
+    for (const char* k : { "if", "for", "while", "switch", "return", "sizeof", "catch", "alignof", "decltype", "static_assert" })
+        if (name == k) return false;
+    return true;
+}
+
+// A declaration split around its parameter list, for showing which parameter is being typed.
+bool SplitParams(const std::string& decl, const std::string& name, std::string& head, std::vector<std::string>& params, std::string& tail)
+{
+    params.clear();
+    size_t at = std::string::npos;
+    for (size_t p = decl.find(name); p != std::string::npos; p = decl.find(name, p + 1))
+    {
+        const size_t e = p + name.size();
+        if ((p > 0 && IsWordChar(decl[p - 1])) || (e < decl.size() && IsWordChar(decl[e]))) continue;
+        if (e < decl.size() && (decl[e] == '(' || decl[e] == '<')) { at = e; break; }
+    }
+    if (at == std::string::npos) return false;
+    if (decl[at] == '<')
+    {
+        int d = 0;
+        for (; at < decl.size(); at++)
+        {
+            if (decl[at] == '<') d++;
+            else if (decl[at] == '>' && --d == 0) { at++; break; }
+        }
+        if (at >= decl.size() || decl[at] != '(') return false;
+    }
+    int depth = 0;
+    size_t close = std::string::npos;
+    std::string cur;
+    for (size_t k = at + 1; k < decl.size(); k++)
+    {
+        const char c = decl[k];
+        if (c == '(' || c == '<' || c == '[' || c == '{') depth++;
+        else if (c == ')' || c == '>' || c == ']' || c == '}')
+        {
+            if (depth == 0 && c == ')') { close = k; break; }
+            depth--;
+        }
+        if (c == ',' && depth == 0)
+        {
+            params.push_back(TrimWs(cur));
+            cur.clear();
+            continue;
+        }
+        cur += c;
+    }
+    if (!TrimWs(cur).empty() || !params.empty()) params.push_back(TrimWs(cur));
+    if (params.size() == 1 && params[0] == "void") params.clear();
+    head = decl.substr(0, at + 1);
+    tail = close == std::string::npos ? std::string() : decl.substr(close);
+    return true;
+}
+
+// Ctrl+click on a name declared in the code itself: the caret goes there once the mouse is let go.
+struct GotoRequest
+{
+    ImGuiID id = 0;
+    int pos = -1;
+};
+GotoRequest g_goto;
+float g_mouseStill = 0.f; // seconds the mouse has rested (hover tooltips wait a moment)
 
 // Line commands, like other code editors. They work on every line the selection touches (or the caret's).
 enum LineOp { OpNone, OpCopyLine, OpCutLine, OpDuplicate, OpDeleteLine, OpMoveUp, OpMoveDown, OpComment };
@@ -741,6 +1039,43 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
     ImVec2 content = (lang == 1) ? Syntax::DrawAsmCode(dl, origin, text.c_str())
                                  : Syntax::DrawCppCode(dl, origin, text.c_str());
 
+    // Problems from the background check: a wavy underline under the line (red error, amber warning).
+    std::unordered_map<int, bool> diagLines; // line -> has an error
+    if (assist && !assist->diags.empty())
+    {
+        for (const CodeDiag& dg : assist->diags)
+            if (dg.line >= 1 && dg.line <= lineCount) diagLines[dg.line] |= dg.error;
+        int line = 1;
+        for (size_t at = 0; at <= text.size() && !diagLines.empty();)
+        {
+            size_t e = text.find('\n', at);
+            if (e == std::string::npos) e = text.size();
+            auto it = diagLines.find(line);
+            if (it != diagLines.end())
+            {
+                size_t a = at;
+                while (a < e && (text[a] == ' ' || text[a] == '\t')) a++;
+                const float xa = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + at, text.c_str() + a).x;
+                float xb = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + at, text.c_str() + e).x;
+                if (xb < xa + digitW * 2.f) xb = xa + digitW * 2.f;
+                const ImU32 col = it->second ? IM_COL32(240, 90, 90, 235) : IM_COL32(230, 180, 70, 235);
+                const float y = origin.y + line * lh - 2.f;
+                ImVec2 prev(origin.x + xa, y);
+                for (float x = xa + 2.f; ; x += 2.f)
+                {
+                    const float cx = ImMin(x, xb);
+                    const ImVec2 pt(origin.x + cx, y + (((int)((x - xa) / 2.f)) % 2 ? -1.5f : 0.5f));
+                    dl->AddLine(prev, pt, col, 1.f);
+                    prev = pt;
+                    if (cx >= xb) break;
+                }
+            }
+            if (e >= text.size()) break;
+            at = e + 1;
+            line++;
+        }
+    }
+
     float availX = ImGui::GetContentRegionAvail().x - gutterW;
     float availY = ImGui::GetContentRegionAvail().y;
     float w = ImMax(content.x + 24.0f, availX);
@@ -860,6 +1195,47 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         typedDot |= c == '.' || c == '>' || c == ':'; // member / scope access (Candidates checks for -> and ::)
     }
 
+    // Ctrl + mouse over a name that can be looked up: underline it; a click goes to its declaration (a
+    // header opens through assist->openHeader, a name declared in this code moves the caret there).
+    g_mouseStill = (kio.MouseDelta.x == 0.f && kio.MouseDelta.y == 0.f) ? g_mouseStill + kio.DeltaTime : 0.f;
+    if (lang == 0 && assist && kio.KeyCtrl && !kio.KeyShift && !kio.KeyAlt && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows))
+    {
+        int a, b;
+        Decl d;
+        if (WordAround(text, OffsetAt(text, origin, lh, kio.MousePos), a, b) && DeclarationAt(text, a, b, assist, d) &&
+            ((!d.path.empty() && assist->openHeader) || d.inCode))
+        {
+            int row;
+            float xa, xb;
+            PosOf(text, a, row, xa);
+            PosOf(text, b, row, xb);
+            const float y = origin.y + (row + 1) * lh - 1.f;
+            dl->AddLine(ImVec2(origin.x + xa, y), ImVec2(origin.x + xb, y), ImGui::GetColorU32(ImGuiCol_Text, 0.8f), 1.f);
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                if (!d.path.empty()) assist->openHeader(d.path, d.line);
+                else
+                {
+                    int pos = 0;
+                    for (int l = 1; l < d.line && pos < (int)text.size(); pos++)
+                        if (text[pos] == '\n') l++;
+                    g_goto = { editId, pos };
+                }
+            }
+        }
+    }
+    const bool gotoNow = g_goto.id == editId && wasActive && !ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    const int gotoPos = gotoNow ? ImClamp(g_goto.pos, 0, (int)text.size()) : -1;
+    if (gotoNow)
+    {
+        g_goto = GotoRequest{};
+        int row;
+        float gx;
+        PosOf(text, gotoPos, row, gx);
+        ImGui::SetScrollY(ImMax(0.0f, row * lh - ImGui::GetWindowHeight() * 0.35f));
+    }
+
     // Transparent text box over the coloured text: editing happens here, the glyphs are invisible.
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
@@ -878,13 +1254,21 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         bool done;
         int lineOp;
         int preCur, preA, preB;
+        int gotoPos; // Ctrl+click: put the caret here
     } ed{ ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter), false, lang, accept, nav,
           curBefore, g_comp.wordStart, listOpen ? &g_comp.items[ImClamp(g_comp.sel, 0, (int)g_comp.items.size() - 1)].insert : nullptr,
-          false, lineOp, preCur, preA, preB };
+          false, lineOp, preCur, preA, preB, gotoPos };
     for (ImWchar c : ImGui::GetIO().InputQueueCharacters) ed.brace |= c == '}';
     auto editCb = [](ImGuiInputTextCallbackData* d) -> int {
         Edit& in = *(Edit*)d->UserData;
         if (d->EventFlag != ImGuiInputTextFlags_CallbackAlways) return 0;
+        if (in.gotoPos >= 0)
+        {
+            d->CursorPos = d->SelectionStart = d->SelectionEnd = ImMin(in.gotoPos, d->BufTextLen);
+            in.gotoPos = -1;
+            in.done = true;
+            return 0;
+        }
         if (in.lineOp != OpNone)
         {
             if (in.preCur >= 0 && in.preCur <= d->BufTextLen && in.preA <= d->BufTextLen && in.preB <= d->BufTextLen)
@@ -903,8 +1287,29 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
             // Enter already typed a newline at the caret: take it back, then swap the word for the choice.
             if (d->CursorPos > in.curBefore) d->DeleteChars(in.curBefore, d->CursorPos - in.curBefore);
             if (in.curBefore > in.wordStart) d->DeleteChars(in.wordStart, in.curBefore - in.wordStart);
-            d->InsertChars(in.wordStart, in.insert->c_str());
-            d->CursorPos = d->SelectionStart = d->SelectionEnd = in.wordStart + (int)in.insert->size();
+            // A snippet: its new lines take this line's indentation, and the caret goes to its $0.
+            std::string ins = *in.insert;
+            int caret = (int)ins.size();
+            if (ins.find('\n') != std::string::npos || ins.find("$0") != std::string::npos)
+            {
+                int ls = in.wordStart;
+                while (ls > 0 && d->Buf[ls - 1] != '\n') ls--;
+                int le = ls;
+                while (le < in.wordStart && (d->Buf[le] == ' ' || d->Buf[le] == '\t')) le++;
+                const std::string indent(d->Buf + ls, d->Buf + le);
+                std::string withIndent;
+                for (char c : ins)
+                {
+                    withIndent += c;
+                    if (c == '\n') withIndent += indent;
+                }
+                ins.swap(withIndent);
+                const size_t mark = ins.find("$0");
+                if (mark != std::string::npos) ins.erase(mark, 2);
+                caret = mark != std::string::npos ? (int)mark : (int)ins.size();
+            }
+            d->InsertChars(in.wordStart, ins.c_str());
+            d->CursorPos = d->SelectionStart = d->SelectionEnd = in.wordStart + caret;
             in.done = true;
             return 0;
         }
@@ -1089,7 +1494,9 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
             snprintf(num, sizeof(num), "%d", i + 1);
             const float nw = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, num).x;
             const bool here = i == caretRow || i + 1 == markLine;
-            const ImU32 col = i + 1 == markLine ? IM_COL32(235, 120, 120, 255)
+            const auto diag = diagLines.find(i + 1);
+            const ImU32 col = i + 1 == markLine        ? IM_COL32(235, 120, 120, 255)
+                              : diag != diagLines.end() ? (diag->second ? IM_COL32(240, 110, 110, 255) : IM_COL32(230, 185, 80, 255))
                               : here           ? ImGui::GetColorU32(ImGuiCol_Text, 0.85f)
                                                : ImGui::GetColorU32(ImGuiCol_TextDisabled, 0.75f);
             dl->AddText(ImVec2(gx1 - digitW * 0.75f - nw, origin.y + i * lh), col, num);
@@ -1100,6 +1507,59 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
     const ImVec2 caret(origin.x + caretX, origin.y + caretRow * lh);
     if (st && fmodf((float)ImGui::GetTime(), 1.0f) < 0.6f)
         dl->AddLine(caret, ImVec2(caret.x, caret.y + lh), ImGui::GetColorU32(ImGuiCol_Text));
+
+    // Parameter hints: inside a call, the function's parameters above the caret, the one being typed lit.
+    if (st && lang == 0 && assist && !escPressed)
+    {
+        int na, nb, arg;
+        Decl d;
+        std::string head, tail;
+        std::vector<std::string> params;
+        if (CallAt(text, cur, na, nb, arg) && DeclarationAt(text, na, nb, assist, d) &&
+            SplitParams(d.text, text.substr(na, nb - na), head, params, tail))
+        {
+            int hi = params.empty() ? -1 : ImMin(arg, (int)params.size() - 1);
+            if (arg >= (int)params.size() && !params.empty() && params.back().find("...") == std::string::npos) hi = -1;
+            ImGui::SetNextWindowPos(ImVec2(caret.x, caret.y - 3.f), ImGuiCond_Always, ImVec2(0.f, 1.f));
+            ImGui::SetNextWindowBgAlpha(0.96f);
+            const ImGuiWindowFlags fl = ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking;
+            if (ImGui::Begin("##x90paramhint", nullptr, fl))
+            {
+                size_t total = head.size() + tail.size();
+                for (const std::string& p : params) total += p.size() + 2;
+                const bool stacked = total > 110; // long lists: one parameter per line
+                const ImVec4 dim = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                ImGui::TextColored(dim, "%s", head.c_str());
+                for (int i = 0; i < (int)params.size(); i++)
+                {
+                    const bool last = i + 1 == (int)params.size();
+                    const std::string piece = params[i] + (last ? "" : ",");
+                    if (stacked) ImGui::Text("  ");
+                    ImGui::SameLine(0.f, 0.f);
+                    if (i == hi) ImGui::TextColored(kAccentHi, "%s", piece.c_str());
+                    else ImGui::TextColored(dim, "%s", piece.c_str());
+                    if (i == hi)
+                    {
+                        const ImVec2 r0 = ImGui::GetItemRectMin(), r1 = ImGui::GetItemRectMax();
+                        ImGui::GetWindowDrawList()->AddLine(ImVec2(r0.x, r1.y), ImVec2(r1.x - (last ? 0.f : digitW), r1.y),
+                                                            ImGui::GetColorU32(kAccentHi), 1.f);
+                    }
+                    if (!stacked && !last) { ImGui::SameLine(0.f, 0.f); ImGui::TextColored(dim, " "); ImGui::SameLine(0.f, 0.f); }
+                }
+                if (stacked && !tail.empty()) ImGui::TextColored(dim, "%s", tail.c_str());
+                else if (!tail.empty()) { ImGui::SameLine(0.f, 0.f); ImGui::TextColored(dim, "%s", tail.c_str()); }
+                if (!d.doc.empty())
+                {
+                    std::string first = d.doc.substr(0, d.doc.find('\n'));
+                    if (first.size() > 140) first = first.substr(0, 137) + "...";
+                    ImGui::TextDisabled("%s", first.c_str());
+                }
+            }
+            ImGui::End();
+        }
+    }
 
     // The list itself, under the caret.
     if (st && g_comp.id == editId && g_comp.open && lang == 0)
@@ -1123,7 +1583,8 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
                 if (!it.detail.empty())
                 {
                     ImGui::SameLine(0.f, digitW * 2.f);
-                    ImGui::TextDisabled("%s", it.detail.c_str());
+                    if (it.detail.size() > 90) ImGui::TextDisabled("%.87s...", it.detail.c_str());
+                    else ImGui::TextDisabled("%s", it.detail.c_str());
                 }
             }
             const std::string& from = g_comp.items[g_comp.sel].source;
@@ -1138,22 +1599,53 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
             ImGui::EndTooltip();
         }
     }
-    // Hover help for the line under the mouse (e.g. what a HOOK's address disassembles to).
-    else if (assist && assist->hover && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::IsMouseDown(0))
+    // Hover help, once the mouse rests: problems on the line, what the name under the mouse is (its
+    // declaration, header and docs), else the line's own tip (e.g. what a HOOK's address disassembles to).
+    else if (assist && lang == 0 && g_mouseStill > 0.3f && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+             !ImGui::IsMouseDown(0))
     {
         const ImVec2 m = ImGui::GetIO().MousePos;
         const int row = (int)floorf((m.y - origin.y) / lh);
         if (m.x >= origin.x && row >= 0 && row < lineCount)
         {
-            size_t at = 0;
-            for (int r = 0; r < row; r++) at = text.find('\n', at) + 1;
-            const size_t end = text.find('\n', at);
-            const std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
-            const std::string tip = assist->hover(line);
-            if (!tip.empty())
+            std::vector<const CodeDiag*> probs;
+            for (const CodeDiag& dg : assist->diags)
+                if (dg.line == row + 1) probs.push_back(&dg);
+            int a, b;
+            Decl d;
+            const bool haveDecl = WordAround(text, OffsetAt(text, origin, lh, m), a, b) && DeclarationAt(text, a, b, assist, d);
+            std::string tip;
+            if (!haveDecl && assist->hover)
+            {
+                size_t at = 0;
+                for (int r = 0; r < row; r++) at = text.find('\n', at) + 1;
+                const size_t end = text.find('\n', at);
+                tip = assist->hover(text.substr(at, end == std::string::npos ? std::string::npos : end - at));
+            }
+            if (!probs.empty() || haveDecl || !tip.empty())
             {
                 ImGui::BeginTooltip();
-                ImGui::TextUnformatted(tip.c_str());
+                ImGui::PushTextWrapPos(digitW * 90.f);
+                for (const CodeDiag* p : probs)
+                    ImGui::TextColored(p->error ? ImVec4(0.95f, 0.45f, 0.45f, 1.f) : ImVec4(0.92f, 0.75f, 0.35f, 1.f), "%s", p->text.c_str());
+                if (!probs.empty() && (haveDecl || !tip.empty())) ImGui::Separator();
+                if (haveDecl)
+                {
+                    ImGui::TextUnformatted(d.text.c_str());
+                    if (!d.via.empty()) ImGui::TextDisabled("%s", d.via.c_str());
+                    std::string where = d.where;
+                    if ((!d.path.empty() && assist->openHeader) || d.inCode) where += (where.empty() ? "" : "   ") + std::string("Ctrl+click to go there");
+                    if (!where.empty()) ImGui::TextDisabled("%s", where.c_str());
+                    if (!d.doc.empty())
+                    {
+                        ImGui::Separator();
+                        std::string doc = d.doc;
+                        if (doc.size() > 900) doc = doc.substr(0, doc.rfind(' ', 897)) + " ...";
+                        ImGui::TextUnformatted(doc.c_str());
+                    }
+                }
+                else if (!tip.empty()) ImGui::TextUnformatted(tip.c_str());
+                ImGui::PopTextWrapPos();
                 ImGui::EndTooltip();
             }
         }

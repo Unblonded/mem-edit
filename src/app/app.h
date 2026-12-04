@@ -322,6 +322,8 @@ private:
     bool m_cppOutputOut = false;           // output shown in its own (dockable) window
     std::string m_cppIncludeDirs, m_cppLibDirs, m_cppLibs; // extra build folders/libraries (';'-separated)
     bool m_cppWarnings = true;      // Settings > C++ Hooks: compile with /W3 (on) or /W0 (off)
+    bool m_cppLiveCheck = true;     // Settings > C++ Hooks: check the code in the background while typing
+    bool m_cppGenHeaders = true;    // Settings > C++ Hooks: keep x90_structs.h / x90_table.h up to date
     void CppSwap(CppTab& t);
     void CppWithTab(int i, const std::function<void()>& fn); // run fn with tab i's state current
     void CppEnsureTabs();
@@ -355,6 +357,17 @@ private:
     bool CodeBox(const char* id, std::string& text, const ImVec2& size, int lang, int markLine = 0,
                  bool scrollToMark = false);
     Glass::CodeAssist m_codeAssist;        // C++ boxes: module names to complete, HOOK line hover
+    std::map<std::string, std::unique_ptr<CppLinter>> m_linters; // background error check, per C++ box
+    std::string CodeDoc(const std::string& name); // the hook docs' summary for an API name
+    // Ctrl+click on a name from a header: a read-only view of the header around its declaration.
+    struct HeaderPeek { bool open = false; std::string path, text; int line = 0, first = 1; bool scroll = false; };
+    HeaderPeek m_peek;
+    void OpenHeaderPeek(const std::string& path, int line);
+    void DrawHeaderPeek();
+    // %APPDATA%\x90\include\x90_structs.h and x90_table.h, rewritten when the structures or table change.
+    void UpdateGeneratedHeaders();
+    double m_genHeadersAt = 0;
+    std::string m_genStructs, m_genTable;  // what was last written
     double m_codeAssistAt = -1;            // when its module names were last refreshed
     std::string m_hoverLine, m_hoverTip;   // the last hovered line and its tooltip
     double m_hoverAt = 0;

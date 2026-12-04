@@ -530,6 +530,121 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     return true;
 }
 
+bool CppHook::CheckSyntax(const std::string& source, std::string& output, std::string& file)
+{
+    if (!EnsureEnv(output)) return false;
+    if (m_buildDir.empty())
+    {
+        char tmp[MAX_PATH];
+        GetTempPathA(MAX_PATH, tmp);
+        CreateDirectoryA((std::string(tmp) + "memedit_cpphook").c_str(), nullptr);
+        m_buildDir = std::string(tmp) + "memedit_cpphook\\check_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(m_channel);
+        CreateDirectoryA(m_buildDir.c_str(), nullptr);
+    }
+    // This x90's headers (the folder is per process, so writing them once is enough).
+    if (GetFileAttributesA((m_buildDir + "\\memhook.h").c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        WriteFile(m_buildDir + "\\cpphook_ipc.h", ResourceText(104 /*res/app.rc*/));
+        WriteFile(m_buildDir + "\\memhook.h", ResourceText(105 /*res/app.rc*/));
+    }
+    file = "check.cpp";
+    if (!WriteFile(m_buildDir + "\\" + file, source)) { output = "Could not write the source file."; return false; }
+    const BuildOptions opt = GetBuildOptions();
+    std::string incs;
+    for (const std::string& d : SplitList(Narrow(DataDir()) + "\\include;" + opt.includeDirs, false)) incs += " /I\"" + d + "\"";
+    const std::string args = "/nologo /Zs /std:c++20 /EHsc " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs +
+                             " /DMEMHOOK_CHANNEL=" + std::to_string(m_channel) + " \"" + file + "\"";
+    output.clear();
+    RunExe(m_clPath, args, m_buildDir, m_envBlock, output);
+    return true;
+}
+
+namespace
+{
+uint32_t g_lintChannel = 0x7100; // CheckSyntax scratch folders, one per linter
+}
+
+CppLinter::CppLinter() : m_hook(g_lintChannel++) {}
+
+CppLinter::~CppLinter()
+{
+    if (m_thread.joinable()) m_thread.join();
+}
+
+void CppLinter::Update(const std::string& source, unsigned idleMs)
+{
+    const unsigned long long now = GetTickCount64();
+    if (source != m_pending)
+    {
+        m_pending = source;
+        m_changedAt = now;
+    }
+    if (m_busy || m_pending == m_checked || now - m_changedAt < idleMs) return;
+    if (m_thread.joinable()) m_thread.join();
+    m_checked = m_pending;
+    m_busy = true;
+    m_thread = std::thread([this, src = m_checked] {
+        std::string out, file;
+        std::vector<Diag> d;
+        if (m_hook.CheckSyntax(src, out, file)) d = ParseOutput(out, file);
+        {
+            std::lock_guard<std::mutex> l(m_lock);
+            m_diags.swap(d);
+        }
+        m_busy = false;
+    });
+}
+
+std::vector<CppLinter::Diag> CppLinter::Diags() const
+{
+    std::lock_guard<std::mutex> l(m_lock);
+    return m_diags;
+}
+
+std::vector<CppLinter::Diag> CppLinter::ParseOutput(const std::string& output, const std::string& file)
+{
+    std::vector<Diag> out;
+    size_t start = 0;
+    while (start < output.size() && out.size() < 60)
+    {
+        size_t nl = output.find('\n', start);
+        std::string line = output.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+        start = nl == std::string::npos ? output.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        // path(12): error C2065: ...   path(12,5): warning C4244: ...   path(3): fatal error C1083: ...
+        size_t kind = std::string::npos;
+        bool error = true;
+        for (const char* k : { "): fatal error ", "): error ", "): warning " })
+            if ((kind = line.find(k)) != std::string::npos)
+            {
+                error = strstr(k, "warning") == nullptr;
+                break;
+            }
+        if (kind == std::string::npos) continue;
+        const size_t open = line.rfind('(', kind);
+        if (open == std::string::npos) continue;
+        const std::string path = line.substr(0, open);
+        const int at = atoi(line.c_str() + open + 1);
+        std::string text = line.substr(line.find(error ? "error " : "warning ", kind) + (error ? 6 : 8));
+        const size_t slash = path.find_last_of("\\/");
+        const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+        Diag d;
+        d.error = error;
+        if (_stricmp(base.c_str(), file.c_str()) == 0) d.line = at > 0 ? at : 1;
+        else
+        {
+            if (!error) continue; // a header's own warnings aren't the code's problem
+            d.line = 1;
+            text = "in " + base + "(" + std::to_string(at) + "): " + text;
+        }
+        d.text = text;
+        bool dup = false;
+        for (const Diag& o : out) dup |= o.line == d.line && o.text == d.text;
+        if (!dup) out.push_back(std::move(d));
+    }
+    return out;
+}
+
 bool CppHook::ParseHooks(const std::string& src, std::vector<HookDecl>& out, std::string& error)
 {
     out.clear();

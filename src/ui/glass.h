@@ -74,12 +74,24 @@ UnsavedChoice UnsavedButtons(const char* saveLabel = "Save", const char* discard
 // markLine (1-based, 0 = none) gets a red band, e.g. a compile error; scrollToMark brings it into view.
 // C++ gets a completion list while typing (Tab / Enter to insert, Esc to close). Esc never throws
 // away what was typed. `assist` adds words to complete and a tooltip for the line under the mouse.
+// While typing in a call, the function's parameters show above the caret; hovering a name shows its
+// declaration (and the docs for the memhook API); Ctrl+click goes to it; errors from the background
+// check (`diags`) are underlined.
+struct CodeDiag
+{
+    int line = 0;       // 1-based
+    bool error = true;  // false: a warning
+    std::string text;
+};
 struct CodeAssist
 {
     std::vector<std::string> names;                          // extra words, e.g. the game's module names
     std::function<std::string(const std::string& line)> hover; // tooltip for a hovered line ("" = none)
     std::shared_ptr<const HeaderIndex::Data> headers;          // what the code's #includes declare (HeaderIndex)
     std::string headerStatus;                                  // HeaderIndex::Status(), shown under the list
+    std::function<std::string(const std::string& name)> doc;  // documentation for an API name ("" = none)
+    std::function<void(const std::string& path, int line)> openHeader; // Ctrl+click on a name from a header
+    std::vector<CodeDiag> diags;                               // problems found by the background check
 };
 bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine = 0,
                 bool scrollToMark = false, const CodeAssist* assist = nullptr);

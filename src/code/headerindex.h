@@ -20,6 +20,9 @@ struct Symbol
     std::string type;     // fields / variables: the declared type's name ("POINT"); methods: the return type's
     std::string file;     // header it came from ("winuser.h"); "" for the code being edited
     Kind kind = Kind::Function;
+    int line = 0;         // 1-based line of the declaration in `file`
+    int fileIndex = -1;   // Data::paths entry for `file` (-1: the code being edited)
+    std::string scope;    // namespace it's declared in ("std", "std::chrono"); "" = global
 };
 
 using MemberMap = std::unordered_map<std::string, std::vector<Symbol>>; // struct / class / enum -> members
@@ -42,17 +45,27 @@ struct Data
     std::vector<std::string> keys;     // lower-case names, parallel to symbols
     MemberMap members;
     AliasMap aliases;
+    std::vector<std::string> paths;    // full path of each header read (Symbol::fileIndex)
+    std::unordered_map<std::string, std::vector<size_t>> scopes; // namespace -> indexes into symbols
     int files = 0;
     size_t bytes = 0;
     std::vector<std::string> missing;  // #includes in the code that weren't found
     bool truncated = false;            // stopped at the file / size limit
 
     std::pair<size_t, size_t> PrefixRange(const std::string& prefix) const; // [first, last) of names starting with it
+    const Symbol* Find(const std::string& name) const;                     // exact name (any namespace), or null
 };
 
 // The members of `type` (a struct, class or enum name, typedef or pointer typedef), from the headers and
 // the code being edited. Null when unknown.
 const std::vector<Symbol>* MembersOf(const std::string& type, const Data* headers, const FileResult* code);
+
+// The declaration `name` stands for: the code's own first, then the headers'. A macro that just renames
+// something (MessageBox -> MessageBoxW) is followed; `via` gets "MessageBox -> MessageBoxW" then.
+const Symbol* Lookup(const std::string& name, const Data* headers, const FileResult* code, std::string* via = nullptr);
+
+// The member `name` of `type` (see MembersOf), or null.
+const Symbol* MemberOf(const std::string& type, const std::string& name, const Data* headers, const FileResult* code);
 
 // The type of the expression before a `.` / `->` / `::` that ends at `end` in `text` ("p", "a.b", "obj->pos"),
 // worked out from declarations in the code ("POINT p;", "auto* e = (Entity*)base;", "Entity* e = ...")

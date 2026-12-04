@@ -44,9 +44,9 @@ std::string Trim(const std::string& s)
     return s.substr(a, b - a);
 }
 
-std::string Shorten(std::string s)
+std::string Shorten(std::string s, size_t max = kMaxDetail)
 {
-    if (s.size() > kMaxDetail) s = s.substr(0, kMaxDetail - 3) + "...";
+    if (s.size() > max) s = s.substr(0, max - 3) + "...";
     return s;
 }
 
@@ -69,14 +69,196 @@ struct Tok
 {
     char t;          // 'i' identifier, 'p' punctuation, 's' string / char, 'n' number, 'B' a closed { } block
     std::string v;   // for 'B': the struct / enum name it closed ("" for other blocks)
+    int line = 0;    // 1-based
 };
 
-// Drops comments and joins continued lines; directives go to `directives`, the rest to `code`.
-void Clean(const std::string& in, std::string& code, std::vector<std::string>& directives)
+struct DirLine
+{
+    int line;
+    std::string text;
+};
+
+// ------------------------------------------------------------------------------------- #if
+//
+// Each file is read on its own, so a condition can only be decided from what x90's builds always have
+// (x64, Unicode, C++20, MSVC) and the file's own #defines. A branch is dropped only when its condition
+// is known to be false; one that depends on anything else keeps every branch.
+
+struct Val
+{
+    bool known = false;
+    long long v = 0;
+};
+
+struct Conditions
+{
+    std::unordered_map<std::string, Val> defs; // defined (value known or not)
+    std::unordered_set<std::string> undef;     // known not to be defined
+
+    Conditions()
+    {
+        for (const auto& d : std::initializer_list<std::pair<const char*, long long>>{
+                 { "_WIN32", 1 }, { "_WIN64", 1 }, { "_M_X64", 100 }, { "_M_AMD64", 100 }, { "_MSC_VER", 1940 },
+                 { "__cplusplus", 202002 }, { "_MSVC_LANG", 202002 }, { "UNICODE", 1 }, { "_UNICODE", 1 }, { "_MT", 1 },
+                 { "_CPPUNWIND", 1 }, { "_NATIVE_WCHAR_T_DEFINED", 1 }, { "_WCHAR_T_DEFINED", 1 }, { "_INTEGRAL_MAX_BITS", 64 },
+                 { "_CPPRTTI", 1 } })
+            defs[d.first] = { true, d.second };
+        for (const char* u : { "_M_IX86", "_M_ARM", "_M_ARM64", "_M_ARM64EC", "_M_IA64", "_MAC", "_M_PPC", "_M_MRX000", "_M_ALPHA",
+                               "_M_HYBRID", "_M_CEE", "_M_CEE_PURE", "_MANAGED", "__cplusplus_cli", "_KERNEL_MODE", "_DEBUG", "_DLL",
+                               "__INTELLISENSE__", "__clang__", "__GNUC__", "__MINGW32__", "__CYGWIN__", "__midl", "MIDL_PASS",
+                               "RC_INVOKED", "_CHAR_UNSIGNED", "__STDC__", "NONAMELESSUNION", "_68K_", "_MPPC_", "SORTPP_PASS",
+                               "__cplusplus_winrt", "_M_ARM64EC_OR_ARM64", "_PREFAST_", "_USE_32BIT_TIME_T" })
+            undef.insert(u);
+    }
+
+    // Tri-state evaluation of a directive's expression.
+    struct Eval
+    {
+        const Conditions& c;
+        std::vector<std::string> t;
+        size_t k = 0;
+        bool bad = false;
+
+        const std::string& Peek() const { static const std::string e; return k < t.size() ? t[k] : e; }
+        bool Take(const char* s) { if (Peek() == s) { k++; return true; } return false; }
+
+        Val Primary()
+        {
+            if (k >= t.size()) { bad = true; return {}; }
+            const std::string s = t[k++];
+            if (s == "(") { Val v = Or(); if (!Take(")")) bad = true; return v; }
+            if (s == "!") { Val v = Primary(); return v.known ? Val{ true, !v.v } : Val{}; }
+            if (s == "-") { Val v = Primary(); return v.known ? Val{ true, -v.v } : Val{}; }
+            if (s == "~") { Val v = Primary(); return v.known ? Val{ true, ~v.v } : Val{}; }
+            if (s == "defined")
+            {
+                const bool paren = Take("(");
+                const std::string name = k < t.size() ? t[k++] : "";
+                if (paren && !Take(")")) bad = true;
+                if (c.defs.count(name)) return { true, 1 };
+                if (c.undef.count(name)) return { true, 0 };
+                return {};
+            }
+            if (isdigit((unsigned char)s[0]))
+            {
+                std::string num = s;
+                while (!num.empty() && (num.back() == 'L' || num.back() == 'l' || num.back() == 'U' || num.back() == 'u')) num.pop_back();
+                char* e = nullptr;
+                const long long v = strtoll(num.c_str(), &e, 0);
+                if (e && *e) return {};
+                return { true, v };
+            }
+            if (IsIdStart(s[0]))
+            {
+                if (Peek() == "(") // a function-like macro: can't tell
+                {
+                    int d = 0;
+                    for (; k < t.size(); k++)
+                    {
+                        if (t[k] == "(") d++;
+                        else if (t[k] == ")" && --d == 0) { k++; break; }
+                    }
+                    return {};
+                }
+                auto it = c.defs.find(s);
+                if (it != c.defs.end()) return it->second;
+                if (c.undef.count(s)) return { true, 0 };
+                return {};
+            }
+            bad = true;
+            return {};
+        }
+        template <class F> Val Binary(Val (Eval::*next)(), std::initializer_list<const char*> ops, F apply)
+        {
+            Val a = (this->*next)();
+            for (;;)
+            {
+                const char* op = nullptr;
+                for (const char* o : ops)
+                    if (Peek() == o) op = o;
+                if (!op) return a;
+                k++;
+                Val b = (this->*next)();
+                a = a.known && b.known ? Val{ true, apply(op, a.v, b.v) } : Val{};
+            }
+        }
+        Val Mul()
+        {
+            return Binary(&Eval::Primary, { "*", "/", "%" }, [](const char* o, long long a, long long b) {
+                return *o == '*' ? a * b : b == 0 ? 0 : *o == '/' ? a / b : a % b;
+            });
+        }
+        Val Add() { return Binary(&Eval::Mul, { "+", "-" }, [](const char* o, long long a, long long b) { return *o == '+' ? a + b : a - b; }); }
+        Val Shift() { return Binary(&Eval::Add, { "<<", ">>" }, [](const char* o, long long a, long long b) { return *o == '<' ? a << (b & 63) : a >> (b & 63); }); }
+        Val Rel()
+        {
+            return Binary(&Eval::Shift, { "<", ">", "<=", ">=" }, [](const char* o, long long a, long long b) -> long long {
+                const std::string s = o;
+                return s == "<" ? a < b : s == ">" ? a > b : s == "<=" ? a <= b : a >= b;
+            });
+        }
+        Val Eq() { return Binary(&Eval::Rel, { "==", "!=" }, [](const char* o, long long a, long long b) -> long long { return *o == '=' ? a == b : a != b; }); }
+        Val BitAnd() { return Binary(&Eval::Eq, { "&" }, [](const char*, long long a, long long b) { return a & b; }); }
+        Val BitXor() { return Binary(&Eval::BitAnd, { "^" }, [](const char*, long long a, long long b) { return a ^ b; }); }
+        Val BitOr() { return Binary(&Eval::BitXor, { "|" }, [](const char*, long long a, long long b) { return a | b; }); }
+        Val And()
+        {
+            Val a = BitOr();
+            while (Take("&&"))
+            {
+                Val b = BitOr();
+                if ((a.known && !a.v) || (b.known && !b.v)) a = { true, 0 };
+                else a = a.known && b.known ? Val{ true, 1 } : Val{};
+            }
+            return a;
+        }
+        Val Or()
+        {
+            Val a = And();
+            while (Take("||"))
+            {
+                Val b = And();
+                if ((a.known && a.v) || (b.known && b.v)) a = { true, 1 };
+                else a = a.known && b.known ? Val{ true, 0 } : Val{};
+            }
+            return a;
+        }
+    };
+
+    Val Evaluate(const std::string& expr) const
+    {
+        Eval e{ *this };
+        for (size_t i = 0; i < expr.size();)
+        {
+            const char ch = expr[i];
+            if (isspace((unsigned char)ch)) { i++; continue; }
+            size_t j = i + 1;
+            if (IsIdStart(ch)) while (j < expr.size() && IsId(expr[j])) j++;
+            else if (isdigit((unsigned char)ch)) while (j < expr.size() && (IsId(expr[j]))) j++;
+            else if (j < expr.size())
+            {
+                const std::string two = expr.substr(i, 2);
+                if (two == "&&" || two == "||" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "<<" || two == ">>") j++;
+            }
+            e.t.push_back(expr.substr(i, j - i));
+            i = j;
+        }
+        if (e.t.empty()) return {};
+        const Val v = e.Or();
+        if (e.bad || e.k != e.t.size()) return {};
+        return v;
+    }
+};
+
+// Drops comments and joins continued lines; directives go to `directives`, the rest to `code`. Newlines
+// are kept, so a line of `code` is the same line of the source. Branches of an #if that are known not
+// to be compiled (see Conditions) are left out.
+void Clean(const std::string& in, std::string& code, std::vector<DirLine>& directives)
 {
     code.reserve(in.size());
     const size_t n = in.size();
     size_t i = 0;
+    int line = 1, pendingNl = 0;
     bool lineStart = true;
     auto continuation = [&](size_t at) { // "\\\n" or "\\\r\n" at `at`: its length, else 0
         if (in[at] != '\\' || at + 1 >= n) return 0;
@@ -84,19 +266,128 @@ void Clean(const std::string& in, std::string& code, std::vector<std::string>& d
         if (in[at + 1] == '\r' && at + 2 < n && in[at + 2] == '\n') return 3;
         return 0;
     };
+
+    Conditions cond;
+    struct Frame
+    {
+        int state;      // 1 compiled, 0 not, 2 can't tell (kept)
+        int taken;      // an earlier branch was: 0 no, 1 yes, 2 maybe
+        bool parent;    // the enclosing branch is kept
+        std::string guard; // #ifndef X waiting to see whether the next line is #define X (an include guard)
+    };
+    std::vector<Frame> stack;
+    auto active = [&] {
+        for (const Frame& f : stack)
+            if (f.state == 0) return false;
+        return true;
+    };
+    auto uncertain = [&] {
+        for (const Frame& f : stack)
+            if (f.state == 2) return true;
+        return false;
+    };
+    auto onDirective = [&](const std::string& d) -> bool { // false: drop the directive (inside a dead branch)
+        size_t p = d.find('#') + 1;
+        while (p < d.size() && isspace((unsigned char)d[p])) p++;
+        size_t q = p;
+        while (q < d.size() && IsId(d[q])) q++;
+        const std::string word = d.substr(p, q - p), rest = Trim(d.substr(q));
+        std::string guard;
+        if (!stack.empty()) std::swap(guard, stack.back().guard);
+        auto open = [&](Val v) {
+            const bool parent = active();
+            Frame f{ 0, 0, parent, "" };
+            if (parent)
+            {
+                f.state = !v.known ? 2 : v.v ? 1 : 0;
+                f.taken = !v.known ? 2 : v.v ? 1 : 0;
+            }
+            stack.push_back(f);
+        };
+        auto firstIdent = [&] {
+            size_t a = 0;
+            while (a < rest.size() && IsId(rest[a])) a++;
+            return rest.substr(0, a);
+        };
+        if (word == "if") { open(cond.Evaluate(rest)); return false; }
+        if (word == "ifdef" || word == "ifndef")
+        {
+            const std::string name = firstIdent();
+            Val v;
+            if (cond.defs.count(name)) v = { true, 1 };
+            else if (cond.undef.count(name)) v = { true, 0 };
+            if (v.known && word == "ifndef") v.v = !v.v;
+            open(v);
+            if (!v.known && word == "ifndef") stack.back().guard = name;
+            return false;
+        }
+        if (word == "elif" || word == "else")
+        {
+            if (stack.empty()) return false;
+            Frame& f = stack.back();
+            if (!f.parent || f.taken == 1) { f.state = 0; return false; }
+            Val v = word == "else" ? Val{ true, 1 } : cond.Evaluate(rest);
+            if (v.known && !v.v) f.state = 0;
+            else if (v.known) { f.state = f.taken == 0 ? 1 : 2; f.taken = 1; }
+            else { f.state = 2; f.taken = 2; }
+            return false;
+        }
+        if (word == "endif") { if (!stack.empty()) stack.pop_back(); return false; }
+        if (!active()) return false;
+        if (word == "define")
+        {
+            const std::string name = firstIdent();
+            if (!guard.empty() && name == guard && Trim(rest.substr(name.size())).empty())
+            {
+                stack.back().state = 1; // #ifndef X / #define X: an include guard, the file is read
+                stack.back().taken = 1;
+            }
+            if (name.empty()) return true;
+            const bool fn = name.size() < rest.size() && rest[name.size()] == '(';
+            if (uncertain()) { cond.defs.erase(name); cond.undef.erase(name); return true; }
+            cond.undef.erase(name);
+            Val v;
+            if (!fn)
+            {
+                std::string value = Trim(rest.substr(name.size()));
+                while (value.size() >= 2 && value.front() == '(' && value.back() == ')') value = Trim(value.substr(1, value.size() - 2));
+                if (!value.empty()) v = cond.Evaluate(value);
+                if (!v.known && value.empty()) v = { false, 0 };
+            }
+            cond.defs[name] = v;
+            return true;
+        }
+        if (word == "undef")
+        {
+            const std::string name = firstIdent();
+            cond.defs.erase(name);
+            if (uncertain()) cond.undef.erase(name);
+            else cond.undef.insert(name);
+            return true;
+        }
+        return true;
+    };
+
     while (i < n)
     {
         const char c = in[i];
-        if (int k = continuation(i)) { i += k; continue; }
+        if (int k = continuation(i)) { i += k; pendingNl++; line++; continue; }
         if (c == '/' && i + 1 < n && in[i + 1] == '/')
         {
-            while (i < n && in[i] != '\n') i += continuation(i) ? continuation(i) : 1;
+            while (i < n && in[i] != '\n')
+            {
+                if (int k = continuation(i)) { i += k; pendingNl++; line++; }
+                else i++;
+            }
             continue;
         }
         if (c == '/' && i + 1 < n && in[i + 1] == '*')
         {
             const size_t e = in.find("*/", i + 2);
-            i = e == std::string::npos ? n : e + 2;
+            const size_t end = e == std::string::npos ? n : e + 2;
+            for (size_t k = i; k < end; k++)
+                if (in[k] == '\n') { pendingNl++; line++; }
+            i = end;
             code += ' ';
             continue;
         }
@@ -105,35 +396,45 @@ void Clean(const std::string& in, std::string& code, std::vector<std::string>& d
             size_t j = i + 1;
             while (j < n && in[j] != c && in[j] != '\n') j += in[j] == '\\' ? 2 : 1;
             j = std::min(j + 1, n);
-            code.append(in, i, j - i);
+            if (active()) code.append(in, i, j - i);
             i = j;
             lineStart = false;
             continue;
         }
         if (lineStart && c == '#')
         {
+            const int at = line;
             std::string d;
             while (i < n && in[i] != '\n')
             {
-                if (int k = continuation(i)) { i += k; d += ' '; continue; }
+                if (int k = continuation(i)) { i += k; d += ' '; pendingNl++; line++; continue; }
                 if (in[i] == '/' && i + 1 < n && in[i + 1] == '/') { while (i < n && in[i] != '\n') i++; break; }
                 if (in[i] == '/' && i + 1 < n && in[i + 1] == '*')
                 {
                     const size_t e = in.find("*/", i + 2);
-                    i = e == std::string::npos ? n : e + 2;
+                    const size_t end = e == std::string::npos ? n : e + 2;
+                    for (size_t k = i; k < end; k++)
+                        if (in[k] == '\n') { pendingNl++; line++; }
+                    i = end;
                     d += ' ';
                     continue;
                 }
                 d += in[i++];
             }
-            directives.push_back(d);
-            code += '\n';
-            if (i < n) i++;
+            if (onDirective(d)) directives.push_back({ at, d });
+            continue; // the newline is copied below
+        }
+        if (c == '\n')
+        {
+            lineStart = true;
+            line++;
+            code.append((size_t)pendingNl + 1, '\n');
+            pendingNl = 0;
+            i++;
             continue;
         }
-        if (c == '\n') lineStart = true;
-        else if (!isspace((unsigned char)c)) lineStart = false;
-        code += c;
+        if (!isspace((unsigned char)c)) lineStart = false;
+        if (active()) code += c;
         i++;
     }
 }
@@ -142,24 +443,44 @@ void Lex(const std::string& s, std::vector<Tok>& out)
 {
     const size_t n = s.size();
     size_t i = 0;
+    int line = 1;
+    auto push = [&](char t, std::string v) { out.push_back({ t, std::move(v), line }); };
     while (i < n)
     {
         const char c = s[i];
+        if (c == '\n') { line++; i++; continue; }
         if (isspace((unsigned char)c)) { i++; continue; }
         if (IsIdStart(c))
         {
             size_t j = i + 1;
             while (j < n && IsId(s[j])) j++;
             if (j < n && (s[j] == '"' || s[j] == '\'') && j - i <= 2) { i = j; continue; } // L"..", u8".."
-            out.push_back({ 'i', s.substr(i, j - i) });
+            const std::string w = s.substr(i, j - i);
             i = j;
+            // The macros the MSVC headers open and close their scopes with.
+            if (w == "_STD_BEGIN") { push('i', "namespace"); push('i', "std"); push('p', "{"); continue; }
+            if (w == "_STDEXT_BEGIN") { push('i', "namespace"); push('i', "stdext"); push('p', "{"); continue; }
+            if (w == "_EXTERN_C" || w == "_EXTERN_C_UNLESS_PURE" || w == "_CRT_BEGIN_C_HEADER" || w == "EXTERN_C_START")
+            {
+                push('i', "extern");
+                push('s', "\"C\"");
+                push('p', "{");
+                continue;
+            }
+            if (w == "_STD_END" || w == "_STDEXT_END" || w == "_END_EXTERN_C" || w == "_END_EXTERN_C_UNLESS_PURE" ||
+                w == "_CRT_END_C_HEADER" || w == "EXTERN_C_END")
+            {
+                push('p', "}");
+                continue;
+            }
+            push('i', w);
             continue;
         }
         if (isdigit((unsigned char)c))
         {
             size_t j = i + 1;
             while (j < n && (IsId(s[j]) || s[j] == '.' || (s[j] == '\'' && j + 1 < n && IsId(s[j + 1])))) j++;
-            out.push_back({ 'n', s.substr(i, j - i) });
+            push('n', s.substr(i, j - i));
             i = j;
             continue;
         }
@@ -168,13 +489,13 @@ void Lex(const std::string& s, std::vector<Tok>& out)
             size_t j = i + 1;
             while (j < n && s[j] != c && s[j] != '\n') j += s[j] == '\\' ? 2 : 1;
             j = std::min(j + 1, n);
-            out.push_back({ 's', s.substr(i, j - i) });
+            push('s', s.substr(i, j - i));
             i = j;
             continue;
         }
-        if (c == ':' && i + 1 < n && s[i + 1] == ':') { out.push_back({ 'p', "::" }); i += 2; continue; }
-        if (c == '-' && i + 1 < n && s[i + 1] == '>') { out.push_back({ 'p', "->" }); i += 2; continue; }
-        out.push_back({ 'p', std::string(1, c) });
+        if (c == ':' && i + 1 < n && s[i + 1] == ':') { push('p', "::"); i += 2; continue; }
+        if (c == '-' && i + 1 < n && s[i + 1] == '>') { push('p', "->"); i += 2; continue; }
+        push('p', std::string(1, c));
         i++;
     }
 }
@@ -246,7 +567,7 @@ std::string Join(const std::vector<Tok>& t, size_t a, size_t b)
             if (space) o += ' ';
         }
         o += v;
-        if (o.size() > 400) break;
+        if (o.size() > 420) break;
     }
     return o;
 }
@@ -359,6 +680,9 @@ struct Parser
     bool system;
     std::string file;
     int anon = 0;
+    int line = 0;                 // first line of the statement being read (for symbols without their own)
+    std::vector<std::string> ns;  // namespaces we're in ("std", "chrono")
+    std::string scope;            // ns joined with ::
 
     struct Blk
     {
@@ -368,6 +692,7 @@ struct Parser
         bool clearAfter = false; // a function body: nothing carries on after it
         bool scoped = false;     // enum class
         std::vector<Tok> inner;  // enum: the tokens between the braces
+        int nsPushed = 0;        // namespace: names it added to `ns`
     };
 
     bool Reserved(const std::string& n) const
@@ -378,17 +703,27 @@ struct Parser
     void Add(Symbol s)
     {
         if (s.name.empty() || Reserved(s.name)) return;
-        s.detail = Shorten(s.detail);
+        s.detail = Shorten(s.detail, s.kind == Kind::Function || s.kind == Kind::Method ? 400 : kMaxDetail);
         s.file = file;
+        if (!s.line) s.line = line;
+        if (s.kind != Kind::Macro) s.scope = scope;
         out.symbols.push_back(std::move(s));
     }
 
     void AddMember(const std::string& owner, Symbol s)
     {
         if (s.name.empty() || owner.empty() || Reserved(s.name)) return;
-        s.detail = Shorten(s.detail);
+        s.detail = Shorten(s.detail, s.kind == Kind::Function || s.kind == Kind::Method ? 400 : kMaxDetail);
         s.file = file;
+        if (!s.line) s.line = line;
         out.members[owner].push_back(std::move(s));
+    }
+
+    void SetScope()
+    {
+        scope.clear();
+        for (const std::string& n : ns)
+            if (!n.empty()) scope += (scope.empty() ? "" : "::") + n;
     }
 
     // The name after struct / class / union / enum at `kw`: the last plain identifier before `:` or the end.
@@ -414,6 +749,7 @@ struct Parser
         const size_t close = CloseParen(t, (size_t)f + 1);
         Symbol s;
         s.name = t[f].v;
+        s.line = t[f].line;
         s.detail = Join(t, start, close + 1);
         s.type = TypeBefore(t, start, (size_t)f);
         if (owner.empty())
@@ -491,6 +827,7 @@ struct Parser
     {
         const std::vector<Tok> t = Filter(raw);
         if (t.empty()) return;
+        line = t[0].line;
         const size_t s = SkipTemplate(t, 0);
         if (s >= t.size()) return;
         const std::string& w = t[s].v;
@@ -535,7 +872,7 @@ struct Parser
         if (name > s && t[name].t == 'i')
         {
             const size_t start = SkipStorage(t, s, name);
-            Add({ t[name].v, Join(t, start, name + 1), TypeBefore(t, start, name), "", Kind::Variable });
+            Add({ t[name].v, Join(t, start, name + 1), TypeBefore(t, start, name), "", Kind::Variable, t[name].line });
         }
     }
 
@@ -544,6 +881,7 @@ struct Parser
     {
         const std::vector<Tok> t = Filter(raw);
         if (t.empty()) return;
+        line = t[0].line;
         const size_t s = SkipTemplate(t, 0);
         if (s >= t.size()) return;
         const std::string& w = t[s].v;
@@ -621,6 +959,7 @@ struct Parser
             {
                 Symbol m;
                 m.name = t[name].v;
+                m.line = t[name].line;
                 m.kind = Kind::Field;
                 m.detail = Join(t, SkipStorage(t, pa, name), pb);
                 AddMember(owner, std::move(m));
@@ -636,6 +975,7 @@ struct Parser
             }
             Symbol m;
             m.name = t[name].v;
+            m.line = t[name].line;
             m.kind = Kind::Field;
             m.type = baseType;
             const size_t start = SkipStorage(t, s, typeEnd);
@@ -672,6 +1012,7 @@ struct Parser
                 {
                     Symbol c;
                     c.name = t[a].v;
+                    c.line = t[a].line;
                     c.kind = Kind::Constant;
                     c.type = b.name;
                     std::string value;
@@ -687,8 +1028,10 @@ struct Parser
         }
     }
 
-    void Directive(const std::string& d)
+    void Directive(const DirLine& dl)
     {
+        const std::string& d = dl.text;
+        line = dl.line;
         size_t i = d.find('#');
         if (i == std::string::npos) return;
         i++;
@@ -785,15 +1128,36 @@ struct Parser
             stmt.clear();
             return;
         }
+        if (!t.empty()) line = t[0].line;
         if (hasNamespace || (t.size() == 2 && t[0].v == "extern" && t[1].t == 's'))
         {
-            st.push_back({ 't', "", {}, true });
+            Blk b{ 't', "", {}, true };
+            // namespace a::b {   inline namespace v1 {  (inline ones are see-through)   namespace {
+            bool isInline = false;
+            for (size_t k = 0; k < t.size(); k++)
+            {
+                if (t[k].v == "inline") isInline = true;
+                if (t[k].v != "namespace") continue;
+                if (isInline) break;
+                bool any = false;
+                for (size_t j = k + 1; j < t.size(); j++)
+                    if (t[j].t == 'i')
+                    {
+                        ns.push_back(t[j].v);
+                        b.nsPushed++;
+                        any = true;
+                    }
+                if (!any) { ns.push_back(""); b.nsPushed++; }
+                SetScope();
+                break;
+            }
+            st.push_back(std::move(b));
             stmt.clear();
             return;
         }
         // struct / class / union / enum (and COM's MIDL_INTERFACE("...") IFoo : IUnknown)
         int kw = -1;
-        for (size_t k = 0; k < t.size(); k++)
+        for (size_t k = SkipTemplate(t, 0); k < t.size(); k++)
         {
             if (Is(t[k], "(") || Is(t[k], "=")) break;
             const std::string& v = t[k].v;
@@ -875,7 +1239,11 @@ struct Parser
                 stmt.push_back({ 'B', "" });
             }
             break;
-        default: stmt.clear(); break;
+        default:
+            for (; b.nsPushed > 0 && !ns.empty(); b.nsPushed--) ns.pop_back();
+            SetScope();
+            stmt.clear();
+            break;
         }
     }
 };
@@ -1014,7 +1382,16 @@ void Index(const Job& job)
     std::function<void(const std::string&, bool, const std::string&, int)> visit = [&](const std::string& name, bool quoted,
                                                                                       const std::string& fromDir, int depth) {
         const std::string base = Lower(BaseName(name));
-        if (base == "memhook.h" || base == "cpphook_ipc.h") return; // the editor knows these already
+        if (base == "cpphook_ipc.h") return;
+        if (base == "memhook.h") // the editor knows its own names already; what it includes still counts
+        {
+            static const char* const kMemhookIncludes[] = { "windows.h", "intrin.h",  "malloc.h",    "csignal",          "cstdlib",
+                                                            "cstddef",   "cstdint",   "cstdarg",     "cstdio",           "cstring",
+                                                            "algorithm", "exception", "source_location", "vector",       "initializer_list",
+                                                            "type_traits" };
+            for (const char* inc : kMemhookIncludes) visit(inc, false, "", depth + 1);
+            return;
+        }
         FileInfo fi;
         bool found = false;
         if (quoted && !fromDir.empty()) found = Stat(fromDir + "\\" + name, fi);
@@ -1047,6 +1424,7 @@ void Index(const Job& job)
         data->files++;
         data->bytes += (size_t)fi.size;
         files.push_back(key);
+        data->paths.push_back(fi.path);
         order.push_back(res);
         if (depth < 48)
             for (const auto& inc : res->includes) visit(inc.first, inc.second, DirName(fi.path), depth + 1);
@@ -1062,19 +1440,27 @@ void Index(const Job& job)
     g_lastFiles = files;
 
     // Merge: one entry per name (a function or type wins over a macro, a macro over a variable).
+    // One entry per name and namespace (a function or type wins over a macro, a macro over a variable).
     auto rank = [](Kind k) { return k == Kind::Variable ? 0 : k == Kind::Macro ? 1 : 2; };
     std::unordered_map<std::string, size_t> at;
-    for (const auto& r : order)
+    for (size_t fi = 0; fi < order.size(); fi++)
     {
+        const auto& r = order[fi];
         for (const Symbol& s : r->symbols)
         {
-            auto it = at.find(s.name);
+            const std::string key = s.scope.empty() ? s.name : s.scope + "::" + s.name;
+            auto it = at.find(key);
             if (it == at.end())
             {
-                at.emplace(s.name, data->symbols.size());
+                at.emplace(key, data->symbols.size());
                 data->symbols.push_back(s);
+                data->symbols.back().fileIndex = (int)fi;
             }
-            else if (rank(s.kind) > rank(data->symbols[it->second].kind)) data->symbols[it->second] = s;
+            else if (rank(s.kind) > rank(data->symbols[it->second].kind))
+            {
+                data->symbols[it->second] = s;
+                data->symbols[it->second].fileIndex = (int)fi;
+            }
         }
         for (const auto& m : r->members)
         {
@@ -1083,7 +1469,11 @@ void Index(const Job& job)
             {
                 bool dup = false;
                 for (const Symbol& d : dst) dup |= d.name == s.name;
-                if (!dup) dst.push_back(s);
+                if (!dup)
+                {
+                    dst.push_back(s);
+                    dst.back().fileIndex = (int)fi;
+                }
             }
         }
         for (const auto& a : r->aliases) data->aliases.emplace(a.first, a.second);
@@ -1102,6 +1492,8 @@ void Index(const Job& job)
         data->keys.push_back(o.first);
     }
     data->symbols.swap(sorted);
+    for (size_t i = 0; i < data->symbols.size(); i++)
+        if (!data->symbols[i].scope.empty()) data->scopes[data->symbols[i].scope].push_back(i);
 
     std::string status = std::to_string(data->files) + " header" + (data->files == 1 ? "" : "s") + ", " +
                          std::to_string(data->symbols.size()) + " names";
@@ -1119,10 +1511,10 @@ void Index(const Job& job)
 void ParseSource(const std::string& text, FileResult& out, bool system, const std::string& fileName)
 {
     std::string code;
-    std::vector<std::string> directives;
+    std::vector<DirLine> directives;
     Clean(text, code, directives);
     Parser p{ out, system, fileName };
-    for (const std::string& d : directives) p.Directive(d);
+    for (const DirLine& d : directives) p.Directive(d);
     std::vector<Tok> toks;
     Lex(code, toks);
     p.Run(toks);
@@ -1134,6 +1526,55 @@ std::pair<size_t, size_t> Data::PrefixRange(const std::string& prefix) const
     const auto a = std::lower_bound(keys.begin(), keys.end(), p);
     const auto b = std::lower_bound(a, keys.end(), p + '\x7f');
     return { (size_t)(a - keys.begin()), (size_t)(b - keys.begin()) };
+}
+
+const Symbol* Data::Find(const std::string& name) const
+{
+    const auto r = PrefixRange(name);
+    const Symbol* best = nullptr;
+    for (size_t k = r.first; k < r.second; k++)
+        if (symbols[k].name == name && (!best || (best->kind == Kind::Macro && symbols[k].kind != Kind::Macro) ||
+                                         (!best->scope.empty() && symbols[k].scope.empty())))
+            best = &symbols[k];
+    return best;
+}
+
+const Symbol* Lookup(const std::string& name, const Data* headers, const FileResult* code, std::string* via)
+{
+    std::string n = name;
+    const Symbol* first = nullptr;
+    for (int hop = 0; hop < 4; hop++)
+    {
+        const Symbol* s = nullptr;
+        if (code)
+            for (const Symbol& c : code->symbols)
+                if (c.name == n) { s = &c; break; }
+        if (!s && headers) s = headers->Find(n);
+        if (!s) return first;
+        if (!first) first = s;
+        if (s->kind != Kind::Macro) // reached the real thing
+        {
+            if (via && s != first) *via = name + " -> " + n;
+            return s;
+        }
+        // #define MessageBox MessageBoxW
+        const std::string prefix = "#define " + n + " ";
+        if (s->detail.rfind(prefix, 0) != 0) return first;
+        const std::string target = Trim(s->detail.substr(prefix.size()));
+        bool ident = !target.empty() && IsIdStart(target[0]);
+        for (char c : target) ident &= IsId(c);
+        if (!ident || target == n) return first;
+        n = target;
+    }
+    return first;
+}
+
+const Symbol* MemberOf(const std::string& type, const std::string& name, const Data* headers, const FileResult* code)
+{
+    if (const std::vector<Symbol>* m = MembersOf(type, headers, code))
+        for (const Symbol& s : *m)
+            if (s.name == name) return &s;
+    return nullptr;
 }
 
 const std::vector<Symbol>* MembersOf(const std::string& type, const Data* headers, const FileResult* code)

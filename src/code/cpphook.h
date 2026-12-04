@@ -89,6 +89,10 @@ public:
     // First "line N:" in a tidied compiler log, or 0.
     static int FirstErrorLine(const std::string& log);
 
+    // Parses `source` with the compiler (cl /Zs: no code is generated, nothing is linked or injected) and
+    // returns its raw output. Blocks for a second or so: worker threads only. False if cl couldn't run.
+    bool CheckSyntax(const std::string& source, std::string& output, std::string& file);
+
     // Extra folders and libraries for every build, ';'-separated (Settings > C++ Hooks). The common
     // Windows libraries (user32, gdi32, ...) are always linked, and %APPDATA%\x90\include and \lib are
     // always searched.
@@ -121,4 +125,39 @@ private:
     bool m_resultOk = false;
     std::string m_resultLog;
     std::vector<uint64_t> m_resultThunks;
+};
+
+// Checks C++ in the background while it's edited: once the text has stayed the same for a moment, the
+// compiler parses it (CppHook::CheckSyntax) and its errors and warnings come back by line.
+class CppLinter
+{
+public:
+    struct Diag
+    {
+        int line = 0;       // 1-based line in the source
+        bool error = true;  // false: a warning
+        std::string text;   // "C2065: 'hp': undeclared identifier"
+    };
+    CppLinter();
+    ~CppLinter();
+    CppLinter(const CppLinter&) = delete;
+    CppLinter& operator=(const CppLinter&) = delete;
+
+    // Call every frame the editor is drawn (cheap). Starts a check of `source` once it has been the same
+    // for `idleMs` and differs from the last one checked.
+    void Update(const std::string& source, unsigned idleMs = 900);
+    std::vector<Diag> Diags() const; // from the last finished check
+    bool Checking() const { return m_busy.load(); }
+
+    // cl output -> problems in `file` by line (problems in included headers go on line 1).
+    static std::vector<Diag> ParseOutput(const std::string& output, const std::string& file);
+
+private:
+    CppHook m_hook;                 // its compiler environment and a scratch folder of its own
+    mutable std::mutex m_lock;
+    std::vector<Diag> m_diags;
+    std::string m_pending, m_checked;
+    unsigned long long m_changedAt = 0;
+    std::thread m_thread;
+    std::atomic<bool> m_busy{ false };
 };

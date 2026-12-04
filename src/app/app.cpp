@@ -783,7 +783,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // Editors
         B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex), B("CppOutputWindow", m_cppOutputOut),
         I("CppHookStyle", m_cppHookStyle, 0, 3), B("CppHookOwnTab", m_cppHookOwnTab),
-        B("CppWarnings", m_cppWarnings),
+        B("CppWarnings", m_cppWarnings), B("CppLiveCheck", m_cppLiveCheck), B("CppGenHeaders", m_cppGenHeaders),
         B("TableAutoLoad", m_tableAutoLoad),
         // FPS overlay
         I("OverlayShow", m_ovlShow, 0, 0x1FF), I("OverlayCorner", m_ovlCorner, 0, 3),
@@ -1120,6 +1120,14 @@ void App::DrawSettings()
              "the output, for C++ Hooks and C++ cheat-table scripts. Errors are always shown.");
         ImGui::SeparatorText("Editor");
         ImGui::Checkbox("Colour C++ Hooks source##set", &m_cppHighlight);
+        ImGui::Checkbox("Check the code while typing", &m_cppLiveCheck);
+        hint("When you stop typing for a moment, the compiler reads the code in the background (nothing is\n"
+             "built or injected) and its errors and warnings are underlined. Hover a line to read them.");
+        ImGui::Checkbox("Write x90_structs.h and x90_table.h", &m_cppGenHeaders);
+        hint("Keeps two headers in %APPDATA%\\x90\\include up to date for your C++:\n"
+             "  x90_structs.h - every structure from the Structures window, as packed C structs\n"
+             "  x90_table.h   - the cheat table's values as functions: table::Health() is Mem<int> at its address\n"
+             "#include them to get their names in completion, hover and Ctrl+click.");
         ImGui::SeparatorText("Hook with C++ here");
         ImGui::SetNextItemWidth(Px(260));
         ImGui::Combo("New hook code", &m_cppHookStyle,
@@ -1839,6 +1847,8 @@ void App::Frame()
     if (m_showCalc) DrawCalculator();
     PollDocs(); // before anything reads OpcodeReference() / HookDocs() this frame
     if (m_showOpcodes) DrawOpcodes();
+    DrawHeaderPeek();
+    UpdateGeneratedHeaders();
     if (m_showHookGuide) DrawHookGuide();
     CppPollAll();
     if (m_showCppHook) DrawCppHooks();
@@ -5162,6 +5172,22 @@ bool App::CodeBox(const char* id, std::string& text, const ImVec2& size, int lan
         HeaderIndex::Watch(id, text, userInclude + ";" + m_cppIncludeDirs, CppHook::SystemIncludeDirs());
         m_codeAssist.headers = HeaderIndex::Current();
         m_codeAssist.headerStatus = HeaderIndex::Status();
+        if (!m_codeAssist.doc) m_codeAssist.doc = [this](const std::string& name) { return CodeDoc(name); };
+        if (!m_codeAssist.openHeader)
+            m_codeAssist.openHeader = [this](const std::string& path, int line) { OpenHeaderPeek(path, line); };
+        // Errors while typing: each box has its own background check.
+        m_codeAssist.diags.clear();
+        if (m_cppLiveCheck)
+        {
+            std::string why;
+            auto& lint = m_linters[id];
+            if (!lint && m_cpp && m_cpp->Available(why)) lint = std::make_unique<CppLinter>();
+            if (lint)
+            {
+                lint->Update(text);
+                for (const CppLinter::Diag& d : lint->Diags()) m_codeAssist.diags.push_back({ d.line, d.error, d.text });
+            }
+        }
         return Glass::CodeEditor(id, text, size, lang, m_mono, markLine, scrollToMark, &m_codeAssist);
     }
     if (m_mono) ImGui::PushFont(m_mono);

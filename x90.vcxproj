@@ -117,6 +117,7 @@
     <ClCompile Include="src\code\onlinedocs.cpp" />
     <ClCompile Include="src\code\headerindex.cpp" />
     <ClCompile Include="src\app\docsview.cpp" />
+    <ClCompile Include="src\app\codeassist.cpp" />
     <ClCompile Include="src\code\asmline.cpp" />
     <ClCompile Include="src\scan\pointerscan.cpp" />
     <ClCompile Include="src\scan\aobscan.cpp" />
