@@ -234,6 +234,11 @@ static_assert(offsetof(Context, xmm) == 0x90 && sizeof(Context) == 0x190, "Conte
 
 inline cpphookipc::Block* g_block = nullptr;
 inline uint32_t g_loadGen = 0; // this build's loadGen: once a newer build claims the block, stop writing Watch()
+// This build's copy of the published sites. The host rewrites blk->sites for the next build while
+// this one's HOOKs are still running, so Original() and the shield's messages must not read it live.
+inline char g_siteExpr[cpphookipc::kMaxSites][cpphookipc::kExprMax] = {};
+inline uint64_t g_siteTramp[cpphookipc::kMaxSites] = {};
+inline uint32_t g_siteCount = 0;
 
 // Appends to the window's output. Safe from any thread: a tiny spinlock guards the shared buffer.
 inline void PrintText(const char* fmt, ...)
@@ -313,10 +318,9 @@ template <class T> inline void Watch(const char* name, Ref<T> v) { Watch(name, v
 // The trampoline of the HOOK written with exactly this text: calling it runs the original code.
 inline uint64_t Original(const char* hookExpr)
 {
-    cpphookipc::Block* b = g_block;
-    if (!b || !hookExpr) return 0;
-    for (uint32_t i = 0; i < b->siteCount && i < cpphookipc::kMaxSites; i++)
-        if (!strncmp(b->sites[i].expr, hookExpr, cpphookipc::kExprMax)) return b->sites[i].trampoline;
+    if (!g_block || !hookExpr) return 0;
+    for (uint32_t i = 0; i < g_siteCount; i++)
+        if (!strncmp(g_siteExpr[i], hookExpr, cpphookipc::kExprMax)) return g_siteTramp[i];
     return 0;
 }
 
@@ -1358,7 +1362,10 @@ inline volatile long g_failStreak[cpphookipc::kMaxSites]; // failures since the 
 constexpr long kFailLimit = 50;                 // this many in a row switches the HOOK off
 enum { kReportLowStack = 6, kReportSkip = 7 };  // g_reported kinds past the shield::Trip values
 
-inline const char* SiteExpr(int site) { return g_block ? g_block->sites[site].expr : "?"; }
+inline const char* SiteExpr(int site)
+{
+    return site >= 0 && (uint32_t)site < cpphookipc::kMaxSites ? g_siteExpr[site] : "?";
+}
 
 inline bool FirstReport(int site, int kind) { return InterlockedExchange(&g_reported[site][kind], 1) == 0; }
 
@@ -1559,6 +1566,17 @@ inline DWORD WINAPI Worker(LPVOID)
     if (!map) return 0;
     Block* blk = (Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block));
     if (!blk) { CloseHandle(map); return 0; }
+    {
+        uint32_t n = blk->siteCount;
+        if (n > kMaxSites) n = kMaxSites;
+        for (uint32_t i = 0; i < n; i++)
+        {
+            memcpy(g_siteExpr[i], blk->sites[i].expr, kExprMax);
+            g_siteExpr[i][kExprMax - 1] = 0;
+            g_siteTramp[i] = blk->sites[i].trampoline;
+        }
+        g_siteCount = n;
+    }
     g_block = blk;
 
     // Each published site runs the HOOK written with the same address text.

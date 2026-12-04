@@ -1418,6 +1418,22 @@ bool EncodeImmediate(const std::vector<uint8_t>& insnBytes, bool x64, uint64_t v
                 std::to_string(insnBytes.size()) + ". Pick a value that keeps the same size.";
         return false;
     }
+    // A RIP-relative operand is relative to the end of the instruction: a shorter encoding (imm32 ->
+    // imm8) ends earlier, so keep the same absolute address by growing the displacement to match.
+    if (len != ins.length)
+        for (int i = 0; i < ins.operand_count_visible; i++)
+        {
+            if (ops[i].type != ZYDIS_OPERAND_TYPE_MEMORY || ops[i].mem.base != ZYDIS_REGISTER_RIP) continue;
+            req.operands[i].mem.displacement += (ZyanI64)ins.length - (ZyanI64)len;
+            const size_t firstLen = len;
+            len = sizeof(enc);
+            if (!ZYAN_SUCCESS(ZydisEncoderEncodeInstruction(&req, enc, &len)) || len != firstLen)
+            {
+                error = "Could not re-encode the instruction's RIP-relative address for that value";
+                return false;
+            }
+            break;
+        }
 
     // Make sure the encoding carries the value we asked for before we hand it back.
     ZydisDecodedInstruction chk{};

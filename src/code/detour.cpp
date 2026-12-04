@@ -7,6 +7,7 @@
 #include <Zydis/Zydis.h>
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 namespace
 {
@@ -23,6 +24,18 @@ bool RelocateStolen(bool x64, uint64_t origAddr, uint64_t caveAddr,
     size_t off = 0;
     while (off < bytes.size())
     {
+        // Absolute branches with their target inline (EncodeBranch's far forms, and the same idiom
+        // in game code): the qword moves along with the instruction, so the [rip+N] already points at
+        // it from any address. Skip the pair; relocating the disp, or decoding the address bytes as
+        // code, would break it.
+        if (x64)
+        {
+            static const uint8_t kJmpAbs[6] = { 0xFF, 0x25, 0, 0, 0, 0 };                  // jmp [rip+0]; dq
+            static const uint8_t kCallAbs[8] = { 0xFF, 0x15, 0x02, 0, 0, 0, 0xEB, 0x08 };  // call [rip+2]; jmp +8; dq
+            const size_t left = bytes.size() - off;
+            if (left >= 14 && memcmp(bytes.data() + off, kJmpAbs, sizeof(kJmpAbs)) == 0) { off += 14; continue; }
+            if (left >= 16 && memcmp(bytes.data() + off, kCallAbs, sizeof(kCallAbs)) == 0) { off += 16; continue; }
+        }
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, bytes.data() + off, bytes.size() - off, &ins, ops)))
@@ -206,6 +219,17 @@ bool DetourManager::StealLength(const Process& proc, uint64_t addr, size_t min, 
     }
     len = off;
 
+    // The new jump must not share bytes with another detour's jump (either way round): its jump
+    // back would land mid-instruction, and removing one would write its original bytes over the
+    // other's jump. (An exact re-hook of the same entry is handled by the callers.)
+    for (const auto& d : m_detours)
+        if (addr < d.entry + d.stolenLen && d.entry < addr + len)
+        {
+            error = "Those bytes overlap the detour at " + Hex(d.entry) + " (" + d.kind +
+                    "). Remove it first, or pick an instruction outside it.";
+            return false;
+        }
+
     // A loop that starts inside the patched bytes would jump into the middle of the jump and crash
     // the target. Look at the code that follows (where a loop's backward branch would be).
     uint8_t after[512];
@@ -335,14 +359,20 @@ bool DetourManager::InstallTrampoline(const Process& proc, uint64_t entry, size_
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&ddec, nullptr, original.data() + off,
                                                             original.size() - off, &ins)))
                 break;
-            lastOff = off; lastLen = ins.length; lastM = ins.mnemonic;
+            // Alignment padding after a ret/jmp (StealLength lets a short function be stolen with
+            // it) is not the block's last instruction: the transfer before it is.
+            if (ins.mnemonic != ZYDIS_MNEMONIC_INT3 && ins.mnemonic != ZYDIS_MNEMONIC_NOP)
+            {
+                lastOff = off; lastLen = ins.length; lastM = ins.mnemonic;
+            }
             off += ins.length;
         }
         // An unconditional jmp or a ret transfers control away (conditional jccs still fall through).
+        // The tail runs to the end of the stolen bytes, so any padding after it stays behind it.
         if (lastLen && (lastM == ZYDIS_MNEMONIC_JMP || lastM == ZYDIS_MNEMONIC_RET))
         {
             headLen = lastOff;
-            tailLen = lastLen;
+            tailLen = stolen - lastOff;
         }
     }
     const bool fallsThrough = (tailLen == 0);
@@ -490,6 +520,9 @@ bool DetourManager::SetCaveImmediate(const Process& proc, uint64_t entry, uint64
     if (!proc.IsOpen()) { error = "No process attached"; return false; }
     Detour* d = FindMutable(entry);
     if (!d || !d->cave) { error = "This entry has no cave."; return false; }
+    // The layout below ([stolen head][free][back]) is a trampoline's. An "assemble" cave starts with
+    // the user's replacement instruction instead, and hooks/redirects have no free bytes.
+    if (d->kind != "trampoline") { error = "Only a trampoline cave has free bytes for a new value."; return false; }
 
     const bool x64 = proc.Is64();
     ZydisDecoder dec = MakeDecoder(x64);
@@ -509,6 +542,12 @@ bool DetourManager::SetCaveImmediate(const Process& proc, uint64_t entry, uint64
         off += ins.length;
     }
     if (!found) { error = "No immediate instruction was stolen into this cave."; return false; }
+    if (ao + al > d->caveFreeOff)
+    {
+        // It is the trailing jmp/ret kept after the free bytes, not a copy in the head.
+        error = "The stolen instruction with a value isn't in the cave's head; edit the cave instead.";
+        return false;
+    }
 
     // Free region sits after the fall-through stolen bytes (before any trailing jmp/ret).
     const uint64_t freeStart = d->cave + d->caveFreeOff;
@@ -570,9 +609,26 @@ bool DetourManager::EditCaveCode(const Process& proc, uint64_t addr, const std::
                                                    region.size() - editOff, &oldIns)))
         oldLen = oldIns.length;
 
-    // Used content ends at the last non-NOP byte; everything past it is free padding.
+    // Used content ends after the last instruction that isn't a one-byte NOP; the rest is free
+    // padding. Decoded, not byte-trimmed: a real instruction can end in 0x90 (lea rcx,[rbp-70h]).
     size_t used = region.size();
-    while (used > 0 && region[used - 1] == 0x90) --used;
+    while (used > 0 && region[used - 1] == 0x90) --used; // fallback if the region doesn't decode
+    {
+        size_t off = 0, lastEnd = 0;
+        bool clean = true;
+        while (off < region.size())
+        {
+            ZydisDecodedInstruction ins;
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, region.data() + off, region.size() - off, &ins)))
+            {
+                clean = false;
+                break;
+            }
+            if (!(ins.length == 1 && region[off] == 0x90)) lastEnd = off + ins.length;
+            off += ins.length;
+        }
+        if (clean) used = lastEnd;
+    }
 
     // The real instructions after the one being edited (none if we're editing in the padding).
     const size_t tailStart = editOff + oldLen;
@@ -728,13 +784,79 @@ void DetourManager::SetEnabled(const Process& proc, uint64_t entry, bool enabled
     if (proc.Write(entry, bytes.data(), bytes.size())) d->enabled = enabled;
 }
 
+namespace
+{
+// The target's threads, suspended while a detour is taken out (resumed by the destructor).
+struct SuspendedThreads
+{
+    std::vector<HANDLE> threads;
+    bool is64 = true;
+    SuspendedThreads(DWORD pid, bool x64) : is64(x64)
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+        THREADENTRY32 te{ sizeof(te) };
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+        {
+            if (te.th32OwnerProcessID != pid) continue;
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                                  te.th32ThreadID);
+            if (!h) continue;
+            if (SuspendThread(h) == (DWORD)-1) { CloseHandle(h); continue; }
+            threads.push_back(h);
+        }
+        CloseHandle(snap);
+    }
+    ~SuspendedThreads()
+    {
+        for (HANDLE h : threads) { ResumeThread(h); CloseHandle(h); }
+    }
+    // Is any thread's instruction pointer inside one of the ranges?
+    bool AnyIn(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) const
+    {
+        for (HANDLE h : threads)
+        {
+            uint64_t ip = 0;
+            if (is64)
+            {
+                CONTEXT c{};
+                c.ContextFlags = CONTEXT_CONTROL;
+                if (!GetThreadContext(h, &c)) continue;
+                ip = c.Rip;
+            }
+            else
+            {
+                WOW64_CONTEXT c{};
+                c.ContextFlags = WOW64_CONTEXT_CONTROL;
+                if (!Wow64GetThreadContext(h, &c)) continue;
+                ip = c.Eip;
+            }
+            if ((ip >= a0 && ip < a1) || (ip >= b0 && ip < b1)) return true;
+        }
+        return false;
+    }
+};
+} // namespace
+
 void DetourManager::Remove(const Process& proc, uint64_t entry)
 {
     for (auto it = m_detours.begin(); it != m_detours.end(); ++it)
         if (it->entry == entry)
         {
-            proc.Write(entry, it->original.data(), it->original.size());
-            if (it->cave) VirtualFreeEx(proc.Handle(), (LPVOID)it->cave, 0, MEM_RELEASE);
+            // Put the original bytes back and free the cave with the game's threads stopped, and
+            // only while none of them is executing the patched bytes or the cave: a thread on the
+            // 2nd stolen instruction would run jump bytes mid-instruction, one in a freed cave faults.
+            const uint64_t caveEnd = it->cave + std::max<size_t>(it->caveSize, 1);
+            bool restored = false, idle = false;
+            for (int attempt = 0; attempt < 20 && !idle; attempt++)
+            {
+                if (attempt) Sleep(1);
+                SuspendedThreads st(proc.Pid(), proc.Is64());
+                idle = !st.AnyIn(entry, entry + it->original.size(), it->cave, it->cave ? caveEnd : 0);
+                if (idle || attempt == 19) restored = proc.Write(entry, it->original.data(), it->original.size());
+                // Freed only once nothing can be in it (or come back into it through the entry).
+                if (idle && restored && it->cave) VirtualFreeEx(proc.Handle(), (LPVOID)it->cave, 0, MEM_RELEASE);
+            }
             m_detours.erase(it);
             return;
         }

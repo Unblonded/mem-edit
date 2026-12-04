@@ -197,6 +197,10 @@ bool SpeedHack::Install(Process& proc, DetourManager& det, std::string& error)
     }
     if (!hooked)
     {
+        // Nothing points at the page: free it, so Installed() stays false and the next Install()
+        // tries again instead of "succeeding" with no hook in place. m_hooks keeps the reasons.
+        VirtualFreeEx(proc.Handle(), mem, 0, MEM_RELEASE);
+        m_mem = 0;
         error = "None of the clock functions could be hooked.";
         return false;
     }
