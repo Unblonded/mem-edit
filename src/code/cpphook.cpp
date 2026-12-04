@@ -380,6 +380,9 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
                        std::to_string(m_channel) + " \"" + cpp + "\" "
                        "/Fe:\"" + dll + "\" /Fo:\"user_" + std::to_string(n) + ".obj\" "
                        "/link /INCREMENTAL:NO" + libPaths + libs;
+    // memhook.h's entry point starts the C runtime (and so your globals' constructors) under its crash
+    // guard. Only with memhook.h: without it the symbol doesn't exist (and the DLL couldn't run anyway).
+    if (source.find("memhook.h") != std::string::npos) args += " /ENTRY:memhook_Entry";
     std::string raw;
     RunExe(m_clPath, args, m_buildDir, m_envBlock, raw);
     log = TidyLog(raw);
@@ -558,6 +561,7 @@ void CppHook::ApplyWorker(std::vector<Site> sites, std::string source)
         s.address = sites[i].address;
         s.trampoline = sites[i].trampoline;
         s.skipTo = sites[i].skipTo;
+        s.flags = sites[i].flags;
     }
     m_block->siteCount = n;
 

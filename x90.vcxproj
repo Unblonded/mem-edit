@@ -88,8 +88,10 @@
     <ClCompile Include="src\app\structview.cpp" />
     <ClCompile Include="src\app\graph.cpp" />
     <ClCompile Include="src\code\speedhack.cpp" />
+    <ClCompile Include="src\app\overlayview.cpp" />
     <ClCompile Include="src\app\speedview.cpp" />
     <ClCompile Include="src\code\embedded.cpp" />
+    <ClCompile Include="src\code\overlay.cpp" />
     <ClCompile Include="src\code\unitydump.cpp" />
     <ClCompile Include="src\app\unityview.cpp" />
     <ClCompile Include="src\scan\strrefs.cpp" />
@@ -171,6 +173,8 @@
     <ClInclude Include="src\code\codefilter.h" />
     <ClInclude Include="src\code\veh_ipc.h" />
     <ClInclude Include="src\code\unity_ipc.h" />
+    <ClInclude Include="src\code\overlay.h" />
+    <ClInclude Include="src\code\overlay_ipc.h" />
     <ClInclude Include="src\code\unitydump.h" />
     <ClInclude Include="src\code\embedded.h" />
     <ClInclude Include="src\code\speedhack.h" />
@@ -208,6 +212,11 @@
   <ItemGroup>
     <ProjectReference Include="agent\UnityAgent.vcxproj">
       <Project>{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
+    <ProjectReference Include="agent\OverlayAgent.vcxproj">
+      <Project>{D4F9A8C3-6E75-4B4A-9D9C-1B3F4E5A6F71}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>

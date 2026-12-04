@@ -319,7 +319,8 @@ bool IsApi(const std::string& w)
 {
     static const std::unordered_set<std::string> a = { "HOOK", "ctx", "Mem", "Read", "Write", "Ptr", "Module",
                                                        "Fn", "Original", "Print", "Watch", "Copy", "OnRun",
-                                                       "OnEnable", "OnDisable", "memhook", "Keep" };
+                                                       "OnEnable", "OnDisable", "memhook", "Keep",
+                                                       "Aob", "AobAll", "Rel32" };
     return a.count(w) != 0;
 }
 bool IsMacroName(const std::string& w)
@@ -351,6 +352,9 @@ const std::vector<CodeWord>& CppWords()
             { "Print", "Print(\"", "Print(\"hp=%d\\n\", hp)  text in the output", WordKind::Function },
             { "Watch", "Watch(\"", "Watch(\"hp\", hp)  live value in the Watch table", WordKind::Function },
             { "Keep", "Keep<", "Keep<T>(\"name\")  a variable that survives rebuilds", WordKind::Function },
+            { "Aob", "Aob(\"", "Aob(\"48 8B 05 ?? ?? ?? ??\", \"game.exe\")  find a byte pattern", WordKind::Function },
+            { "AobAll", "AobAll(\"", "AobAll(\"pattern\", module)  every match of a pattern", WordKind::Function },
+            { "Rel32", "Rel32(", "Rel32(addr)  where a call / rip-relative offset at addr points", WordKind::Function },
             { "Copy", "Copy(", "Copy(dst, src, n)  copy memory safely", WordKind::Function },
             { "OnRun", "OnRun", "void OnRun(const char* args)  runs on Run (F6)", WordKind::Function },
             { "OnEnable", "OnEnable", "void OnEnable()  cheat-table script switched on", WordKind::Function },

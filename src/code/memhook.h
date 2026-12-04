@@ -26,24 +26,81 @@
 //   Keep<int>("kills")            a variable that keeps its value when you rebuild (F5 again):
 //                                   static int& kills = Keep<int>("kills");  kills++;
 //
-// A crash inside a HOOK is caught: your changes are undone, the game runs its own code, and the
-// output says so (once per build).
+// Your code can't take the game down. Whatever goes wrong in a HOOK - a bad pointer, a throw, a
+// divide by zero, endless recursion, a stack buffer overrun, abort(), exit(), std::terminate, a loop
+// that never ends - is stopped: that hit's register changes are undone, the game runs its own code,
+// and the output says what happened. A HOOK that keeps failing (or hangs) is switched off until you
+// rebuild. OnRun / OnEnable / OnDisable, the threads you start (CreateThread, std::thread) and your
+// global variables' constructors are guarded the same way. What it can't undo: memory you wrote
+// before the failure, and wrong values you hand back to the game.
 //
 // This header is generated next to your code; you don't edit it.
 #pragma once
 #include <windows.h>
+#include <intrin.h>
+#include <malloc.h>
+#include <csignal>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <exception>
 #include <vector>
 #include <initializer_list>
 #include <type_traits>
 #include "cpphook_ipc.h"
 
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+extern "C" void __cdecl __report_gsfailure(ULONG_PTR stack_cookie); // the C runtime's (see shield::RedirectGsFailure)
+
 namespace memhook
 {
+// ------------------------------------------------------------------------------------- the shield (state)
+// Everything that runs your code goes through RunGuarded() (further down). Each thread that does gets
+// a ThreadRec: the innermost Guard it is running under, so a failure can jump straight back to it.
+namespace shield
+{
+enum Trip : long { TripNone = 0, TripException, TripHang, TripAbort, TripExit, TripCorrupt };
+
+struct alignas(16) Guard
+{
+    CONTEXT resume;            // where a failure lands: in RunGuarded, just after it captured this
+    Guard* prev;               // the guard this one is nested in
+    volatile long tripped;     // a Trip once something went wrong
+    volatile DWORD code;       // the exception code (TripException / TripCorrupt)
+    volatile ULONGLONG start;  // GetTickCount64() when it started (the hang watchdog)
+    long hook;                 // 1: a HOOK on a game thread (the watchdog may stop it if it never ends)
+};
+
+struct ThreadRec
+{
+    volatile LONG tid;         // 0 = free slot
+    Guard* volatile top;       // innermost guard running on this thread, or null
+    volatile long noBreak;     // > 0 while our own code holds a lock: the watchdog keeps out
+    volatile long inVeh;       // the vectored handler is busy on this thread
+    volatile long userThread;  // a thread your code started
+    CONTEXT walk;              // scratch for the vectored handler (kept off the stack)
+};
+constexpr int kThreads = 256;
+inline ThreadRec g_threads[kThreads];
+inline thread_local ThreadRec* t_rec = nullptr;
+
+// This thread's record, claimed on first use (null if all are taken: then only the __try guards).
+inline ThreadRec* Rec();
+
+// Brackets the places that hold one of our spinlocks: the watchdog never stops a thread in one.
+struct NoBreak
+{
+    ThreadRec* r = t_rec;
+    NoBreak() { if (r) InterlockedIncrement(&r->noBreak); }
+    ~NoBreak() { if (r) InterlockedDecrement(&r->noBreak); }
+    NoBreak(const NoBreak&) = delete;
+    NoBreak& operator=(const NoBreak&) = delete;
+};
+} // namespace shield
 // ------------------------------------------------------------------------------------- memory
 
 namespace detail
@@ -187,6 +244,7 @@ inline void PrintText(const char* fmt, ...)
     int n = _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
     va_end(ap);
     if (n < 0) n = (int)strlen(line);
+    shield::NoBreak nb;
     while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
     uint32_t off = b->logLen;
     if (off + (uint32_t)n <= cpphookipc::kLogMax)
@@ -217,6 +275,7 @@ inline cpphookipc::Watch* WatchSlot(const char* name)
         return nullptr;
     };
     if (Watch* w = find()) return w;
+    shield::NoBreak nb;
     while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
     Watch* w = find(); // another thread may have claimed it meanwhile
     if (!w && b->watchCount < kMaxWatches)
@@ -259,6 +318,317 @@ inline uint64_t Original(const char* hookExpr)
         if (!strncmp(b->sites[i].expr, hookExpr, cpphookipc::kExprMax)) return b->sites[i].trampoline;
     return 0;
 }
+
+// ------------------------------------------------------------------------------------- Script GUI
+// Declare controls for x90's Script GUI window. Each function claims a persistent slot by label; the
+// host renders an ImGui widget for it and writes user changes back to shared memory.
+//
+//   static int& god = Checkbox("God mode");
+//   static float& speed = SliderFloat("Speed", 0.1f, 10.0f, 1.0f);
+//   static int& weapon = Combo("Weapon", "Pistol\0Rifle\0Shotgun\0");
+//   if (Button("Teleport")) { ... }   // true the frame the user clicks it
+//   Text("Status: active");           // display-only label
+//   Separator();
+//   Header("Movement");               // collapsing header
+//
+// Values survive rebuilds (F5): the slot's data lives in shared memory, found by label each time.
+
+inline cpphookipc::GuiWidget* GuiSlot(const char* label, cpphookipc::GuiType type)
+{
+    using namespace cpphookipc;
+    Block* b = g_block;
+    if (!b || !label || !*label) return nullptr;
+    auto find = [&]() -> GuiWidget* {
+        uint32_t n = b->guiCount;
+        if (n > kMaxGui) n = kMaxGui;
+        for (uint32_t i = 0; i < n; i++)
+            if (!strncmp(b->gui[i].label, label, sizeof(b->gui[i].label) - 1)) return &b->gui[i];
+        return nullptr;
+    };
+    if (GuiWidget* w = find()) { w->type = type; return w; }
+    shield::NoBreak nb;
+    while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
+    GuiWidget* w = find();
+    if (!w && b->guiCount < kMaxGui)
+    {
+        w = &b->gui[b->guiCount];
+        memset(w, 0, sizeof(GuiWidget));
+        strncpy_s(w->label, label, _TRUNCATE);
+        w->type = type;
+        MemoryBarrier();
+        b->guiCount = b->guiCount + 1;
+    }
+    InterlockedExchange(&b->logLock, 0);
+    return w;
+}
+
+inline int& Checkbox(const char* label, bool initial = false)
+{
+    static int fallback = 0;
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiCheckbox);
+    if (!w) return fallback;
+    if (w->ival == 0 && initial) w->ival = 1;
+    return w->ival;
+}
+
+inline int& SliderInt(const char* label, int mn, int mx, int initial = 0)
+{
+    static int fallback = 0;
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiSliderInt);
+    if (!w) return fallback;
+    w->imin = mn;
+    w->imax = mx;
+    if (w->ival == 0 && initial) w->ival = initial;
+    if (w->ival < mn) w->ival = mn;
+    if (w->ival > mx) w->ival = mx;
+    return w->ival;
+}
+
+inline float& SliderFloat(const char* label, float mn, float mx, float initial = 0.0f)
+{
+    static float fallback = 0;
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiSliderFloat);
+    if (!w) return fallback;
+    w->fmin = mn;
+    w->fmax = mx;
+    if (w->fval == 0.0f && initial != 0.0f) w->fval = initial;
+    if (w->fval < mn) w->fval = mn;
+    if (w->fval > mx) w->fval = mx;
+    return w->fval;
+}
+
+inline bool Button(const char* label)
+{
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiButton);
+    if (!w) return false;
+    uint32_t c = w->clicks;
+    if (c != w->dllSeen) { w->dllSeen = c; return true; }
+    return false;
+}
+
+inline void Text(const char* label)
+{
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiText);
+    (void)w;
+}
+
+inline void Separator()
+{
+    static int sepId = 0;
+    char buf[32];
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "##sep%d", sepId++);
+    GuiSlot(buf, cpphookipc::kGuiSeparator);
+}
+
+inline void Header(const char* label)
+{
+    GuiSlot(label, cpphookipc::kGuiHeader);
+}
+
+inline int& InputInt(const char* label, int initial = 0)
+{
+    static int fallback = 0;
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiInputInt);
+    if (!w) return fallback;
+    if (w->ival == 0 && initial) w->ival = initial;
+    return w->ival;
+}
+
+inline float& InputFloat(const char* label, float initial = 0.0f)
+{
+    static float fallback = 0;
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiInputFloat);
+    if (!w) return fallback;
+    if (w->fval == 0.0f && initial != 0.0f) w->fval = initial;
+    return w->fval;
+}
+
+inline int& Combo(const char* label, const char* items, int initial = 0)
+{
+    static int fallback = 0;
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiCombo);
+    if (!w) return fallback;
+    if (items) strncpy_s(w->text, items, _TRUNCATE);
+    if (w->ival == 0 && initial) w->ival = initial;
+    return w->ival;
+}
+
+inline float* ColorEdit(const char* label, float r = 1, float g = 1, float b = 1)
+{
+    static float fallback[3] = { 1, 1, 1 };
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiColorEdit);
+    if (!w) return fallback;
+    if (w->fval == 0.0f && w->fval2 == 0.0f && w->fval3 == 0.0f) { w->fval = r; w->fval2 = g; w->fval3 = b; }
+    return &w->fval;
+}
+
+// ------------------------------------------------------------------------------------- AOB scans
+// Aob("48 8B 05 ?? ?? ?? ?? 89", "game.exe") finds a byte pattern in the game's memory, from your code.
+// Same syntax as x90's AOB Scan: ?? (or ?) any byte, 4? / ?8 a nibble, | where the result points.
+namespace detail
+{
+struct AobPat
+{
+    uint8_t bytes[512], mask[512];
+    int len = 0, at = 0, anchor = -1; // anchor: first byte with no wildcard
+    bool ok = false;
+};
+
+inline int HexNibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline void ParseAob(const char* s, AobPat& p)
+{
+    p = AobPat{};
+    if (!s) return;
+    while (*s)
+    {
+        const char c = *s;
+        if (c == ' ' || c == '\t' || c == ',') { s++; continue; }
+        if (c == '|') { p.at = p.len; s++; continue; }
+        if (p.len >= (int)sizeof(p.bytes)) return;
+        uint8_t b = 0, m = 0;
+        if (c == '?' && (s[1] == '?' || !s[1] || s[1] == ' ' || s[1] == '|')) { s += s[1] == '?' ? 2 : 1; }
+        else
+        {
+            const int hi = c == '?' ? -2 : HexNibble(c), lo = s[1] == '?' ? -2 : HexNibble(s[1]);
+            if (hi == -1 || lo == -1) return; // not hex
+            if (hi >= 0) { b |= (uint8_t)(hi << 4); m |= 0xF0; }
+            if (lo >= 0) { b |= (uint8_t)lo; m |= 0x0F; }
+            s += 2;
+        }
+        if (m == 0xFF && p.anchor < 0) p.anchor = p.len;
+        p.bytes[p.len] = b;
+        p.mask[p.len] = m;
+        p.len++;
+    }
+    p.ok = p.len > 0 && p.at <= p.len;
+}
+
+// Matches in [p, p+n) (one readable region), up to `cap` of them into out. A page that goes away
+// mid-scan just ends the region.
+inline size_t ScanRegion(const AobPat& a, const uint8_t* p, size_t n, uint64_t* out, size_t cap)
+{
+    size_t found = 0;
+    if (n < (size_t)a.len) return 0;
+    __try
+    {
+        const size_t last = n - a.len;
+        const int an = a.anchor < 0 ? 0 : a.anchor;
+        for (size_t i = 0; i <= last && found < cap; i++)
+        {
+            if (a.anchor >= 0)
+            {
+                const void* hit = memchr(p + i + an, a.bytes[an], last - i + 1);
+                if (!hit) break;
+                i = (const uint8_t*)hit - p - an;
+            }
+            int k = 0;
+            while (k < a.len && ((p[i + k] ^ a.bytes[k]) & a.mask[k]) == 0) k++;
+            if (k == a.len) out[found++] = (uint64_t)(uintptr_t)(p + i) + a.at;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return found;
+}
+
+inline bool Readable(DWORD protect)
+{
+    if (protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+    return (protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                       PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+// module: a loaded module's name (its whole image), nullptr the game's .exe, "*" all readable memory.
+inline std::vector<uint64_t> AobSearch(const char* pattern, const char* module, size_t limit)
+{
+    std::vector<uint64_t> out;
+    AobPat a;
+    ParseAob(pattern, a);
+    if (!a.ok || !limit) return out;
+    uint64_t start = 0, end = 0x7FFFFFFFFFFFull;
+    const bool all = module && module[0] == '*' && !module[1];
+    if (!all)
+    {
+        HMODULE h = GetModuleHandleA(module);
+        if (!h) return out;
+        const auto* dos = (const IMAGE_DOS_HEADER*)h;
+        const auto* nt = (const IMAGE_NT_HEADERS64*)((const uint8_t*)h + dos->e_lfanew);
+        start = (uint64_t)(uintptr_t)h;
+        end = start + nt->OptionalHeader.SizeOfImage;
+    }
+    // Never this DLL or this thread's stack (the parsed pattern sits there).
+    const uint64_t selfLo = (uint64_t)(uintptr_t)&__ImageBase;
+    const uint64_t selfHi = selfLo + ((const IMAGE_NT_HEADERS64*)((const uint8_t*)&__ImageBase + __ImageBase.e_lfanew))->OptionalHeader.SizeOfImage;
+    ULONG_PTR stLo = 0, stHi = 0;
+    GetCurrentThreadStackLimits(&stLo, &stHi);
+    uint64_t chunk[64];
+    for (uint64_t at = start; at < end && out.size() < limit;)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)(uintptr_t)at, &mbi, sizeof(mbi))) break;
+        const uint64_t lo = (uint64_t)(uintptr_t)mbi.BaseAddress, hi = std::min<uint64_t>(lo + mbi.RegionSize, end);
+        const uint64_t from = lo > at ? lo : at;
+        at = lo + mbi.RegionSize;
+        if (mbi.State != MEM_COMMIT || !Readable(mbi.Protect) || hi <= from) continue;
+        if (from < selfHi && hi > selfLo) continue;
+        if (from < stHi && hi > stLo) continue;
+        // In slices, so matches that straddle a slice edge are still seen (slices overlap by len-1).
+        for (uint64_t s = from; s < hi && out.size() < limit;)
+        {
+            const size_t n = (size_t)std::min<uint64_t>(hi - s, 1u << 20);
+            const size_t want = std::min<size_t>(sizeof(chunk) / sizeof(chunk[0]), limit - out.size());
+            uint64_t pos = s;
+            for (;;)
+            {
+                const size_t got = ScanRegion(a, (const uint8_t*)(uintptr_t)pos, (size_t)(s + n - pos), chunk, want);
+                for (size_t i = 0; i < got && out.size() < limit; i++) out.push_back(chunk[i]);
+                if (got < want || out.size() >= limit) break;
+                pos = chunk[got - 1] - a.at + 1; // more in this slice than fit in `chunk`
+            }
+            if (s + n >= hi) break;
+            s += n - (a.len > 1 ? a.len - 1 : 0);
+        }
+    }
+    return out;
+}
+
+inline volatile long g_badAob = 0;
+inline void BadAob(const char* pattern)
+{
+    AobPat a;
+    ParseAob(pattern, a);
+    if (!a.ok && InterlockedExchange(&g_badAob, 1) == 0)
+        PrintText("[Aob(\"%s\"): that isn't a pattern - write bytes like \"48 8B 05 ?? ?? ?? ??\".]\n", pattern ? pattern : "");
+}
+} // namespace detail
+
+// The first place `pattern` matches (with its | offset), 0 if none. module: a module name ("game.exe",
+// "engine.dll"), nullptr for the game's .exe, "*" for all of the game's readable memory (slow).
+inline uint64_t Aob(const char* pattern, const char* module = nullptr)
+{
+    std::vector<uint64_t> r = detail::AobSearch(pattern, module, 1);
+    if (r.empty()) detail::BadAob(pattern);
+    return r.empty() ? 0 : r[0];
+}
+
+// Every place it matches, in address order (at most `limit`).
+inline std::vector<uint64_t> AobAll(const char* pattern, const char* module = nullptr, size_t limit = 1000)
+{
+    std::vector<uint64_t> r = detail::AobSearch(pattern, module, limit);
+    if (r.empty()) detail::BadAob(pattern);
+    return r;
+}
+
+// Where a 32-bit relative offset at `addr` points: addr + 4 + offset. For the rel32 of a call / jmp
+// (Rel32(Aob("E8 | ?? ?? ?? ?? 48 8B"))) or a RIP-relative operand at the end of an instruction
+// (Rel32(Aob("48 8B 05 | ?? ?? ?? ??")) is the variable that mov reads).
+inline uint64_t Rel32(uint64_t addr) { return addr ? addr + 4 + (int64_t)Read<int32_t>(addr) : 0; }
 
 // ------------------------------------------------------------------------------------- HOOK()
 
@@ -354,6 +724,7 @@ template <class T> inline T& Keep(const char* name, const T& initial = T{})
     T* found = nullptr;
     if (s && name && *name)
     {
+        shield::NoBreak nb;
         while (InterlockedCompareExchange(&s->lock, 1, 0) != 0) YieldProcessor();
         const uint32_t n = s->count < kEntries ? s->count : kEntries;
         for (uint32_t i = 0; i < n && !found; i++)
@@ -389,19 +760,605 @@ template <class T> inline T& Keep(const char* name, const T& initial = T{})
 
 namespace memhook
 {
+// ------------------------------------------------------------------------------------- the shield
+// Your code runs inside RunGuarded(). A failure there - an exception, a C runtime abort, an exit, a
+// hang the watchdog notices - lands back in RunGuarded, which reports it instead of letting the
+// game go down. The pieces:
+//   * __try/__except around the call: exceptions, unwound the normal way;
+//   * a vectored handler for the rare exception whose stack is too wrecked to unwind: it jumps
+//     straight back to the guard's saved registers instead;
+//   * this DLL's imports of ExitProcess, TerminateProcess, ExitThread, CreateThread, ... rerouted
+//     (only for this DLL), and the C runtime's abort / terminate / invalid-argument handlers set,
+//     so that the ways the runtime ends a process land in the guard too;
+//   * a watchdog thread that stops a HOOK stuck for kHangMs (an endless loop on a game thread).
+namespace shield
+{
+inline cpphookipc::Block* volatile g_bootBlock = nullptr; // for reports before the worker is up
+
+inline const uint8_t* ImageStart() { return (const uint8_t*)&__ImageBase; }
+inline size_t ImageSize()
+{
+    const auto* nt = (const IMAGE_NT_HEADERS64*)(ImageStart() + __ImageBase.e_lfanew);
+    return nt->OptionalHeader.SizeOfImage;
+}
+inline bool InThisDll(uint64_t a) { return a >= (uint64_t)ImageStart() && a < (uint64_t)ImageStart() + ImageSize(); }
+
+inline volatile long g_crtReady = 0; // set once the C runtime is initialised
+
+inline void OnTerminate();
+inline void InstallThreadHandlers()
+{
+    if (g_crtReady) std::set_terminate(OnTerminate); // the C runtime keeps this per thread
+}
+
+inline ThreadRec* Rec()
+{
+    if (ThreadRec* r = t_rec) return r;
+    const LONG tid = (LONG)GetCurrentThreadId();
+    for (int i = 0; i < kThreads; i++)
+        if (InterlockedCompareExchange(&g_threads[i].tid, tid, 0) == 0)
+        {
+            ThreadRec* r = &g_threads[i];
+            r->top = nullptr;
+            r->noBreak = 0;
+            r->inVeh = 0;
+            r->userThread = 0;
+            t_rec = r;
+            InstallThreadHandlers();
+            return r;
+        }
+    return nullptr;
+}
+
+inline void ReleaseRec()
+{
+    ThreadRec* r = t_rec;
+    if (!r) return;
+    t_rec = nullptr;
+    r->top = nullptr;
+    r->userThread = 0;
+    InterlockedExchange(&r->tid, 0);
+}
+
+// Abandons whatever this thread is running under its innermost guard and resumes that guard with
+// `why`. Returns only if this thread isn't running guarded code.
+inline void Escape(long why, DWORD code = 0)
+{
+    ThreadRec* r = t_rec;
+    Guard* g = r ? r->top : nullptr;
+    if (!g) return;
+    g->code = code;
+    g->tripped = why;
+    r->noBreak = 0;
+    RtlRestoreContext(&g->resume, nullptr);
+}
+
+inline int Filter(DWORD code, Guard* g)
+{
+    g->code = code; // nothing more here: on a stack overflow this runs with almost no stack left
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+using GuardedFn = void (*)(void*);
+
+// The padding keeps a stack buffer overrun in your code from reaching RunGuarded's own frame.
+__declspec(noinline) inline void CallPadded(GuardedFn fn, void* arg)
+{
+    volatile char* pad = (volatile char*)_alloca(4096);
+    pad[0] = 0;
+    fn(arg);
+    pad[4095] = 0;
+}
+
+// Runs fn(arg) on this thread. TripNone if it finished, else what stopped it (details in g->code).
+// hook = 1: a HOOK on a game thread, which the watchdog may stop if it never finishes.
+__declspec(noinline) inline long RunGuarded(Guard* g, GuardedFn fn, void* arg, long hook)
+{
+    ThreadRec* r = Rec();
+    g->prev = r ? r->top : nullptr;
+    g->hook = hook;
+    g->code = 0;
+    g->tripped = TripNone;
+    g->start = GetTickCount64();
+    RtlCaptureContext(&g->resume);
+    // A failure resumes right here a second time, with g->tripped set.
+    long trip = g->tripped;
+    if (trip == TripNone)
+    {
+        if (r) r->top = g;
+        __try { CallPadded(fn, arg); }
+        __except (Filter(GetExceptionCode(), g)) { trip = TripException; }
+    }
+    if (r) r->top = g->prev;
+    if (trip == TripException && g->code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw(); // re-arm the guard page
+    return trip;
+}
+
+inline bool StackLeft(size_t need)
+{
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    const ULONG_PTR sp = (ULONG_PTR)_AddressOfReturnAddress();
+    return sp > lo && sp - lo >= need;
+}
+
+// What stopped a guard, in words, into `out`.
+inline const char* Describe(long trip, DWORD code, char* out, size_t n)
+{
+    const char* what = "";
+    switch (code)
+    {
+    case 0xC0000005: what = " (access violation: a bad pointer)"; break;
+    case 0xC0000094: what = " (integer divide by zero)"; break;
+    case 0xC0000095: what = " (integer overflow)"; break;
+    case 0xC00000FD: what = " (stack overflow: endless recursion or a huge local array)"; break;
+    case 0xC000001D: what = " (illegal instruction)"; break;
+    case 0xC0000096: what = " (privileged instruction)"; break;
+    case 0x80000002: what = " (misaligned data)"; break;
+    case 0xC0000409: what = " (stack buffer overrun: writing past the end of a local array)"; break;
+    case 0xC0000417: what = " (a bad argument to a C runtime function)"; break;
+    case 0xE06D7363: what = " (a C++ exception nobody caught)"; break;
+    }
+    switch (trip)
+    {
+    case TripException: _snprintf_s(out, n, _TRUNCATE, "exception 0x%08lX%s", code, what); break;
+    case TripCorrupt:
+        _snprintf_s(out, n, _TRUNCATE, "exception 0x%08lX%s, with its stack too damaged to unwind (a buffer overrun?)", code, what);
+        break;
+    case TripAbort:
+        if (code) _snprintf_s(out, n, _TRUNCATE, "the C runtime gave up on it: 0x%08lX%s", code, what);
+        else _snprintf_s(out, n, _TRUNCATE, "abort() or std::terminate (e.g. an exception thrown out of a noexcept function or a destructor)");
+        break;
+    case TripExit: _snprintf_s(out, n, _TRUNCATE, "it tried to end the game (exit / ExitProcess / TerminateProcess / ExitThread), which was refused"); break;
+    case TripHang: _snprintf_s(out, n, _TRUNCATE, "it ran for over 3 seconds without finishing (an endless loop?)"); break;
+    default: _snprintf_s(out, n, _TRUNCATE, "unknown failure %ld", trip); break;
+    }
+    return out;
+}
+
+// ---- vectored handler: the exception whose stack can't be unwound back to the guard
+
+// Walks the stack from `c` frame by frame; true if it reaches `rsp` (the guard's frame) intact.
+inline bool WalksTo(CONTEXT* c, ULONG64 rsp)
+{
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    __try
+    {
+        for (int i = 0; i < 1024; i++)
+        {
+            if (c->Rsp >= rsp) return true;
+            if (c->Rsp < lo || c->Rsp >= hi || (c->Rsp & 7)) return false;
+            const ULONG64 sp = c->Rsp;
+            DWORD64 base = 0;
+            PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c->Rip, &base, nullptr);
+            if (f)
+            {
+                PVOID data = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c->Rip, f, c, &data, &frame, nullptr);
+            }
+            else
+            {
+                c->Rip = *(const ULONG64*)c->Rsp; // a leaf (or garbage): [rsp] is its return address
+                c->Rsp += 8;
+            }
+            if (c->Rsp <= sp || !c->Rip) return false;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
+inline LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
+{
+    ThreadRec* r = t_rec;
+    if (!r || r->inVeh) return EXCEPTION_CONTINUE_SEARCH;
+    Guard* g = r->top;
+    if (!g) return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    // Only errors (not breakpoints, debug output, ...). A stack overflow unwinds fine, and walking
+    // here could use up the little stack it leaves.
+    if ((code & 0xC0000000) != 0xC0000000 || code == EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    r->inVeh = 1;
+    memcpy(&r->walk, ep->ContextRecord, sizeof(CONTEXT));
+    const bool sound = WalksTo(&r->walk, g->resume.Rsp);
+    r->inVeh = 0;
+    if (sound) return EXCEPTION_CONTINUE_SEARCH; // the guard's __except gets it the normal way
+    g->code = code;
+    g->tripped = TripCorrupt;
+    r->noBreak = 0;
+    memcpy(ep->ContextRecord, &g->resume, sizeof(CONTEXT));
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// ---- the ways a process gets ended, rerouted while your code runs
+
+enum { RCreateThread, RExitProcess, RTerminateProcess, RExitThread, RIsProcessorFeaturePresent,
+       RUnhandledExceptionFilter, RSetUnhandledExceptionFilter, RFreeLibrary, RRaiseFailFastException, RCount };
+inline void* g_real[RCount];
+
+struct StartArgs { LPTHREAD_START_ROUTINE fn; LPVOID arg; };
+struct ThreadCall { LPTHREAD_START_ROUTINE fn; LPVOID arg; DWORD ret; };
+inline void CallThread(void* p) { ThreadCall* t = (ThreadCall*)p; t->ret = t->fn(t->arg); }
+
+// Every thread this DLL starts (CreateThread, std::thread, _beginthreadex) begins here.
+inline DWORD WINAPI ThreadStart(LPVOID p)
+{
+    const StartArgs s = *(StartArgs*)p;
+    HeapFree(GetProcessHeap(), 0, p);
+    if (ThreadRec* r = Rec()) r->userThread = 1;
+    Guard g;
+    ThreadCall call{ s.fn, s.arg, 0 };
+    const long trip = RunGuarded(&g, CallThread, &call, 0);
+    if (trip)
+    {
+        char why[200];
+        Print("[A thread your code started was stopped: %s. The game keeps running.]\n", Describe(trip, g.code, why, sizeof(why)));
+    }
+    ReleaseRec();
+    return trip ? 1 : call.ret;
+}
+
+inline HANDLE WINAPI HookCreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPVOID arg,
+                                      DWORD flags, LPDWORD tid)
+{
+    const auto real = (decltype(&CreateThread))g_real[RCreateThread];
+    StartArgs* s = (StartArgs*)HeapAlloc(GetProcessHeap(), 0, sizeof(StartArgs));
+    if (!s) return real(sa, stack, fn, arg, flags, tid);
+    s->fn = fn;
+    s->arg = arg;
+    HANDLE h = real(sa, stack, ThreadStart, s, flags, tid);
+    if (!h) HeapFree(GetProcessHeap(), 0, s);
+    return h;
+}
+
+inline void WINAPI HookExitProcess(UINT code)
+{
+    Escape(TripExit, 0);
+    ((decltype(&ExitProcess))g_real[RExitProcess])(code);
+}
+
+inline BOOL WINAPI HookTerminateProcess(HANDLE h, UINT code)
+{
+    if (h == GetCurrentProcess() || GetProcessId(h) == GetCurrentProcessId())
+        Escape(code >= 0xC0000000 ? TripAbort : TripExit, code >= 0xC0000000 ? code : 0); // the C runtime ends with an NTSTATUS
+    return ((decltype(&TerminateProcess))g_real[RTerminateProcess])(h, code);
+}
+
+inline void WINAPI HookExitThread(DWORD code)
+{
+    ThreadRec* r = t_rec;
+    if (r && r->top && !r->userThread) Escape(TripExit, 0); // a game thread (or the OnRun one) must not end
+    ((decltype(&ExitThread))g_real[RExitThread])(code);
+}
+
+// With "no fast-fail", the C runtime reports a stack overrun or a bad argument through
+// UnhandledExceptionFilter and TerminateProcess - which land in the guard - instead of __fastfail,
+// which nothing can catch.
+inline BOOL WINAPI HookIsProcessorFeaturePresent(DWORD feature)
+{
+    if (feature == PF_FASTFAIL_AVAILABLE) return FALSE;
+    return ((decltype(&IsProcessorFeaturePresent))g_real[RIsProcessorFeaturePresent])(feature);
+}
+
+inline LONG WINAPI HookUnhandledExceptionFilter(EXCEPTION_POINTERS* ep)
+{
+    Escape(TripAbort, ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0);
+    return ((decltype(&UnhandledExceptionFilter))g_real[RUnhandledExceptionFilter])(ep);
+}
+
+inline LPTOP_LEVEL_EXCEPTION_FILTER WINAPI HookSetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER f)
+{
+    // The C runtime clears the game's crash handler just before it gives up: not while your code runs.
+    ThreadRec* r = t_rec;
+    if (!f && r && r->top) return nullptr;
+    return ((decltype(&SetUnhandledExceptionFilter))g_real[RSetUnhandledExceptionFilter])(f);
+}
+
+inline BOOL WINAPI HookFreeLibrary(HMODULE m)
+{
+    if (m == (HMODULE)&__ImageBase) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; } // unloading itself mid-run
+    return ((decltype(&FreeLibrary))g_real[RFreeLibrary])(m);
+}
+
+inline void WINAPI HookRaiseFailFastException(PEXCEPTION_RECORD er, PCONTEXT c, DWORD flags)
+{
+    Escape(TripAbort, er ? er->ExceptionCode : 0);
+    ((decltype(&RaiseFailFastException))g_real[RRaiseFailFastException])(er, c, flags);
+}
+
+// A failed /GS check (a stack buffer overrun) ends in __report_gsfailure, which in this C runtime is
+// just __fastfail - nothing can catch that. RedirectGsFailure points this DLL's copy here instead.
+inline void __cdecl GsFailure(ULONG_PTR)
+{
+    Escape(TripAbort, STATUS_STACK_BUFFER_OVERRUN);
+    __fastfail(FAST_FAIL_STACK_COOKIE_CHECK_FAILURE); // not in guarded code: what the runtime would have done
+}
+
+// Writes `mov rax, GsFailure; jmp rax` over the start of this DLL's __report_gsfailure, if there is
+// room for it (its unwind data says how long it is; the short fast-fail version is followed by padding).
+__declspec(safebuffers) inline void RedirectGsFailure()
+{
+    uint8_t* f = (uint8_t*)&__report_gsfailure;
+    if (!InThisDll((uint64_t)f)) return;
+    constexpr size_t kLen = 12;
+    size_t room = 0;
+    DWORD64 base = 0;
+    if (PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)f, &base, nullptr))
+    {
+        if (base + rf->BeginAddress == (DWORD64)f) room = rf->EndAddress - rf->BeginAddress;
+    }
+    else
+    {
+        // No unwind data: a leaf. Count it up to its int 29h (__fastfail) and the int3 padding after.
+        size_t i = 0;
+        while (i < 32 && !(f[i] == 0xCD && f[i + 1] == 0x29)) i++;
+        if (i < 32)
+        {
+            i += 2;
+            while (i < 64 && f[i] == 0xCC) i++;
+            room = i;
+        }
+    }
+    if (room < kLen) return;
+    DWORD old;
+    if (!VirtualProtect(f, kLen, PAGE_EXECUTE_READWRITE, &old)) return;
+    const uint64_t to = (uint64_t)&GsFailure;
+    f[0] = 0x48; f[1] = 0xB8; // mov rax, imm64
+    for (int i = 0; i < 8; i++) f[2 + i] = (uint8_t)(to >> (8 * i));
+    f[10] = 0xFF; f[11] = 0xE0; // jmp rax
+    VirtualProtect(f, kLen, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f, kLen);
+}
+
+// Reroutes this DLL's own imports (never the game's). Runs before the C runtime starts: no CRT here.
+__declspec(safebuffers) inline void PatchImports()
+{
+    RedirectGsFailure();
+    uint8_t* base = (uint8_t*)&__ImageBase;
+    auto* nt = (IMAGE_NT_HEADERS64*)(base + __ImageBase.e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+    auto same = [](const char* a, const char* b) {
+        while (*a && *a == *b) { a++; b++; }
+        return *a == *b;
+    };
+    for (auto* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; d++)
+    {
+        auto* names = (IMAGE_THUNK_DATA64*)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        auto* iat = (IMAGE_THUNK_DATA64*)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++)
+        {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            const char* fn = (const char*)((IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData))->Name;
+            void* hook = nullptr;
+            int slot = -1;
+            if (same(fn, "CreateThread")) { hook = (void*)&HookCreateThread; slot = RCreateThread; }
+            else if (same(fn, "ExitProcess")) { hook = (void*)&HookExitProcess; slot = RExitProcess; }
+            else if (same(fn, "TerminateProcess")) { hook = (void*)&HookTerminateProcess; slot = RTerminateProcess; }
+            else if (same(fn, "ExitThread")) { hook = (void*)&HookExitThread; slot = RExitThread; }
+            else if (same(fn, "IsProcessorFeaturePresent")) { hook = (void*)&HookIsProcessorFeaturePresent; slot = RIsProcessorFeaturePresent; }
+            else if (same(fn, "UnhandledExceptionFilter")) { hook = (void*)&HookUnhandledExceptionFilter; slot = RUnhandledExceptionFilter; }
+            else if (same(fn, "SetUnhandledExceptionFilter")) { hook = (void*)&HookSetUnhandledExceptionFilter; slot = RSetUnhandledExceptionFilter; }
+            else if (same(fn, "FreeLibrary")) { hook = (void*)&HookFreeLibrary; slot = RFreeLibrary; }
+            else if (same(fn, "RaiseFailFastException")) { hook = (void*)&HookRaiseFailFastException; slot = RRaiseFailFastException; }
+            if (!hook) continue;
+            if (!g_real[slot]) g_real[slot] = (void*)iat->u1.Function;
+            DWORD old;
+            if (VirtualProtect(&iat->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &old))
+            {
+                iat->u1.Function = (ULONGLONG)hook;
+                VirtualProtect(&iat->u1.Function, sizeof(ULONGLONG), old, &old);
+            }
+        }
+    }
+}
+
+inline void OnTerminate()
+{
+    Escape(TripAbort, 0);
+    abort();
+}
+
+inline void __cdecl OnAbortSignal(int)
+{
+    signal(SIGABRT, OnAbortSignal); // the runtime resets it to the default before calling us
+    Escape(TripAbort, 0);
+}
+
+inline void __cdecl OnInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t)
+{
+    Escape(TripAbort, 0xC0000417); // outside your code: the function just fails with EINVAL
+}
+
+inline void __cdecl OnPurecall()
+{
+    Escape(TripAbort, 0);
+}
+
+// Once, when the DLL has started (the C runtime is up).
+inline void InstallProcessHandlers()
+{
+    g_crtReady = 1;
+    AddVectoredExceptionHandler(0, Veh);
+    signal(SIGABRT, OnAbortSignal);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_invalid_parameter_handler(OnInvalidParameter);
+    _set_purecall_handler(OnPurecall);
+    InstallThreadHandlers();
+}
+
+// ---- the watchdog: a HOOK that never finishes freezes the game's thread
+
+constexpr ULONGLONG kHangMs = 3000;
+
+inline bool TryBreak(ThreadRec& r, Guard* g)
+{
+    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, (DWORD)r.tid);
+    if (!th) return false;
+    bool done = false;
+    if (SuspendThread(th) != (DWORD)-1)
+    {
+        CONTEXT cx;
+        cx.ContextFlags = CONTEXT_CONTROL;
+        // Only while it is in this DLL's code (not inside the game or Windows, where it may hold a
+        // lock) and not inside one of our own locks.
+        if (GetThreadContext(th, &cx) && r.top == g && g->hook && !r.noBreak && !r.inVeh &&
+            GetTickCount64() - g->start >= kHangMs && InThisDll(cx.Rip))
+        {
+            CONTEXT to;
+            memcpy(&to, &g->resume, sizeof(CONTEXT));
+            to.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+            g->code = 0;
+            g->tripped = TripHang;
+            done = SetThreadContext(th, &to) != 0;
+            if (!done) g->tripped = TripNone;
+        }
+        ResumeThread(th);
+    }
+    CloseHandle(th);
+    return done;
+}
+
+inline void ReclaimIfGone(ThreadRec& r)
+{
+    const LONG tid = r.tid;
+    if (!tid || r.top) return;
+    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)tid);
+    bool gone = false;
+    if (!h) gone = GetLastError() == ERROR_INVALID_PARAMETER;
+    else
+    {
+        DWORD code = 0;
+        gone = GetExitCodeThread(h, &code) && code != STILL_ACTIVE;
+        CloseHandle(h);
+    }
+    if (gone) InterlockedCompareExchange(&r.tid, 0, tid);
+}
+
+// One pass: stops hung HOOKs; true if any guard is running.
+inline bool WatchOnce(bool sweep)
+{
+    bool busy = false;
+    __try
+    {
+        const ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < kThreads; i++)
+        {
+            ThreadRec& r = g_threads[i];
+            if (!r.tid) continue;
+            Guard* g = r.top;
+            if (!g)
+            {
+                if (sweep) ReclaimIfGone(r);
+                continue;
+            }
+            busy = true;
+            if (g->hook && now - g->start >= kHangMs && !r.noBreak && !r.inVeh) TryBreak(r, g);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return busy;
+}
+
+inline DWORD WINAPI Watchdog(LPVOID)
+{
+    ULONGLONG lastSweep = GetTickCount64(), retiredAt = 0;
+    for (;;)
+    {
+        Sleep(100);
+        const ULONGLONG now = GetTickCount64();
+        const bool sweep = now - lastSweep >= 5000;
+        if (sweep) lastSweep = now;
+        const bool busy = WatchOnce(sweep);
+        // A newer build took over: once nothing of this one has run for a while, stop watching.
+        cpphookipc::Block* b = g_block;
+        if (b && b->loadGen != g_loadGen)
+        {
+            if (!retiredAt) retiredAt = now;
+            if (!busy && now - retiredAt >= 10000) return 0;
+        }
+    }
+}
+
+// ---- before the C runtime: reporting a failure while the DLL loads or unloads
+
+inline void RawAppend(cpphookipc::Block* b, const char* s)
+{
+    uint32_t n = 0;
+    while (s[n]) n++;
+    while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
+    const uint32_t off = b->logLen;
+    if (off + n <= cpphookipc::kLogMax)
+    {
+        for (uint32_t i = 0; i < n; i++) b->log[off + i] = s[i];
+        b->logLen = off + n;
+    }
+    InterlockedExchange(&b->logLock, 0);
+}
+
+__declspec(safebuffers) inline void StartupFailed(DWORD reason, long trip, DWORD code)
+{
+    __try
+    {
+        wchar_t name[64];
+        cpphookipc::MappingName(GetCurrentProcessId(), MEMHOOK_CHANNEL, name, 64);
+        HANDLE map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+        if (!map) return;
+        auto* b = (cpphookipc::Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(cpphookipc::Block));
+        CloseHandle(map);
+        if (!b) return;
+        char hex[11] = "0x00000000";
+        for (int i = 0; i < 8; i++) hex[9 - i] = "0123456789ABCDEF"[(code >> (4 * i)) & 0xF];
+        RawAppend(b, reason == DLL_PROCESS_ATTACH ? "[Your code failed while the DLL was loading, in a global variable's "
+                                                    "constructor (before any HOOK or OnRun): "
+                                                  : "[Your code failed while the DLL was unloading, in a global variable's destructor: ");
+        if (trip == TripExit) RawAppend(b, "it tried to end the game, which was refused");
+        else if (trip == TripAbort && !code) RawAppend(b, "abort() or std::terminate");
+        else { RawAppend(b, "exception "); RawAppend(b, hex); }
+        RawAppend(b, reason == DLL_PROCESS_ATTACH ? ". This build was not loaded; the game keeps running.]\n" : ". The game keeps running.]\n");
+        UnmapViewOfFile(b);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+} // namespace shield
+
+// ------------------------------------------------------------------------------------- HOOK dispatch
+
 inline HookFn g_siteFn[cpphookipc::kMaxSites];
 inline int g_siteKind[cpphookipc::kMaxSites];   // 1 a function's first instruction, 2 inside a function, 0 unknown
-inline volatile long g_crashed[cpphookipc::kMaxSites];
+inline uint32_t g_siteFlags[cpphookipc::kMaxSites]; // cpphookipc::kSite*
+inline volatile long g_reported[cpphookipc::kMaxSites][8]; // [site][kind]: that message was printed this build
 inline volatile long g_badReturn[cpphookipc::kMaxSites];
+inline volatile long g_failStreak[cpphookipc::kMaxSites]; // failures since the last hit that finished
+constexpr long kFailLimit = 50;                 // this many in a row switches the HOOK off
+enum { kReportLowStack = 6, kReportSkip = 7 };  // g_reported kinds past the shield::Trip values
 
 inline const char* SiteExpr(int site) { return g_block ? g_block->sites[site].expr : "?"; }
 
-static int CrashFilter(unsigned code, int site)
+inline bool FirstReport(int site, int kind) { return InterlockedExchange(&g_reported[site][kind], 1) == 0; }
+
+inline void HookFailed(int site, long trip, DWORD code)
 {
-    if (InterlockedExchange(&g_crashed[site], 1) == 0)
-        Print("[HOOK(\"%s\"): exception 0x%08X in your code - its changes were undone and the game's own "
-              "code ran. Reported once per build.]\n", SiteExpr(site), code);
-    return EXCEPTION_EXECUTE_HANDLER;
+    char why[200];
+    shield::Describe(trip, code, why, sizeof(why));
+    if (trip == shield::TripHang)
+    {
+        g_siteFn[site] = nullptr; // it would only hang again
+        Print("[HOOK(\"%s\") stopped: %s. The game carries on; the HOOK is switched off until you rebuild (F5).]\n",
+              SiteExpr(site), why);
+        return;
+    }
+    if (FirstReport(site, (int)trip))
+        Print("[HOOK(\"%s\") stopped: %s. That hit's register changes were undone and the game ran its own "
+              "code. Reported once per build.]\n", SiteExpr(site), why);
+    if (InterlockedIncrement(&g_failStreak[site]) == kFailLimit)
+    {
+        g_siteFn[site] = nullptr;
+        Print("[HOOK(\"%s\") failed %ld times in a row, so it is switched off until you rebuild (F5).]\n",
+              SiteExpr(site), kFailLimit);
+    }
 }
 
 // Does `r` look like somewhere a call returns to (executable, just after a call instruction)?
@@ -430,19 +1387,44 @@ inline bool ReturnIsSafe(int site, const Context& c)
     return false;
 }
 
-// What every thunk calls: counts the hit and runs the site's HOOK behind an exception guard.
+struct HookCall { HookFn fn; Context* c; };
+inline void CallHook(void* p) { HookCall* h = (HookCall*)p; h->fn(*h->c); }
+
+// What every thunk calls: counts the hit and runs the site's HOOK under the shield.
 extern "C" inline void memhook_Dispatch(int site, Context* c)
 {
     if (g_block) InterlockedIncrement64(&g_block->hits[site]);
     const HookFn fn = g_siteFn[site];
     if (!fn) return;
-    const Context before = *c; // a crash undoes any edits made before it
-    __try { fn(*c); }
-    __except (CrashFilter(GetExceptionCode(), site)) { *c = before; }
+    if (!shield::StackLeft(16 * 1024))
+    {
+        if (FirstReport(site, kReportLowStack))
+            Print("[HOOK(\"%s\") skipped a hit: the game's thread had under 16 KB of stack left, too little to "
+                  "run it safely. Reported once per build.]\n", SiteExpr(site));
+        return;
+    }
+    const Context before = *c; // a failure undoes the register edits made before it
+    shield::Guard g;
+    HookCall call{ fn, c };
+    const long trip = shield::RunGuarded(&g, CallHook, &call, 1);
+    if (trip)
+    {
+        *c = before;
+        HookFailed(site, trip, g.code);
+        return;
+    }
+    if (g_failStreak[site]) g_failStreak[site] = 0;
     c->rsp = before.rsp; // read-only: the thunk restores it from its frame
     if (c->action > 2) c->action = 0;
+    if (c->action == 1 && (g_siteFlags[site] & cpphookipc::kSiteSkipMovesStack))
+    {
+        c->action = 0;
+        if (FirstReport(site, kReportSkip))
+            Print("[HOOK(\"%s\"): ctx.Skip() was ignored: the hooked instruction moves the stack pointer (push, pop, "
+                  "sub/add rsp, ret, ...), and skipping it would crash the game. Hook a different instruction, or "
+                  "change registers instead. Reported once per build.]\n", SiteExpr(site));
+    }
     if (c->action == 2 && !ReturnIsSafe(site, *c)) *c = before; // its return value is in rax: undo it all
-
 }
 
 // Builds the executable thunk a hook site's detour jumps to (MSVC x64 has no naked functions, so it
@@ -535,6 +1517,14 @@ inline int SiteKind(uint64_t address)
     return base + rf->BeginAddress == address ? 1 : 2;
 }
 
+inline void CallRun(void* p)
+{
+    const char* args = (const char*)p;
+    if (!strcmp(args, "@x90:enable")) OnEnable();
+    else if (!strcmp(args, "@x90:disable")) OnDisable();
+    else OnRun(args);
+}
+
 inline DWORD WINAPI Worker(LPVOID)
 {
     using namespace cpphookipc;
@@ -565,6 +1555,7 @@ inline DWORD WINAPI Worker(LPVOID)
             if (g_siteFn[i])
             {
                 g_siteKind[i] = SiteKind(s.address);
+                g_siteFlags[i] = s.flags;
                 thunk = (uint64_t)BuildThunk((int)i, s.trampoline, s.skipTo);
             }
         }
@@ -579,6 +1570,7 @@ inline DWORD WINAPI Worker(LPVOID)
             Print("[HOOK(\"%s\") on line %d is not hooked: write its address as a plain string literal.]\n",
                   g_hooks[h].expr, g_hooks[h].line);
     blk->ready = 1;
+    CreateThread(nullptr, 0, shield::Watchdog, nullptr, 0, nullptr);
 
     uint32_t seen = blk->runGen;
     while (!blk->stop && blk->loadGen == myGen)
@@ -588,13 +1580,14 @@ inline DWORD WINAPI Worker(LPVOID)
         {
             seen = g;
             // Cheat-table scripts are switched with two reserved commands; anything else is OnRun.
-            __try
+            const char* which = !strcmp(blk->args, "@x90:enable") ? "OnEnable" : !strcmp(blk->args, "@x90:disable") ? "OnDisable" : "OnRun";
+            shield::Guard guard;
+            const long trip = shield::RunGuarded(&guard, CallRun, (void*)blk->args, 0);
+            if (trip)
             {
-                if (!strcmp(blk->args, "@x90:enable")) OnEnable();
-                else if (!strcmp(blk->args, "@x90:disable")) OnDisable();
-                else OnRun(blk->args);
+                char why[200];
+                Print("[%s stopped: %s. The game keeps running.]\n", which, shield::Describe(trip, guard.code, why, sizeof(why)));
             }
-            __except (EXCEPTION_EXECUTE_HANDLER) { Print("[OnRun crashed: exception 0x%08X]\n", GetExceptionCode()); }
             blk->runAck = g;
         }
         Sleep(5);
@@ -608,7 +1601,36 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(h);
+        memhook::shield::InstallProcessHandlers();
         CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
     }
     return TRUE;
+}
+
+// The DLL's entry point (x90 links with /ENTRY:memhook_Entry): reroutes this DLL's imports, then
+// starts the C runtime - which runs your global variables' constructors and DllMain - under the
+// shield, so a failure there unloads this build instead of taking the game down.
+extern "C" BOOL WINAPI _DllMainCRTStartup(HINSTANCE, DWORD, LPVOID);
+namespace memhook::shield
+{
+struct StartCall { HINSTANCE h; DWORD reason; LPVOID reserved; BOOL ok; };
+inline void CallStartup(void* p)
+{
+    StartCall* s = (StartCall*)p;
+    s->ok = _DllMainCRTStartup(s->h, s->reason, s->reserved);
+}
+} // namespace memhook::shield
+extern "C" BOOL WINAPI memhook_Entry(HINSTANCE h, DWORD reason, LPVOID reserved)
+{
+    using namespace memhook::shield;
+    if (reason == DLL_PROCESS_ATTACH) PatchImports();
+    StartCall call{ h, reason, reserved, FALSE };
+    Guard g;
+    const long trip = RunGuarded(&g, CallStartup, &call, 0);
+    if (trip)
+    {
+        StartupFailed(reason, trip, g.code);
+        return reason == DLL_PROCESS_ATTACH ? FALSE : TRUE;
+    }
+    return call.ok;
 }

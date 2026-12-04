@@ -89,11 +89,17 @@ std::vector<HookDoc> Build()
     // ---------------------------------------------------------------- HOOK and ctx
     const char* H = "HOOK and ctx";
     Add(v, H, "HOOK(\"address\")", "hook macro address expression site detour",
-        "HOOK(\"game.exe+1A2B30\") { ... }\nHOOK(\"[[game.exe+5F00]+10]+8\") { ... }",
+        "HOOK(\"game.exe+1A2B30\") { ... }\nHOOK(\"[[game.exe+5F00]+10]+8\") { ... }\n"
+        "HOOK(\"aob:game.exe:48 8B 05 ?? ?? ?? ?? | 89 41 10\") { ... }",
         "Runs the block every time the game reaches that instruction, just before it runs.",
         "The address is any x90 address expression: module+offset (survives restarts and ASLR), a pointer "
         "path in brackets, or a raw hex address (only valid for this run). It is resolved when you press F5, "
         "so a pointer path is followed once, at that moment.\n\n"
+        "Or find it by its bytes: \"aob:module:pattern\" (the module is optional) searches that module's code for "
+        "the pattern, with ?? for any byte and | before the instruction to hook. This keeps working after a game "
+        "update moves the code. The pattern has to match exactly one place; the search runs on F5 and the result "
+        "is reused until you edit the pattern or the game restarts. The Signature maker's Hook with C++ button and "
+        "the Memory View's right-click Hook with C++ here, found by AOB write one for you.\n\n"
         "Inside the block, `ctx` (a memhook::Context&) holds the registers. Anything you change in it is what the "
         "game sees when it continues.\n\n"
         "The block runs on the game's own thread, so the game waits while it runs: keep it short. Several "
@@ -281,6 +287,25 @@ std::vector<HookDoc> Build()
         "    Print(\"game.exe is at %p\\n\", (void*)Module(\"game.exe\"));\n"
         "}\n",
         "");
+    Add(v, M, "Aob(\"pattern\")", "aob scan signature pattern bytes search find wildcard rel32 sig",
+        "uint64_t Aob(const char* pattern, const char* module = nullptr);\n"
+        "std::vector<uint64_t> AobAll(const char* pattern, const char* module = nullptr, size_t limit = 1000);\n"
+        "uint64_t Rel32(uint64_t addr);",
+        "Searches the game's memory for a byte pattern, from your code.",
+        "Same patterns as the AOB Scan window: hex bytes, ?? (or ?) for any byte, 4? or ?8 for half a byte, and | "
+        "to say where the result should point (otherwise it's the first byte).\n\n"
+        "module is a module name (\"game.exe\", \"engine.dll\") to search its whole image, nullptr for the game's "
+        "exe, or \"*\" for all of the game's readable memory (slow - seconds - so do it once, not in every hit). "
+        "Aob returns the first match or 0; AobAll every match in address order.\n\n"
+        "Rel32(addr) follows a 4-byte relative offset at addr: put the | in front of the offset of a call / jmp "
+        "or of a RIP-relative operand, and Rel32 gives where the call goes or which variable the instruction uses.",
+        "uint64_t g_health;   // the global that \"mov eax, [rip+X]\" reads\n"
+        "void OnRun(const char*) {\n"
+        "    g_health = Rel32(Aob(\"8B 05 | ?? ?? ?? ?? 85 C0 7E 1F\", \"game.exe\"));\n"
+        "    Print(\"health at %p = %d\\n\", (void*)g_health, Read<int>(g_health));\n"
+        "}\n",
+        "To hook the place a pattern finds, write it in the HOOK itself: HOOK(\"aob:game.exe:...\"). x90 needs the "
+        "address before your code runs, so a HOOK can't use Aob().");
     Add(v, M, "Pointers and strings", "string char text name raw pointer cast direct",
         "", "Your code is inside the game: its pointers are your pointers.",
         "Mem / Read / Write are the safe way in, but a plain C++ pointer works too: (const char*)address is a "
@@ -370,7 +395,7 @@ std::vector<HookDoc> Build()
         "    if (sscanf_s(args, \"%d %d\", &x, &y) == 2) Print(\"x=%d y=%d\\n\", x, y);\n"
         "    else Print(\"type two numbers in the params box\\n\");\n"
         "}\n",
-        "A crash in OnRun is caught and reported (\"OnRun crashed\").");
+        "A crash in OnRun is caught and reported (\"OnRun stopped: ...\"); the game keeps running.");
     Add(v, E, "OnEnable() / OnDisable()", "cheat table enable disable toggle script",
         "void OnEnable();\nvoid OnDisable();",
         "Cheat-table C++ scripts: run when the script is switched on / off.",
@@ -524,20 +549,30 @@ std::vector<HookDoc> Build()
         "crash. x90 detects this, ignores your changes for that hit and runs the game's code instead. Hook the "
         "function's entry (right-click > Decompile function here shows where it starts), or use ctx.Skip().",
         "", "");
-    Add(v, T, "Exceptions in your code", "crash exception access violation caught null pointer",
-        "", "A crash inside a HOOK doesn't take the game down.",
-        "If your HOOK touches a bad pointer or throws, the exception is caught, the register changes you made on "
-        "that hit are undone, the game's own instruction runs, and the output reports the exception code "
-        "(0xC0000005 = access violation) once per build.\n\n"
-        "Memory you already wrote before the crash stays written. Fix the code and F5.",
+    Add(v, T, "Exceptions in your code", "crash exception access violation caught null pointer abort terminate exit "
+        "stack overflow overrun hang loop freeze protection",
+        "", "Your code can't take the game down.",
+        "Whatever goes wrong inside a HOOK is stopped there: a bad pointer, a throw nobody catches, a divide by "
+        "zero, endless recursion, writing past the end of a local array, abort(), std::terminate, exit() or "
+        "ExitProcess, a pure virtual call, a bad argument to a C runtime function. The register changes you made "
+        "on that hit are undone, the game's own instruction runs, and the output says what happened (once per "
+        "build). A HOOK that fails 50 times in a row is switched off until you rebuild.\n\n"
+        "A HOOK still running after 3 seconds (an endless loop) is stopped and switched off, so the game "
+        "doesn't freeze.\n\n"
+        "The same goes for OnRun / OnEnable / OnDisable, for threads you start (CreateThread, std::thread: a "
+        "failing one just ends) and for your global variables' constructors (that build isn't loaded).\n\n"
+        "Memory you already wrote before the failure stays written. Fix the code and F5.",
         "", "");
     Add(v, T, "The game still crashes", "crash freeze hang game closes",
-        "", "Things a HOOK can do that x90 can't catch.",
-        "  Skipping a push / pop / add rsp / sub rsp   breaks the function's stack\n"
+        "", "What x90 can't undo: wrong values handed to the game.",
+        "x90 stops your code when it fails, but it can't tell a wrong value from a right one:\n"
         "  Writing a wrong value to a pointer field    the game crashes later, elsewhere\n"
-        "  Fn<> with the wrong signature               garbage arguments\n"
-        "  A HOOK that waits or loops                  the game thread hangs\n"
-        "  Return() with the wrong type                the caller reads garbage\n\n"
+        "  Fn<> with the wrong signature               the game's function gets garbage arguments\n"
+        "  Return() with the wrong type                the caller reads garbage\n"
+        "  Setting a register to nonsense              the game's next instructions use it\n"
+        "  A HOOK that waits (Sleep, a lock)           the game thread waits too (loops are stopped)\n\n"
+        "ctx.Skip() on an instruction that moves the stack (push, pop, sub/add rsp, ret) is refused, since "
+        "the function would break; the output says so.\n\n"
         "Start with a HOOK that only Watches, confirm the registers hold what you expect, then change things "
         "one at a time.",
         "", "");

@@ -19,13 +19,52 @@
 namespace cpphookipc
 {
 constexpr uint32_t kMagic = 0x4b48504a;   // 'JPHK'
-constexpr uint32_t kVersion = 5;
+constexpr uint32_t kVersion = 7;
 constexpr uint32_t kArgsMax = 4096;
 constexpr uint32_t kLogMax = 1u << 16;
 constexpr uint32_t kMaxSites = 16;         // HOOK()s per script
-constexpr uint32_t kExprMax = 128;         // longest HOOK("...") expression
+constexpr uint32_t kExprMax = 512;         // longest HOOK("...") expression (an "aob:..." pattern can be long)
 constexpr uint32_t kMaxWatches = 32;
 
+// ---- Script GUI widgets ------------------------------------------------------------------
+// Scripts call Checkbox(), SliderInt(), etc. in memhook.h, which claim a slot here. The host
+// renders each one as an ImGui control and writes user changes back to the same slot.
+
+enum GuiType : uint8_t
+{
+    kGuiNone = 0,
+    kGuiCheckbox,       // ival: 0/1
+    kGuiSliderInt,      // ival, imin, imax
+    kGuiSliderFloat,    // fval, fmin, fmax
+    kGuiButton,         // clicks: host increments on press; DLL reads
+    kGuiText,           // text[]: display-only label
+    kGuiSeparator,      // no data
+    kGuiInputInt,       // ival
+    kGuiInputFloat,     // fval
+    kGuiCombo,          // ival (selected index), text[] (items, null-separated, double-null end)
+    kGuiColorEdit,      // fval, fval2, fval3 (RGB 0-1)
+    kGuiHeader,         // text[]: collapsing header label
+};
+
+struct GuiWidget
+{
+    char label[48];
+    GuiType type;
+    uint8_t flags;      // reserved
+    uint8_t _pad[2];
+    int32_t ival;        // checkbox, slider int, input int, combo index
+    int32_t imin, imax;  // int slider/input range
+    float fval;          // slider float, input float, color R
+    float fmin, fmax;    // float slider range
+    float fval2, fval3;  // color G, B
+    volatile uint32_t clicks;    // button: host increments
+    volatile uint32_t dllSeen;   // button: DLL's last-seen click count
+    char text[128];      // text/header display, combo items
+};
+
+constexpr uint32_t kMaxGui = 48;
+
+// ---- Watch ------------------------------------------------------------------
 // One Watch() name and its latest value.
 struct Watch
 {
@@ -43,7 +82,13 @@ struct Site
     uint64_t address;              // the hooked instruction
     uint64_t trampoline;           // runs the hooked instruction (and the rest of the stolen code), then continues
     uint64_t skipTo;               // runs the stolen code AFTER the hooked instruction, then continues
+    uint32_t flags;                // kSite* below
+    uint32_t _pad;
 };
+
+// Site::flags
+constexpr uint32_t kSiteSkipMovesStack = 1; // the hooked instruction moves rsp (push, pop, sub rsp, ret, ...):
+                                            // skipping it would leave the game's stack unbalanced
 
 struct Block
 {
@@ -65,14 +110,32 @@ struct Block
     Watch watches[kMaxWatches];
     char args[kArgsMax];           // host -> DLL: the params typed in the window
     char log[kLogMax];             // DLL -> host: Print() output
+
+    // Script GUI: the DLL declares widgets (checkboxes, sliders, buttons, ...); the host renders them
+    // as Dear ImGui controls in the Script GUI window. User interactions write values back here.
+    volatile uint32_t guiCount;    // DLL: slots of `gui` in use (claimed under logLock)
+    uint32_t guiPad_;
+    GuiWidget gui[kMaxGui];
 };
 
-// "Local\\x90_cpphook5_<pid>" for the C++ Hooks window (channel 0), "..._<pid>_<channel>" for each
+// "Local\\x90_cpphook6_<pid>" for the C++ Hooks window (channel 0), "..._<pid>_<channel>" for each
 // cheat-table script, so every script has its own block and DLL. Both sides derive the same name.
 // The layout version is in the name, so a target still holding an older block never gets mixed up.
+// No CRT calls: the injected DLL also uses this before its C runtime is up.
 inline void MappingName(uint32_t pid, uint32_t channel, wchar_t* out, size_t count)
 {
-    if (channel) swprintf(out, count, L"Local\\x90_cpphook5_%u_%u", pid, channel);
-    else swprintf(out, count, L"Local\\x90_cpphook5_%u", pid);
+    if (!count) return;
+    size_t n = 0;
+    auto put = [&](wchar_t c) { if (n + 1 < count) out[n++] = c; };
+    auto num = [&](uint32_t v) {
+        wchar_t d[10];
+        int k = 0;
+        do { d[k++] = (wchar_t)(L'0' + v % 10); v /= 10; } while (v && k < 10);
+        while (k) put(d[--k]);
+    };
+    for (const wchar_t* p = L"Local\\x90_cpphook7_"; *p; p++) put(*p);
+    num(pid);
+    if (channel) { put(L'_'); num(channel); }
+    out[n] = 0;
 }
 } // namespace cpphookipc

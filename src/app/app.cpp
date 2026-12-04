@@ -465,6 +465,7 @@ void App::Detach()
     m_graphs.clear();
     m_speed.Reset();
     m_speedUi = 1.0f;
+    m_overlay.Detach(); // a running overlay stays up in the game; showing the window reconnects to it
     StopUnityFind();
     m_unity.Reset();
     m_strScan.Reset();
@@ -758,6 +759,10 @@ std::vector<App::SavedSetting> App::SettingsTable()
         I("CppHookStyle", m_cppHookStyle, 0, 3), B("CppHookOwnTab", m_cppHookOwnTab),
         B("CppWarnings", m_cppWarnings),
         B("TableAutoLoad", m_tableAutoLoad),
+        // FPS overlay
+        I("OverlayShow", m_ovlShow, 0, 0x1FF), I("OverlayCorner", m_ovlCorner, 0, 3),
+        I("OverlaySize", m_ovlScalePct, 50, 300), I("OverlayBackground", m_ovlOpacity, 0, 255),
+        B("OverlayOnlyFocused", m_ovlOnlyFocused),
         I("TablePanelHeight", m_tablePanelH, 0, 4000),
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
@@ -1767,9 +1772,11 @@ void App::Frame()
     CppPollAll();
     if (m_showCppHook) DrawCppHooks();
     if (m_showCppHook && m_cppOutputOut) DrawCppOutputWindow();
+    if (m_showScriptGui) DrawScriptGui();
     if (m_showStructs) DrawStructures();
     if (m_showGraph) DrawGraph();
     if (m_showSpeed) DrawSpeedhack();
+    if (m_showOverlay) DrawOverlay();
     if (m_showUnity) DrawUnity();
     if (m_showStrings) DrawStrings();
     if (m_showCodeFilter) DrawCodeFilter();
@@ -1907,6 +1914,7 @@ void App::DrawMenuBar()
         if (ImGui::MenuItem(kWinStrings)) OpenStrings("");
         ImGui::SeparatorText("Code");
         tool(m_showCppHook, kWinCppHook);
+        tool(m_showScriptGui, kWinScriptGui);
         tool(m_showCodeFilter, kWinCodeFilter);
         tool(m_showStructs, kWinStruct);
         tool(m_showUnity, kWinUnity);
@@ -1916,6 +1924,7 @@ void App::DrawMenuBar()
         tool(m_showTable, kWinTable);
         tool(m_showGraph, kWinGraph);
         tool(m_showSpeed, kWinSpeed);
+        tool(m_showOverlay, kWinOverlay);
         tool(m_showHotkeys, kWinHotkeys);
         tool(m_showCalc, kWinCalc);
         ImGui::Separator();
@@ -2259,11 +2268,14 @@ void App::DrawScanner()
     ImGui::TextUnformatted("Value type");
     ImGui::SameLine(labelW);
     ImGui::SetNextItemWidth(-FLT_MIN);
+    // Byte patterns are scanned in Tools > AOB Scan (wildcards, | offsets, module ranges), not here.
+    if (m_opts.type == ValueType::ByteArray && !hasResults) m_opts.type = ValueType::Int32;
     ImGui::BeginDisabled(hasResults);
     if (ImGui::BeginCombo("##vtype", ValueTypeName(m_opts.type)))
     {
         for (int t = 0; t < (int)ValueType::Count; t++)
         {
+            if ((ValueType)t == ValueType::ByteArray) continue;
             if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_opts.type == t))
             {
                 m_opts.type = (ValueType)t;
@@ -2300,7 +2312,7 @@ void App::DrawScanner()
         ImGui::TextUnformatted(CompareNeedsTwoValues(m_opts.compare) ? "From" : "Value");
         ImGui::SameLine(labelW);
         ImGui::SetNextItemWidth(-FLT_MIN);
-        const char* hint = m_opts.type == ValueType::ByteArray ? "48 8B ?? ?? 89" : IsFloat(m_opts.type) ? "100.5" : "100";
+        const char* hint = IsFloat(m_opts.type) ? "100.5" : "100";
         if (m_mono) ImGui::PushFont(m_mono);
         enter |= ImGui::InputTextWithHint("##v1", hint, m_value1, sizeof(m_value1), ImGuiInputTextFlags_EnterReturnsTrue);
         if (m_mono) ImGui::PopFont();
@@ -3373,7 +3385,7 @@ void App::DrawAbout()
     ImGui::TextColored(kColAccent, "Scanning");
     ImGui::BulletText("First Scan with a known value, change it in the target, Next Scan.");
     ImGui::BulletText("Unknown initial value snapshots memory; filter with Changed/Increased...");
-    ImGui::BulletText("Array of Bytes accepts wildcards: 48 8B ?? ?? 89");
+    ImGui::BulletText("Byte patterns (48 8B ?? ?? 89) are in Tools > AOB Scan.");
     ImGui::BulletText("Green results are static (inside a module) - they survive restarts.");
     ImGui::BulletText("Double-click a result to add it to the address list.");
     ImGui::Spacing();
@@ -4260,6 +4272,10 @@ void App::DrawDetourMenu(uint64_t a)
         if (ImGui::MenuItem(ICON_CODE "  Hook with C++ here")) OpenCppHooks(a);
         ImGui::SetItemTooltip("Adds a HOOK(\"...\") for this address to the C++ Hooks window, filled in from the\n"
                               "function: its arguments, the fields it uses and its return type.");
+        if (ImGui::MenuItem(ICON_CODE "  Hook with C++ here, found by AOB")) OpenCppHooksByAob(a);
+        ImGui::SetItemTooltip("The same, but the HOOK finds this instruction by a byte pattern\n"
+                              "(HOOK(\"aob:game.exe:48 8B ...\")) instead of a fixed address, so it keeps\n"
+                              "working after the game updates.");
     }
     if (ImGui::MenuItem(ICON_ADD "  Trampoline cave (original still runs)")) InstallCaveAt(a);
     ImGui::SetItemTooltip("Hooks this entry with a jump to a new code cave sized for it, then opens the cave\n"
@@ -4291,6 +4307,26 @@ void App::OpenCppHooks(uint64_t entry)
     if (m_cppHookOwnTab) CppHookInOwnTab(entry, expr);
     else CppInsertHook(entry, expr);
     snprintf(m_cppEntry, sizeof(m_cppEntry), "%s", expr.c_str());
+}
+
+void App::OpenCppHooksByAob(uint64_t entry)
+{
+    const SigMakerResult sig = MakeSignature(m_proc, entry, m_sigOpts);
+    if (!sig.ok || !sig.unique)
+    {
+        Log("Hook by AOB: no unique pattern at " + m_proc.Symbolize(entry) +
+            (sig.error.empty() ? std::string() : ": " + sig.error) + " - hooked by address instead.");
+        OpenCppHooks(entry);
+        return;
+    }
+    std::string module;
+    for (const ModuleInfo& m : m_proc.Modules())
+        if (entry >= m.base && entry < m.base + m.size) module = m.name;
+    const std::string expr = "aob:" + (module.empty() ? std::string() : module + ":") + sig.pattern.ToIda();
+    m_cppAob[expr] = { m_proc.Pid(), entry + (uint64_t)sig.pattern.resultOffset, {} }; // just proven unique here
+    OpenWindow(m_showCppHook, kWinCppHook);
+    if (m_cppHookOwnTab) CppHookInOwnTab(entry, expr);
+    else CppInsertHook(entry, expr);
 }
 
 std::string App::CppStarter() const
@@ -4502,7 +4538,7 @@ void App::CppInsertHook(uint64_t address, const std::string& expr)
     for (const auto& d : decls)
     {
         uint64_t a = 0;
-        if (d.expr == expr || (EvaluateAddress(m_proc, d.expr, a) && a == address))
+        if (d.expr == expr || (CppResolveHook(d.expr, a, nullptr, CppAobNever) && a == address))
         {
             m_cppLog += "[HOOK(\"" + d.expr + "\") is already in the code, on line " + std::to_string(d.line) + "]\n";
             m_cppScrollLog = true;
@@ -4531,7 +4567,7 @@ void App::CppHookInOwnTab(uint64_t address, const std::string& expr)
             for (const auto& d : decls)
             {
                 uint64_t a = 0;
-                if (!line && (d.expr == expr || (EvaluateAddress(m_proc, d.expr, a) && a == address))) line = d.line;
+                if (!line && (d.expr == expr || (CppResolveHook(d.expr, a, nullptr, CppAobNever) && a == address))) line = d.line;
             }
         });
         if (!line) continue;
@@ -4542,7 +4578,7 @@ void App::CppHookInOwnTab(uint64_t address, const std::string& expr)
         return;
     }
     // A short tab name: the symbol, or module+offset.
-    std::string name = expr;
+    std::string name = CppIsAobHook(expr) ? m_proc.Symbolize(address) : expr;
     if (name.size() > 32) name = name.substr(0, 31) + "~";
     // The open tab is still the untouched example (nothing hooked, nothing built): use it.
     CppLoadSource();
@@ -4554,6 +4590,104 @@ void App::CppHookInOwnTab(uint64_t address, const std::string& expr)
     m_cppSaveAt = ImGui::GetTime() + 0.5;
     m_cppLog += "[new tab for HOOK(\"" + expr + "\") - edit it, then F5]\n";
     m_cppScrollLog = true;
+}
+
+namespace
+{
+// Does the first instruction in `code` move rsp (push, pop, sub/add rsp, leave, ret, mov rsp, ...)?
+// A HOOK must not Skip() such an instruction: the rest of the function would see a stack that is
+// off by a few bytes and crash. A call is fine: it pushes and the callee's ret pops.
+bool SkipMovesStack(const std::vector<uint8_t>& code)
+{
+    if (code.empty()) return false;
+    ZydisDecoder dec = MakeDecoder(true);
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code.data(), code.size(), &ins, ops))) return false;
+    if (ins.meta.category == ZYDIS_CATEGORY_CALL) return false;
+    for (int i = 0; i < ins.operand_count; i++)
+        if (ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER && (ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+            (ops[i].reg.value == ZYDIS_REGISTER_RSP || ops[i].reg.value == ZYDIS_REGISTER_ESP ||
+             ops[i].reg.value == ZYDIS_REGISTER_SP))
+            return true;
+    return false;
+}
+} // namespace
+
+bool App::CppIsAobHook(const std::string& expr)
+{
+    size_t i = expr.find_first_not_of(" \t");
+    return i != std::string::npos && expr.size() >= i + 4 && _strnicmp(expr.c_str() + i, "aob:", 4) == 0;
+}
+
+bool App::CppAobSearched(const std::string& expr) const
+{
+    auto it = m_cppAob.find(expr);
+    return it != m_cppAob.end() && it->second.pid == m_proc.Pid();
+}
+
+bool App::CppResolveHook(const std::string& expr, uint64_t& address, std::string* error, CppAobMode mode)
+{
+    if (!CppIsAobHook(expr)) return EvaluateAddress(m_proc, expr, address, error);
+    auto fail = [&](const std::string& why) {
+        if (error) *error = why;
+        return false;
+    };
+    if (!m_proc.IsOpen()) return fail("attach to a process first");
+
+    auto it = m_cppAob.find(expr);
+    if (it != m_cppAob.end() && it->second.pid == m_proc.Pid())
+    {
+        const CppAobResult& c = it->second;
+        // Hooked: our jump replaced some of the bytes the pattern matched, so a new scan can't find it.
+        if (c.address && m_detours.Find(c.address)) { address = c.address; return true; }
+        if (mode != CppAobRescan)
+        {
+            if (!c.address) return fail(c.error);
+            address = c.address;
+            return true;
+        }
+    }
+    else if (mode == CppAobNever) return fail("not searched yet: F5 searches for the pattern");
+
+    // "aob:game.exe:48 8B ?? | 89 ..." or "aob:48 8B ..." (all executable memory).
+    std::string body = expr.substr(expr.find_first_not_of(" \t") + 4), module;
+    const size_t colon = body.find(':');
+    if (colon != std::string::npos)
+    {
+        module = Trim(body.substr(0, colon));
+        body = body.substr(colon + 1);
+    }
+    CppAobResult res;
+    res.pid = m_proc.Pid();
+    AobPattern pat;
+    std::string perr;
+    AobScanOptions o;
+    o.executableOnly = true;
+    o.includeMapped = false;
+    std::string scope = "executable memory";
+    ModuleInfo mod;
+    if (!pat.Parse(body, perr)) res.error = "bad pattern: " + perr;
+    else if (!module.empty() && !m_proc.FindModule(module, mod)) res.error = "no module named \"" + module + "\" is loaded";
+    else
+    {
+        if (!module.empty())
+        {
+            o.start = mod.base;
+            o.end = mod.base + mod.size;
+            scope = mod.name;
+        }
+        const std::vector<uint64_t> hits = AobFind(m_proc, pat, o, 2);
+        if (hits.empty()) res.error = "the pattern isn't in " + scope + " (the game changed? AOB Scan > Find similar)";
+        else if (hits.size() > 1)
+            res.error = "the pattern matches more than one place in " + scope +
+                        ": make it longer (right-click the instruction > Make AOB signature here)";
+        else res.address = hits[0];
+    }
+    m_cppAob[expr] = res;
+    if (!res.address) return fail(res.error);
+    address = res.address;
+    return true;
 }
 
 bool App::CppPrepareSites(const std::string& source, const char* kind, std::vector<uint64_t>& owned,
@@ -4579,7 +4713,7 @@ bool App::CppPrepareSites(const std::string& source, const char* kind, std::vect
     {
         uint64_t a = 0;
         std::string err;
-        if (!EvaluateAddress(m_proc, d.expr, a, &err))
+        if (!CppResolveHook(d.expr, a, &err, CppAobRescan))
             return fail(d, "can't find \"" + d.expr + "\"" + (err.empty() ? std::string() : ": " + err));
         for (const auto& s : sites)
             if (s.address == a) return fail(d, "\"" + d.expr + "\" is the same address as \"" + s.expr + "\"");
@@ -4599,7 +4733,7 @@ bool App::CppPrepareSites(const std::string& source, const char* kind, std::vect
             if (!mine) owned.push_back(a);
             det = m_detours.Find(a);
         }
-        sites.push_back({ d.expr, a, det->trampoline, det->skipTo });
+        sites.push_back({ d.expr, a, det->trampoline, det->skipTo, SkipMovesStack(det->original) ? cpphookipc::kSiteSkipMovesStack : 0u });
     }
     return true;
 }
@@ -4817,8 +4951,9 @@ std::string App::CodeHoverTip(const std::string& line)
     const std::string expr = line.substr(at, end - at);
     if (!m_proc.IsOpen()) return m_hoverTip = expr + "\nAttach to a process to see the code there.";
     uint64_t address = 0;
-    if (!EvaluateAddress(m_proc, expr, address))
-        return m_hoverTip = expr + "\nDoesn't resolve to an address in this process.";
+    std::string why;
+    if (!CppResolveHook(expr, address, &why))
+        return m_hoverTip = expr + "\nDoesn't resolve to an address in this process" + (why.empty() ? "." : ": " + why);
 
     uint8_t buf[96] = {};
     const size_t got = m_proc.Read(address, buf, sizeof(buf));
@@ -5068,13 +5203,14 @@ void App::DrawCppHooks()
         ImGui::PushID((int)i);
         uint64_t a = 0;
         std::string err;
-        const bool resolved = EvaluateAddress(m_proc, d.expr, a, &err);
+        const bool pendingAob = CppIsAobHook(d.expr) && !CppAobSearched(d.expr) && m_proc.IsOpen();
+        const bool resolved = CppResolveHook(d.expr, a, &err, CppAobNever);
         int live = -1; // index in the running build
         for (size_t k = 0; k < m_cppAppliedSites.size(); k++)
             if (m_cppAppliedSites[k].expr == d.expr && m_cppAppliedSites[k].address == a && m_detours.Find(a)) live = (int)k;
         if (!loaded) live = -1;
 
-        ImGui::TextColored(!resolved ? kColErr : live >= 0 ? kColOk : kColChanged, ICON_SHIELD_FILL);
+        ImGui::TextColored(pendingAob ? kColChanged : !resolved ? kColErr : live >= 0 ? kColOk : kColChanged, ICON_SHIELD_FILL);
         ImGui::SameLine();
         if (m_mono) ImGui::PushFont(m_mono);
         ImGui::Text("HOOK(\"%s\")", d.expr.c_str());
@@ -5082,7 +5218,8 @@ void App::DrawCppHooks()
         ImGui::SameLine();
         ImGui::TextDisabled("line %d", d.line);
         ImGui::SameLine();
-        if (!resolved) ImGui::TextColored(kColErr, "can't find it%s%s", err.empty() ? "" : ": ", err.c_str());
+        if (pendingAob) ImGui::TextColored(kColChanged, "AOB pattern - F5 searches for it");
+        else if (!resolved) ImGui::TextColored(kColErr, "can't find it%s%s", err.empty() ? "" : ": ", err.c_str());
         else
         {
             const std::string insn = CppInsnText(a);
@@ -5338,6 +5475,119 @@ void App::DrawCppWatches(const CppHook& hook)
         ImGui::PopID();
     }
     ImGui::EndTable();
+}
+
+// -------------------------------------------------------------------------------------
+// Script GUI: renders the widgets that C++ scripts declare through memhook.h's Checkbox(),
+// SliderInt(), Button(), etc. Each active CppHook's shared block is scanned for widgets.
+// -------------------------------------------------------------------------------------
+void App::DrawScriptGui()
+{
+    if (!Glass::BeginPanel(kWinScriptGui, &m_showScriptGui, ImVec2(Px(380), Px(500)))) return;
+
+    // Collect all active CppHook blocks: the C++ Hooks window's tabs + cheat table Cpp entries.
+    struct Source { const char* name; cpphookipc::Block* blk; };
+    std::vector<Source> sources;
+    for (int t = 0; t < (int)m_cppTabs.size(); t++)
+    {
+        CppHook* h = (t == m_cppCur) ? m_cpp.get() : m_cppTabs[t].hook.get();
+        if (h && h->Loaded())
+        {
+            cpphookipc::Block* b = h->SharedBlock();
+            if (b && b->guiCount > 0)
+                sources.push_back({ m_cppTabs[t].name.empty() ? "C++ Hooks" : m_cppTabs[t].name.c_str(), b });
+        }
+    }
+    ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
+        if (e.kind == CtKind::Cpp && e.cpp && e.cpp->Loaded())
+        {
+            cpphookipc::Block* b = e.cpp->SharedBlock();
+            if (b && b->guiCount > 0)
+                sources.push_back({ e.name.c_str(), b });
+        }
+    });
+
+    if (sources.empty())
+    {
+        ImGui::TextDisabled("No script has declared any GUI widgets yet.");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Use Checkbox(), SliderInt(), SliderFloat(), Button(), Combo(), etc. in a C++ script "
+                           "to add controls here. They appear as soon as the script is compiled and loaded.");
+        ImGui::End();
+        return;
+    }
+
+    for (size_t si = 0; si < sources.size(); si++)
+    {
+        cpphookipc::Block* blk = sources[si].blk;
+        const uint32_t count = std::min((uint32_t)blk->guiCount, cpphookipc::kMaxGui);
+        if (!count) continue;
+
+        if (sources.size() > 1)
+        {
+            if (si > 0) ImGui::Spacing();
+            ImGui::SeparatorText(sources[si].name);
+        }
+
+        for (uint32_t i = 0; i < count; i++)
+        {
+            cpphookipc::GuiWidget& w = blk->gui[i];
+            ImGui::PushID((int)(si * cpphookipc::kMaxGui + i));
+
+            switch (w.type)
+            {
+            case cpphookipc::kGuiCheckbox:
+            {
+                bool v = w.ival != 0;
+                if (ImGui::Checkbox(w.label, &v)) w.ival = v ? 1 : 0;
+                break;
+            }
+            case cpphookipc::kGuiSliderInt:
+                ImGui::SliderInt(w.label, &w.ival, w.imin, w.imax);
+                break;
+            case cpphookipc::kGuiSliderFloat:
+                ImGui::SliderFloat(w.label, &w.fval, w.fmin, w.fmax, "%.3f");
+                break;
+            case cpphookipc::kGuiButton:
+                if (ImGui::Button(w.label)) w.clicks++;
+                break;
+            case cpphookipc::kGuiText:
+                ImGui::TextUnformatted(w.label);
+                break;
+            case cpphookipc::kGuiSeparator:
+                ImGui::Separator();
+                break;
+            case cpphookipc::kGuiInputInt:
+                ImGui::InputInt(w.label, &w.ival);
+                break;
+            case cpphookipc::kGuiInputFloat:
+                ImGui::InputFloat(w.label, &w.fval, 0.0f, 0.0f, "%.3f");
+                break;
+            case cpphookipc::kGuiCombo:
+            {
+                // items are null-separated in w.text, double-null terminated
+                // ImGui::Combo accepts this format directly
+                ImGui::Combo(w.label, &w.ival, w.text);
+                break;
+            }
+            case cpphookipc::kGuiColorEdit:
+            {
+                float col[3] = { w.fval, w.fval2, w.fval3 };
+                if (ImGui::ColorEdit3(w.label, col)) { w.fval = col[0]; w.fval2 = col[1]; w.fval3 = col[2]; }
+                break;
+            }
+            case cpphookipc::kGuiHeader:
+                ImGui::SeparatorText(w.label);
+                break;
+            default:
+                break;
+            }
+
+            ImGui::PopID();
+        }
+    }
+
+    ImGui::End();
 }
 
 int App::RecommendCaveBytes() const
@@ -6319,7 +6569,7 @@ bool App::IsCodeAddress(uint64_t address) const
     return m_proc.IsOpen() && m_proc.QueryRegion(address, region) && IsExecutable(region.protect);
 }
 
-void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, bool inMemoryView)
+void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, bool inMemoryView, bool showNav)
 {
     if (!IsCodeAddress(address)) return;
     if (ImGui::MenuItem(ICON_SEARCH "  Find out what addresses this accesses")) StartTrace(address, 1, TraceKind::Instruction);
@@ -6339,7 +6589,7 @@ void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, b
                               m_proc.Symbolize(first).c_str(), m_proc.Symbolize(last).c_str(), m_proc.Symbolize(home).c_str());
     }
     DrawDetourMenu(address);
-    if (inMemoryView) return;
+    if (inMemoryView || !showNav) return;
     ImGui::Separator();
     if (ImGui::MenuItem(ICON_CHIP "  Show in Memory View")) ShowDisasm(address);
     if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(ToHex(address).c_str());
@@ -6611,10 +6861,14 @@ void App::DrawAobScanTab()
                     if (m_mono) ImGui::PopFont();
                     const size_t n = m_aobSel.Count();
                     if (ImGui::MenuItem(ICON_CHIP "  Disassemble here")) ShowDisasm(start);
-                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(a);
+                    if (ImGui::MenuItem(ICON_GRID "  View bytes here"))
+                    {
+                        *m_hex.DisasmSetting() = false; // the hex bytes, not the instructions
+                        BrowseMemory(a);
+                    }
                     if (ImGui::MenuItem(ICON_FORWARD "  Follow target", nullptr, false, insn.hasTarget))
                         BrowseMemory(insn.target);
-                    DrawCodeTools(start);
+                    DrawCodeTools(start, nullptr, 0, false, false); // its Show in Memory View / Copy are above
                     ImGui::Separator();
                     if (ImGui::MenuItem(n > 1 ? (ICON_ADD "  Add " + std::to_string(n) + " selected to address list").c_str()
                                               : ICON_ADD "  Add to address list"))
@@ -6777,6 +7031,26 @@ void App::DrawSigMakerTab()
         e.pattern = homeIda;
         m_sigList.push_back(e);
         m_aobTabRequest = 2;
+    }
+    ImGui::SameLine();
+    {
+        // HOOK("aob:game.exe:pattern"): found again by its bytes on every F5, so it survives game updates.
+        const uint64_t home = m_sigHome ? m_sigHome : m_sigAt;
+        std::string module;
+        for (const ModuleInfo& m : m_proc.Modules())
+            if (home >= m.base && home < m.base + m.size) module = m.name;
+        ImGui::BeginDisabled(!r.unique || !m_proc.Is64());
+        if (ImGui::Button(ICON_CODE "  Hook with C++"))
+        {
+            const std::string expr = "aob:" + (module.empty() ? std::string() : module + ":") + homeIda;
+            OpenWindow(m_showCppHook, kWinCppHook);
+            CppHookInOwnTab(home, expr);
+        }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("A C++ HOOK at the %s, found by this pattern instead of a fixed\n"
+                              "address: x90 searches for it on every F5, so the hook keeps working after the\n"
+                              "game updates (as long as the pattern still matches).",
+                              m_sigHome ? "home instruction" : "instruction");
     }
     ImGui::Spacing();
 

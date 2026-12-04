@@ -26,6 +26,7 @@ inline const char* const kWinHookGuide = ICON_HELP "  C++ Hooks Guide###C++ Hook
 inline const char* const kWinDebugger = ICON_PULSE "  Debugger###Debugger";
 inline const char* const kWinStruct = ICON_LAYERS "  Structures###Structures";
 inline const char* const kWinSpeed = ICON_FORWARD "  Speedhack###Speedhack";
+inline const char* const kWinOverlay = ICON_PULSE "  FPS Overlay###FPS Overlay";
 inline const char* const kWinGraph = ICON_PULSE "  Value Graph###Value Graph";
 inline const char* const kWinUnity = ICON_PUZZLE "  Unity Classes###Unity Classes";
 inline const char* const kWinStrings = ICON_DOC "  String References###String References";
@@ -35,6 +36,7 @@ inline const char* const kWinPtrScan = ICON_SEARCH "  Pointer Scan###Pointer sca
 inline const char* const kWinTable = ICON_PIN "  Cheat Table###Cheat Table";
 inline const char* const kWinCodeFilter = ICON_FLASH "  Code Filter###Code Filter";
 inline const char* const kWinInject = ICON_NEEDLE "  DLL Injection###Injected DLLs";
+inline const char* const kWinScriptGui = ICON_LAYERS "  Script GUI###Script GUI";
 
 // Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
 // monochrome palette.

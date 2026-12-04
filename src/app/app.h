@@ -4,6 +4,7 @@
 #include "code/embedded.h"
 #include "code/cpphook.h"
 #include "code/opcodes.h"
+#include "code/overlay.h"
 #include "code/speedhack.h"
 #include "code/unitydump.h"
 #include "ui/hexview.h"
@@ -314,6 +315,8 @@ private:
     void DrawCppOutput();                  // the output list, in whichever window it lives
     void DrawCppOutputWindow();
     bool m_showCppHook = false;
+    bool m_showScriptGui = false;
+    void DrawScriptGui();
     char m_cppEntry[256] = "";            // address/expression for Insert HOOK
     std::vector<uint64_t> m_cppHooked;     // detours this window installed (one per HOOK it has applied)
     std::vector<CppHook::Site> m_cppAppliedSites; // the HOOKs of the build that is running
@@ -357,12 +360,24 @@ private:
     std::string CppHookSnippet(uint64_t address, const std::string& expr) const;
     void CppInsertHook(uint64_t address, const std::string& expr); // append a snippet unless that HOOK exists
     void CppHookInOwnTab(uint64_t address, const std::string& expr); // the same, in a tab of its own
+    void OpenCppHooksByAob(uint64_t entry); // a HOOK("aob:module:pattern") for `entry` (by address if no unique pattern)
     // Detours every HOOK("...") in `source` (reusing the ones in `owned`, adding new ones to it) and
     // returns them as build sites, in order. On failure nothing new stays installed.
     bool CppPrepareSites(const std::string& source, const char* kind, std::vector<uint64_t>& owned,
                          std::vector<CppHook::Site>& sites, std::string& error);
     // The instruction at `address` as text, read from before any detour patched it.
     std::string CppInsnText(uint64_t address) const;
+    // Where a HOOK("...") goes: an address expression, or "aob:[module:]pattern" found by scanning
+    // (the pattern's '|' marks the hooked instruction). Scans are cached per text and process:
+    // CppAobNever only uses the cache, CppAobIfNew scans text it hasn't seen, CppAobRescan always
+    // scans (F5). A pattern whose bytes our own detour replaced keeps its cached address.
+    enum CppAobMode { CppAobNever, CppAobIfNew, CppAobRescan };
+    bool CppResolveHook(const std::string& expr, uint64_t& address, std::string* error = nullptr,
+                        CppAobMode mode = CppAobIfNew);
+    static bool CppIsAobHook(const std::string& expr);
+    bool CppAobSearched(const std::string& expr) const; // has CppResolveHook scanned for this text yet?
+    struct CppAobResult { DWORD pid = 0; uint64_t address = 0; std::string error; };
+    std::map<std::string, CppAobResult> m_cppAob;
 
     // Structure dissector (structview.cpp)
     void DrawStructures();
@@ -374,7 +389,8 @@ private:
     // Every right-click menu on an instruction: trace, explain, decompile, signature, hooks and
     // detours, show, copy. Draws nothing unless `address` is code. `function`: what Decompile opens
     // (default: the address itself); inMemoryView leaves out what that view's own menu already has.
-    void DrawCodeTools(uint64_t address, const char* text = nullptr, uint64_t function = 0, bool inMemoryView = false);
+    void DrawCodeTools(uint64_t address, const char* text = nullptr, uint64_t function = 0, bool inMemoryView = false,
+                       bool showNav = true); // showNav: the trailing Show in Memory View / Copy items
     bool IsCodeAddress(uint64_t address) const;
     void BrowseMemory(uint64_t address); // Memory View bytes at `address`, shown and focused
     void ShowDisasm(uint64_t address);   // Memory View disassembly at `address`, shown and focused
@@ -432,6 +448,18 @@ private:
     SpeedHack m_speed;
     bool m_showSpeed = false;
     float m_speedUi = 1.0f;
+
+    // In-game FPS / stats overlay (overlayview.cpp)
+    void DrawOverlay();
+    void PushOverlaySettings();
+    OverlayHost m_overlay;
+    bool m_showOverlay = false;
+    int m_ovlShow = (int)overlayipc::kShowDefault; // overlayipc::Show bits
+    int m_ovlCorner = 0;                           // overlayipc::Corner
+    int m_ovlScalePct = 100;
+    int m_ovlOpacity = 170;                        // background, 0..255
+    bool m_ovlOnlyFocused = true;
+    bool m_ovlHidden = false;                      // this session only
 
     // Unity classes (unityview.cpp)
     void DrawUnity();

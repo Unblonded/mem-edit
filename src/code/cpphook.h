@@ -24,7 +24,7 @@ public:
     static bool ParseHooks(const std::string& source, std::vector<HookDecl>& out, std::string& error);
 
     // A hooked address handed to a build: the detour's code-cave entry points for that HOOK.
-    struct Site { std::string expr; uint64_t address = 0, trampoline = 0, skipTo = 0; };
+    struct Site { std::string expr; uint64_t address = 0, trampoline = 0, skipTo = 0; uint32_t flags = 0; };
 
     // Channel 0 is the C++ Hooks window; each cheat-table script uses its own (see MappingName).
     explicit CppHook(uint32_t channel = 0) : m_channel(channel) {}
@@ -70,6 +70,7 @@ public:
     uint32_t LoadGen() const { return m_block ? m_block->loadGen : 0; }
     bool Loaded() const { return m_block && m_block->ready; }
     const std::string& BuildDir() const { return m_buildDir; }
+    cpphookipc::Block* SharedBlock() const { return m_block; }
 
     // First "line N:" in a tidied compiler log, or 0.
     static int FirstErrorLine(const std::string& log);
