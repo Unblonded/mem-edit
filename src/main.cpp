@@ -774,6 +774,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         g_swapChainOccluded = false;
         RenderFrame();
     }
+    app.FlushPendingSaves(); // edits typed in the last second before closing
     g_app = nullptr;
 
     ImGui_ImplDX11_Shutdown();

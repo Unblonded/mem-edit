@@ -102,6 +102,13 @@ void App::OpenStructure(uint64_t address)
     m_structSaveAt = ImGui::GetTime() + 1.0;
 }
 
+void App::StructFlushSave()
+{
+    if (m_structSaveAt == 0 || !m_structsLoaded) return;
+    SaveStructs(m_structs, StructFile().c_str());
+    m_structSaveAt = 0;
+}
+
 void App::NewStructTab(uint64_t address)
 {
     if (m_structDrawing) { m_structOpenQueue.push_back({ address, true }); return; }
@@ -693,10 +700,6 @@ void App::DrawStructures()
         ImGui::EndPopup();
     }
 
-    if (m_structSaveAt != 0 && ImGui::GetTime() >= m_structSaveAt)
-    {
-        SaveStructs(m_structs, StructFile().c_str());
-        m_structSaveAt = 0;
-    }
+    if (m_structSaveAt != 0 && ImGui::GetTime() >= m_structSaveAt) StructFlushSave();
     ImGui::End();
 }

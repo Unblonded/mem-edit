@@ -94,6 +94,7 @@ public:
     void RequestQuit();
     // Every pass of the message loop, drawn or not: global hotkeys, and freezes while minimized.
     void Background();
+    void FlushPendingSaves(); // on exit: writes the debounced saves (C++ tabs, structs, hotkeys) now
 
 private:
     void DrawMenuBar();
@@ -263,6 +264,7 @@ private:
     std::string m_decompileError;
     uint64_t m_decompileEntry = 0;
     std::vector<InstructionRow> m_instructions;
+    int m_instructionsGen = 0; // bumped by RunDecompile: loops over m_instructions stop when it changes
     uint64_t m_selectedInsn = 0;
     bool m_scrollToSelected = false;
     char m_newImm[64] = "";
@@ -428,6 +430,7 @@ private:
     bool m_structDrawing = false;
     std::vector<std::pair<uint64_t, bool>> m_structOpenQueue; // address, always a new tab
     void NewStructTab(uint64_t address);
+    void StructFlushSave(); // writes structs.txt if a debounced save is pending
     char m_structBuf[256] = "";
     bool m_structOpenEdit = false;
     std::map<uint64_t, std::string> m_rttiCache;

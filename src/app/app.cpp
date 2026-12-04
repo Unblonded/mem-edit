@@ -3967,6 +3967,7 @@ void App::RunDecompile()
     m_decompileText.clear();
     m_decompileError.clear();
     m_instructions.clear();
+    m_instructionsGen++;
     if (!m_proc.IsOpen())
     {
         m_decompileError = "No process attached. Attach with Ctrl+O first.";
@@ -3999,8 +4000,10 @@ void App::RunDecompile()
     Log("Decompiled " + m_proc.Symbolize(address));
 }
 
-void App::DrawPatchPanel(const InstructionRow& row)
+void App::DrawPatchPanel(const InstructionRow& selRow)
 {
+    // A copy: the buttons below re-decompile, which rebuilds m_instructions (where selRow lives).
+    const InstructionRow row = selRow;
     if (m_mono) ImGui::PushFont(m_mono);
     ImGui::TextColored(kColAccent, "%s", m_proc.Symbolize(row.address).c_str());
     ImGui::SameLine();
@@ -4114,6 +4117,7 @@ void App::DrawDisasm()
         ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthStretch, 0.7f);
         ImGui::TableHeadersRow();
+        const int gen = m_instructionsGen;
         for (const auto& r : m_instructions)
         {
             ImGui::TableNextRow();
@@ -4139,6 +4143,13 @@ void App::DrawDisasm()
                 DrawCodeTools(r.address, r.text.c_str());
                 if (m_mono) ImGui::PushFont(m_mono);
                 ImGui::EndPopup();
+                if (gen != m_instructionsGen)
+                {
+                    // An action re-decompiled (patch, detour, another function): `r` and the loop's
+                    // iterators point into the old list. Draw the new one next frame.
+                    ImGui::PopID();
+                    break;
+                }
             }
             if (selected && m_scrollToSelected)
             {
@@ -4830,6 +4841,9 @@ void App::CppAdopt(CppHook& h, std::vector<uint64_t>& owned, std::vector<CppHook
         d.hook = now;
         d.target = slot;
         d.cave = s.cave;
+        // InstallHook's layout: 16-byte dispatch, the stolen bytes, a jump back as long as the entry's
+        // jump. CaveForAddress needs it, or an adopted cave could itself be hooked.
+        d.caveSize = 16 + s.originalLen + (now[0] == 0xE9 ? 5 : 14);
         d.stolenLen = s.originalLen;
         d.kind = "C++ hook";
         d.slotHook = true;
@@ -5036,6 +5050,18 @@ void App::CppLoadSource()
     m_cppInit = true;
 }
 
+void App::FlushPendingSaves()
+{
+    for (int i = 0; i < (int)m_cppTabs.size(); i++)
+        CppWithTab(i, [&] { if (m_cppSaveAt != 0) CppSaveSource(); });
+    StructFlushSave();
+    if (m_hkSaveAt > 0)
+    {
+        m_hkSaveAt = 0;
+        SaveHotkeys();
+    }
+}
+
 void App::CppSaveSource()
 {
     CppEnsureTabs();
@@ -5168,6 +5194,12 @@ void App::CppRun()
 
 void App::CppPoll()
 {
+    // A HOOK whose detour was removed elsewhere (Detours tab) is forgotten, for every tab (not only
+    // the one on screen): otherwise closing or rebuilding this tab later would remove whatever
+    // detour sits at that address by then.
+    m_cppHooked.erase(std::remove_if(m_cppHooked.begin(), m_cppHooked.end(),
+                                     [&](uint64_t e) { return !m_detours.Find(e); }),
+                      m_cppHooked.end());
     bool ok = false;
     std::string log;
     std::vector<uint64_t> thunks;
@@ -6439,7 +6471,8 @@ void App::StartAobNear()
 
 void App::DrawAobNear()
 {
-    const AobPattern& pat = m_aobNearPattern;
+    // Copies: "Search with the changes wildcarded" below starts a scan that clears m_aobNear.
+    const AobPattern pat = m_aobNearPattern;
     CtEntry* fix = m_aobFixEntry ? FindEntry(m_table.entries, m_aobFixEntry) : nullptr;
     if (m_aobNear.empty())
     {
@@ -6478,7 +6511,7 @@ void App::DrawAobNear()
     const float space = ImGui::CalcTextSize(" ").x;
     for (int i = 0; i < (int)m_aobNear.size(); i++)
     {
-        const AobNearMatch& m = m_aobNear[i];
+        const AobNearMatch m = m_aobNear[i];
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
         ImGui::PushID(i);
@@ -7255,18 +7288,17 @@ void App::SaveSigList()
     std::wstring path = L"signatures.sig";
     if (!PickFile(m_hwnd, true, L"Signature list (*.sig)\0*.sig\0Text files\0*.txt\0All files\0*.*\0", L"sig", path))
         return;
-    std::ofstream f(path, std::ios::binary);
-    if (!f)
-    {
-        Log("Could not write the signature list");
-        return;
-    }
-    f << "# x90 signatures: name = pattern\n";
+    std::string text = "# x90 signatures: name = pattern\n";
     for (const auto& e : m_sigList)
     {
         std::string n = e.name;
         std::replace(n.begin(), n.end(), '=', '-');
-        f << n << " = " << e.pattern << "\n";
+        text += n + " = " + e.pattern + "\n";
+    }
+    if (!WriteTextFile(path, text))
+    {
+        Log("Could not write the signature list");
+        return;
     }
     Log("Saved " + std::to_string(m_sigList.size()) + " signatures");
 }
@@ -7322,12 +7354,18 @@ void App::DumpMemory(uint64_t base, uint64_t size, const std::string& suggestedN
     }
     std::vector<uint8_t> buf(1 << 20);
     uint64_t readTotal = 0;
-    for (uint64_t off = 0; off < size; off += buf.size())
+    bool written = true;
+    for (uint64_t off = 0; off < size && written; off += buf.size())
     {
         size_t n = (size_t)std::min<uint64_t>(buf.size(), size - off);
         readTotal += m_proc.Read(base + off, buf.data(), n);
-        fwrite(buf.data(), 1, n, f);
+        written = fwrite(buf.data(), 1, n, f) == n;
     }
-    fclose(f);
+    written = fclose(f) == 0 && written;
+    if (!written)
+    {
+        Log("Could not write the dump file (disk full?)");
+        return;
+    }
     Log("Dumped " + HumanSize(size) + " from " + ToHex(base) + " (" + HumanSize(readTotal) + " readable)");
 }

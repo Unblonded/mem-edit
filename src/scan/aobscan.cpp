@@ -331,6 +331,7 @@ void AobScanner::Reset()
         m_pendingReady = false;
         m_pending.clear();
     }
+    m_busy = false;
     m_results.clear();
     m_lastError.clear();
     m_truncated = false;
@@ -358,6 +359,7 @@ void AobScanner::Update()
     std::lock_guard<std::mutex> lk(m_mutex);
     if (!m_pendingReady) return;
     m_pendingReady = false;
+    m_busy = false; // here, not in Run(): Busy() stays true until the results are in m_results
     m_results = std::move(m_pending);
     m_pattern = m_pendingPattern;
     m_lastMs = m_pendingMs;
@@ -384,7 +386,6 @@ void AobScanner::Run(const Process* proc, AobPattern pattern, AobScanOptions opt
         m_pendingError = m_cancel ? "Scan cancelled - showing what was found so far." : "";
         m_pendingReady = true;
     }
-    m_busy = false;
 }
 
 std::vector<uint64_t> AobFind(const Process& proc, const AobPattern& pattern, const AobScanOptions& opts, size_t limit)

@@ -676,6 +676,9 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
         if (r.type == MEM_PRIVATE && !o.includePrivate) continue;
         if (r.type == MEM_MAPPED && !o.includeMapped) continue;
         uint64_t b = std::max(r.base, o.startAddress);
+        // Candidates are aligned relative to the chunk base: keep that on the step (a typed Start of
+        // ...1002 would otherwise test ...1002, ...1006 and miss every 4-aligned value).
+        if (c.step > 1) b = (b + c.step - 1) / c.step * c.step;
         uint64_t e = std::min(r.base + r.size, o.endAddress);
         if (b >= e) continue;
         for (uint64_t x = b; x < e; x += kChunk)
