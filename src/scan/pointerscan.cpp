@@ -144,7 +144,262 @@ struct PauseGuard
     void Release() { if (paused && proc) proc->Resume(); paused = false; }
     ~PauseGuard() { Release(); }
 };
+
+// Progress / cancel plumbing a job hands to the helpers below.
+struct JobCtl
+{
+    std::atomic<bool>& cancel;
+    std::atomic<uint64_t>& done;
+    std::atomic<uint64_t>& total;
+    std::function<void(const std::string&)> phase;
+};
+
+// The snapshot: every pointer-sized, pointer-aligned slot whose value lands in readable memory (unsorted).
+// False when cancelled.
+bool TakeSnapshot(Process& proc, const PointerScanOptions& o, std::vector<Entry>& map, PointerScanStats& st, JobCtl& ctl)
+{
+    const int ps = proc.PointerSize();
+    const uint64_t maxAddr = proc.MaxAddress();
+    // Which memory may hold a chain link, and which may be pointed at.
+    PauseGuard pause;
+    if (o.pauseTarget)
+    {
+        pause.Pause(proc);
+        st.paused = pause.paused;
+    }
+    const std::vector<RegionInfo> regions = proc.QueryRegions(true);
+    auto usable = [&](const RegionInfo& r) {
+        if (!IsReadable(r.protect)) return false;
+        if (o.skipCode && IsExecutable(r.protect) && !IsWritable(r.protect)) return false;
+        return r.base <= maxAddr;
+    };
+    std::vector<Span> pointable; // where a pointer value may land
+    for (const RegionInfo& r : regions)
+    {
+        if (!usable(r)) continue;
+        const uint64_t end = std::min(r.base + r.size, maxAddr + 1);
+        if (!pointable.empty() && pointable.back().end == r.base) pointable.back().end = end;
+        else pointable.push_back({ r.base, end });
+    }
+    struct Chunk { uint64_t base; size_t size; };
+    std::vector<Chunk> chunks;
+    uint64_t totalBytes = 0;
+    for (const RegionInfo& r : regions)
+    {
+        if (!usable(r)) continue;
+        if (r.type == MEM_MAPPED && !o.includeMapped) continue;
+        const uint64_t end = std::min(r.base + r.size, maxAddr + 1);
+        for (uint64_t x = r.base; x < end; x += kChunk)
+        {
+            const size_t sz = (size_t)std::min<uint64_t>(kChunk, end - x);
+            chunks.push_back({ x, sz });
+            totalBytes += sz;
+        }
+    }
+
+    ctl.phase("Reading memory");
+    ctl.done = 0;
+    ctl.total = std::max<uint64_t>(1, totalBytes);
+    std::vector<std::vector<Entry>> perChunk(chunks.size());
+    std::atomic<uint64_t> bytesRead{ 0 };
+    ParallelForWith<std::vector<uint8_t>>(chunks.size(), 64, [&](size_t ci, std::vector<uint8_t>& buf) {
+        if (ctl.cancel) return;
+        const Chunk& c = chunks[ci];
+        buf.resize(c.size);
+        // Pages that can't be read come back as zeros, which never pass the "points into memory" test.
+        const size_t got = proc.Read(c.base, buf.data(), c.size);
+        if (got)
+        {
+            bytesRead += got;
+            SpanFinder pf(pointable);
+            std::vector<Entry>& out = perChunk[ci];
+            const size_t limit = c.size - (size_t)ps; // chunk bases are page aligned, so slots are aligned
+            for (size_t off = 0; off <= limit; off += (size_t)ps)
+            {
+                uint64_t v = 0;
+                memcpy(&v, buf.data() + off, (size_t)ps); // little-endian, 4 or 8 bytes
+                if (pf.Contains(v)) out.push_back({ c.base + off, v });
+            }
+            out.shrink_to_fit();
+        }
+        ctl.done += c.size;
+    });
+    pause.Release();
+    st.bytesRead = bytesRead;
+    if (ctl.cancel) return false;
+
+    size_t n = 0;
+    for (const auto& c : perChunk) n += c.size();
+    map.clear();
+    map.reserve(n);
+    for (auto& c : perChunk) { map.insert(map.end(), c.begin(), c.end()); std::vector<Entry>().swap(c); }
+    return !ctl.cancel;
+}
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Pointer maps
+
+bool PointerMap::Read(uint64_t addr, uint64_t& v) const
+{
+    auto it = std::lower_bound(slots.begin(), slots.end(), addr);
+    if (it == slots.end() || *it != addr) return false;
+    v = values[it - slots.begin()];
+    return true;
+}
+
+bool PointerMap::BaseSlot(const PointerChain& ch, uint64_t& slot) const
+{
+    switch (ch.kind)
+    {
+    case PointerChain::Base::Module:
+        for (const Module& m : modules)
+            if (_stricmp(m.name.c_str(), ch.module.c_str()) == 0)
+            {
+                slot = (m.base + (uint64_t)ch.baseOffset) & Mask();
+                return true;
+            }
+        return false;
+    case PointerChain::Base::ThreadStack:
+        if (ch.thread < 0 || ch.thread >= (int)stackTops.size() || !stackTops[ch.thread]) return false;
+        slot = (stackTops[ch.thread] + (uint64_t)ch.baseOffset) & Mask();
+        return true;
+    default: return false; // an absolute address means nothing in another run
+    }
+}
+
+bool PointerMap::Resolve(const PointerChain& ch, uint64_t& resolved) const
+{
+    uint64_t t = 0;
+    if (ch.offsets.empty() || !BaseSlot(ch, t) || !Read(t, t)) return false;
+    for (size_t i = 0; i + 1 < ch.offsets.size(); i++)
+        if (!Read((t + (uint64_t)ch.offsets[i]) & Mask(), t)) return false;
+    resolved = (t + (uint64_t)ch.offsets.back()) & Mask();
+    return true;
+}
+
+// Binary, little-endian:
+//   "X90PMAP1"  u32 pointerSize  u32 0  u64 target  str process
+//   u32 modules: { str name, u64 base, u64 size }   u32 stacks: { u64 top }
+//   u64 n, then n slot addresses (sorted), then n values
+// (str = u32 length + bytes)
+static const char kMapMagic[8] = { 'X', '9', '0', 'P', 'M', 'A', 'P', '1' };
+
+namespace
+{
+struct MapWriter
+{
+    std::ofstream& f;
+    void U32(uint32_t v) { f.write((const char*)&v, 4); }
+    void U64(uint64_t v) { f.write((const char*)&v, 8); }
+    void Str(const std::string& s) { U32((uint32_t)s.size()); f.write(s.data(), (std::streamsize)s.size()); }
+};
+struct MapReader
+{
+    std::ifstream& f;
+    bool ok = true;
+    uint32_t U32() { uint32_t v = 0; ok = ok && (bool)f.read((char*)&v, 4); return v; }
+    uint64_t U64() { uint64_t v = 0; ok = ok && (bool)f.read((char*)&v, 8); return v; }
+    std::string Str()
+    {
+        const uint32_t n = U32();
+        if (!ok || n > 4096) { ok = false; return {}; }
+        std::string s(n, '\0');
+        ok = ok && (bool)f.read(s.data(), n);
+        return s;
+    }
+};
+
+// Reads the header up to and including the pointer count; leaves f at the slot array.
+bool ReadMapHeader(MapReader& r, PointerMapInfo& info, std::vector<PointerMap::Module>* mods,
+                   std::vector<uint64_t>* tops, std::string& error)
+{
+    char magic[8] = {};
+    if (!r.f.read(magic, 8) || memcmp(magic, kMapMagic, 8) != 0) { error = "not an x90 pointer map"; return false; }
+    info.pointerSize = (int)r.U32();
+    r.U32();
+    info.target = r.U64();
+    info.process = r.Str();
+    const uint32_t nm = r.U32();
+    if (!r.ok || (info.pointerSize != 4 && info.pointerSize != 8) || nm > 100000) { error = "damaged pointer map"; return false; }
+    for (uint32_t i = 0; i < nm && r.ok; i++)
+    {
+        PointerMap::Module m;
+        m.name = r.Str();
+        m.base = r.U64();
+        m.size = r.U64();
+        if (mods) mods->push_back(std::move(m));
+    }
+    const uint32_t ns = r.U32();
+    if (!r.ok || ns > 1000000) { error = "damaged pointer map"; return false; }
+    for (uint32_t i = 0; i < ns && r.ok; i++)
+    {
+        const uint64_t t = r.U64();
+        if (tops) tops->push_back(t);
+    }
+    info.pointers = r.U64();
+    if (!r.ok || info.pointers > (1ull << 36)) { error = "damaged pointer map"; return false; }
+    return true;
+}
+} // namespace
+
+bool PointerMap::Save(const std::wstring& path, std::string& error) const
+{
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) { error = "can't write the file"; return false; }
+    MapWriter w{ f };
+    f.write(kMapMagic, 8);
+    w.U32((uint32_t)info.pointerSize);
+    w.U32(0);
+    w.U64(info.target);
+    w.Str(info.process);
+    w.U32((uint32_t)modules.size());
+    for (const Module& m : modules) { w.Str(m.name); w.U64(m.base); w.U64(m.size); }
+    w.U32((uint32_t)stackTops.size());
+    for (uint64_t t : stackTops) w.U64(t);
+    w.U64(slots.size());
+    f.write((const char*)slots.data(), (std::streamsize)(slots.size() * 8));
+    f.write((const char*)values.data(), (std::streamsize)(values.size() * 8));
+    f.flush();
+    if (!f) { error = "writing the file failed (disk full?)"; return false; }
+    return true;
+}
+
+bool PointerMap::Load(const std::wstring& path, std::string& error)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { error = "can't open the file"; return false; }
+    MapReader r{ f };
+    PointerMap m;
+    if (!ReadMapHeader(r, m.info, &m.modules, &m.stackTops, error)) return false;
+    try
+    {
+        m.slots.resize((size_t)m.info.pointers);
+        m.values.resize((size_t)m.info.pointers);
+    }
+    catch (const std::bad_alloc&)
+    {
+        error = "not enough memory for the pointer map";
+        return false;
+    }
+    if (!f.read((char*)m.slots.data(), (std::streamsize)(m.slots.size() * 8)) ||
+        !f.read((char*)m.values.data(), (std::streamsize)(m.values.size() * 8)))
+    {
+        error = "the pointer map is cut short";
+        return false;
+    }
+    if (!std::is_sorted(m.slots.begin(), m.slots.end())) { error = "damaged pointer map"; return false; }
+    *this = std::move(m);
+    return true;
+}
+
+bool PointerMap::ReadInfo(const std::wstring& path, PointerMapInfo& info, std::string& error)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { error = "can't open the file"; return false; }
+    MapReader r{ f };
+    return ReadMapHeader(r, info, nullptr, nullptr, error);
+}
 
 // ---------------------------------------------------------------------------
 // PointerChain
@@ -334,6 +589,8 @@ bool PointerScanner::Start(const Process& proc, const PointerScanOptions& opts, 
         std::lock_guard<std::mutex> lk(m_mutex);
         m_phase = "Starting";
         m_jobRescan = false;
+        m_jobMap = false;
+        m_pendingNote.clear();
         m_pendingReady = false;
         m_pendingEnds = opts.endOffsets;
         m_pendingHasEnds = true;
@@ -373,6 +630,8 @@ bool PointerScanner::StartRescan(const Process& proc, Keep keep, std::string& er
         std::lock_guard<std::mutex> lk(m_mutex);
         m_phase = "Checking paths";
         m_jobRescan = true;
+        m_jobMap = false;
+        m_pendingNote.clear();
         m_pendingReady = false;
         m_pendingTarget = newTarget;
         m_pendingHasEnds = !ends.empty();
@@ -390,6 +649,51 @@ bool PointerScanner::StartRescanAddress(const Process& proc, uint64_t newTarget,
                                         const EndOffsets& ends)
 {
     return StartRescan(proc, [newTarget](const Process&, uint64_t r) { return r == newTarget; }, error, newTarget, ends);
+}
+
+bool PointerScanner::BeginJob(int kind, std::string& error)
+{
+    if (m_busy) { error = "A pointer scan is already running."; return false; }
+    if (m_thread.joinable()) m_thread.join();
+    m_cancel = false;
+    m_busy = true;
+    m_done = 0;
+    m_total = 1;
+    m_lastError.clear();
+    std::lock_guard<std::mutex> lk(m_mutex);
+    m_phase = kind == 2 ? "Reading memory" : "Checking paths";
+    m_jobRescan = kind == 1;
+    m_jobMap = kind == 2;
+    m_pendingNote.clear();
+    m_pendingReady = false;
+    m_pendingTarget = 0;
+    m_pendingHasEnds = false;
+    return true;
+}
+
+bool PointerScanner::StartCompareMaps(const std::vector<std::wstring>& maps, std::string& error)
+{
+    if (maps.empty()) { error = "Add a pointer map first."; return false; }
+    if (m_busy) { error = "A pointer scan is already running."; return false; }
+    if (m_results.empty()) { error = "No paths to check."; return false; }
+    if (!BeginJob(1, error)) return false;
+    m_rescanBefore = m_results.size();
+    std::vector<PointerChain> copy = m_results;
+    m_thread = std::thread([this, c = std::move(copy), maps]() mutable { RunCompareMaps(std::move(c), std::move(maps)); });
+    return true;
+}
+
+bool PointerScanner::StartSaveMap(const Process& proc, uint64_t target, const PointerScanOptions& opts,
+                                  const std::wstring& path, std::string& error)
+{
+    if (m_busy) { error = "A pointer scan is already running."; return false; }
+    if (!proc.IsOpen()) { error = "No process attached."; return false; }
+    if (target == 0) { error = "Enter the value's address (Target) first: the map remembers it."; return false; }
+    if (target > proc.MaxAddress()) { error = "The target is outside the process's address space."; return false; }
+    if (!BeginJob(2, error)) return false;
+    const DWORD pid = proc.Pid();
+    m_thread = std::thread([this, pid, target, opts, path]() { RunSaveMap(pid, target, opts, path); });
+    return true;
 }
 
 void PointerScanner::Finish(std::unique_ptr<std::vector<PointerChain>> res, const PointerScanStats* stats, double ms,
@@ -415,6 +719,8 @@ bool PointerScanner::Update()
     std::lock_guard<std::mutex> lk(m_mutex);
     m_pendingReady = false;
     m_lastWasRescan = m_jobRescan;
+    m_lastWasMap = m_jobMap;
+    m_lastNote = m_pendingNote;
     if (m_pending)
     {
         m_results = std::move(*m_pending);
@@ -523,83 +829,34 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
         statics.erase(std::remove_if(statics.begin(), statics.end(), [](const StaticRange& r) { return r.base >= r.end; }),
                       statics.end());
 
-        // --- Snapshot: which memory may hold a chain link, and which may be pointed at. ---
-        PauseGuard pause;
-        if (o.pauseTarget)
+        // Pointer maps from earlier runs, loaded first so a bad file fails before the long part.
+        std::vector<PointerMap> cmaps(o.compareMaps.size());
+        for (size_t i = 0; i < cmaps.size(); i++)
         {
-            pause.Pause(proc);
-            st.paused = pause.paused;
-        }
-        const std::vector<RegionInfo> regions = proc.QueryRegions(true);
-        auto usable = [&](const RegionInfo& r) {
-            if (!IsReadable(r.protect)) return false;
-            if (o.skipCode && IsExecutable(r.protect) && !IsWritable(r.protect)) return false;
-            return r.base <= maxAddr;
-        };
-        std::vector<Span> pointable; // where a pointer value may land
-        for (const RegionInfo& r : regions)
-        {
-            if (!usable(r)) continue;
-            const uint64_t end = std::min(r.base + r.size, maxAddr + 1);
-            if (!pointable.empty() && pointable.back().end == r.base) pointable.back().end = end;
-            else pointable.push_back({ r.base, end });
-        }
-        struct Chunk { uint64_t base; size_t size; };
-        std::vector<Chunk> chunks;
-        uint64_t totalBytes = 0;
-        for (const RegionInfo& r : regions)
-        {
-            if (!usable(r)) continue;
-            if (r.type == MEM_MAPPED && !o.includeMapped) continue;
-            const uint64_t end = std::min(r.base + r.size, maxAddr + 1);
-            for (uint64_t x = r.base; x < end; x += kChunk)
+            SetPhase("Loading pointer map " + std::to_string(i + 1));
+            std::string e;
+            if (!cmaps[i].Load(o.compareMaps[i], e))
             {
-                const size_t sz = (size_t)std::min<uint64_t>(kChunk, end - x);
-                chunks.push_back({ x, sz });
-                totalBytes += sz;
+                Finish(nullptr, nullptr, elapsed(), "Pointer map " + std::to_string(i + 1) + ": " + e, 0);
+                return;
             }
+            if (cmaps[i].info.pointerSize != ps)
+            {
+                Finish(nullptr, nullptr, elapsed(),
+                       "Pointer map " + std::to_string(i + 1) + " is from a " + (cmaps[i].info.pointerSize == 8 ? "64" : "32") +
+                           "-bit game, this one is " + (ps == 8 ? "64" : "32") + "-bit.", 0);
+                return;
+            }
+            if (m_cancel) { Finish(nullptr, nullptr, elapsed(), "Scan cancelled", 0); return; }
         }
+        st.mapsCompared = (int)cmaps.size();
 
-        SetPhase("Reading memory");
-        m_done = 0;
-        m_total = std::max<uint64_t>(1, totalBytes);
-        std::vector<std::vector<Entry>> perChunk(chunks.size());
-        std::atomic<uint64_t> bytesRead{ 0 };
-        ParallelForWith<std::vector<uint8_t>>(chunks.size(), 64, [&](size_t ci, std::vector<uint8_t>& buf) {
-            if (m_cancel) return;
-            const Chunk& c = chunks[ci];
-            buf.resize(c.size);
-            // Pages that can't be read come back as zeros, which never pass the "points into memory" test.
-            const size_t got = proc.Read(c.base, buf.data(), c.size);
-            if (got)
-            {
-                bytesRead += got;
-                SpanFinder pf(pointable);
-                std::vector<Entry>& out = perChunk[ci];
-                const size_t limit = c.size - (size_t)ps; // chunk bases are page aligned, so slots are aligned
-                for (size_t off = 0; off <= limit; off += (size_t)ps)
-                {
-                    uint64_t v = 0;
-                    memcpy(&v, buf.data() + off, (size_t)ps); // little-endian, 4 or 8 bytes
-                    if (pf.Contains(v)) out.push_back({ c.base + off, v });
-                }
-                out.shrink_to_fit();
-            }
-            m_done += c.size;
-        });
-        pause.Release();
-        st.bytesRead = bytesRead;
-        if (m_cancel) { Finish(nullptr, nullptr, elapsed(), "Scan cancelled", 0); return; }
+        // --- Snapshot ---
+        std::vector<Entry> map;
+        JobCtl ctl{ m_cancel, m_done, m_total, [this](const std::string& p) { SetPhase(p); } };
+        if (!TakeSnapshot(proc, o, map, st, ctl)) { Finish(nullptr, nullptr, elapsed(), "Scan cancelled", 0); return; }
 
         SetPhase("Sorting pointers");
-        std::vector<Entry> map;
-        {
-            size_t n = 0;
-            for (const auto& c : perChunk) n += c.size();
-            map.reserve(n);
-            for (auto& c : perChunk) { map.insert(map.end(), c.begin(), c.end()); std::vector<Entry>().swap(c); }
-            std::vector<std::vector<Entry>>().swap(perChunk);
-        }
         std::sort(std::execution::par_unseq, map.begin(), map.end(),
                   [](const Entry& a, const Entry& b) { return a.v != b.v ? a.v < b.v : a.l < b.l; });
         st.mapSize = map.size();
@@ -718,6 +975,23 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
                                       // longer spelling of the path without the loop (linked lists), skip it
         bool full = false;
 
+        // Pointer maps: mapVal[d * nm + m] is what map m reads after d links of the current walk (d = 0: the
+        // base slot's value). A link that isn't in a map ends that branch; a finished path must land on the
+        // map's target.
+        const size_t nm = cmaps.size();
+        const uint64_t pmask = ps == 8 ? ~0ull : 0xFFFFFFFFull;
+        std::vector<uint64_t> mapVal((size_t)(o.maxDepth + 2) * std::max<size_t>(1, nm));
+        int topLevel = 0;
+        auto mapsAccept = [&](int d, int64_t off, bool leaf) {
+            for (size_t m = 0; m < nm; m++)
+            {
+                const uint64_t a = (mapVal[(size_t)d * nm + m] + (uint64_t)off) & pmask;
+                if (leaf) { if (a != cmaps[m].info.target) return false; }
+                else if (!cmaps[m].Read(a, mapVal[(size_t)(d + 1) * nm + m])) return false;
+            }
+            return true;
+        };
+
         // Walk from node idx of level j down to the target, appending one offset per level.
         std::function<void(int, size_t)> walk = [&](int j, size_t idx) {
             if (full || m_cancel) return;
@@ -731,6 +1005,7 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
                 const size_t ci = a - below.nodes.begin();
                 if (j - 1 >= 1 && o.stopAtStatic && below.isStatic[ci]) continue;
                 if (std::find(onPath.begin(), onPath.end(), a->l) != onPath.end()) continue;
+                if (nm && !mapsAccept(topLevel - j, (int64_t)(a->l - n.v), j - 1 == 0)) continue;
                 offs.push_back((int64_t)(a->l - n.v));
                 if (j - 1 == 0)
                 {
@@ -756,29 +1031,42 @@ void PointerScanner::Run(DWORD pid, PointerScanOptions o)
             for (size_t i = 0; i < lv.nodes.size() && !full && !m_cancel; i++)
             {
                 if (!lv.isStatic[i]) continue;
-                const size_t first = out->size();
-                onPath.assign(1, lv.nodes[i].l);
-                walk(k, i);
-                // Fill in the base of every path this static slot produced.
+                // The base every path from this static slot gets.
                 const uint64_t l = lv.nodes[i].l;
                 const StaticRange& r = statics[FindStatic(statics, l)];
+                PointerChain proto;
+                proto.base = l;
+                proto.resolved = o.target;
+                if (r.stack)
+                {
+                    proto.kind = PointerChain::Base::ThreadStack;
+                    proto.thread = r.index;
+                    proto.baseOffset = (int64_t)(l - r.anchor); // negative: below the stack top
+                }
+                else
+                {
+                    proto.kind = PointerChain::Base::Module;
+                    proto.module = mods[r.index].name;
+                    proto.baseOffset = (int64_t)(l - r.anchor);
+                }
+                // In every map, the same base must hold a pointer, or nothing from here can pass.
+                bool inMaps = true;
+                for (size_t m = 0; m < nm && inMaps; m++)
+                {
+                    uint64_t slot = 0;
+                    inMaps = cmaps[m].BaseSlot(proto, slot) && cmaps[m].Read(slot, mapVal[m]);
+                }
+                if (!inMaps) continue;
+                const size_t first = out->size();
+                onPath.assign(1, l);
+                topLevel = k;
+                walk(k, i);
                 for (size_t p = first; p < out->size(); p++)
                 {
                     PointerChain& ch = (*out)[p];
-                    ch.base = l;
-                    ch.resolved = o.target;
-                    if (r.stack)
-                    {
-                        ch.kind = PointerChain::Base::ThreadStack;
-                        ch.thread = r.index;
-                        ch.baseOffset = (int64_t)(l - r.anchor); // negative: below the stack top
-                    }
-                    else
-                    {
-                        ch.kind = PointerChain::Base::Module;
-                        ch.module = mods[r.index].name;
-                        ch.baseOffset = (int64_t)(l - r.anchor);
-                    }
+                    std::vector<int64_t> o2 = std::move(ch.offsets);
+                    ch = proto;
+                    ch.offsets = std::move(o2);
                 }
             }
         }
@@ -870,6 +1158,100 @@ void PointerScanner::RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep
     catch (const std::bad_alloc&)
     {
         Finish(nullptr, nullptr, elapsed(), "Out of memory", 0);
+    }
+}
+
+void PointerScanner::RunCompareMaps(std::vector<PointerChain> chains, std::vector<std::wstring> maps)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    try
+    {
+        std::vector<uint8_t> ok(chains.size(), 1);
+        for (size_t mi = 0; mi < maps.size(); mi++)
+        {
+            SetPhase("Loading pointer map " + std::to_string(mi + 1) + " of " + std::to_string(maps.size()));
+            PointerMap map;
+            std::string e;
+            if (!map.Load(maps[mi], e))
+            {
+                Finish(nullptr, nullptr, elapsed(), "Pointer map " + std::to_string(mi + 1) + ": " + e, 0);
+                return;
+            }
+            if (m_cancel) break;
+            SetPhase("Checking paths in map " + std::to_string(mi + 1) + " of " + std::to_string(maps.size()));
+            m_done = 0;
+            m_total = std::max<uint64_t>(1, chains.size());
+            ParallelFor((chains.size() + 1023) / 1024, 32, [&](size_t blk) {
+                const size_t b = blk * 1024, e2 = std::min(chains.size(), b + 1024);
+                for (size_t i = b; i < e2 && !m_cancel; i++)
+                {
+                    if (!ok[i]) continue;
+                    uint64_t r = 0;
+                    ok[i] = map.Resolve(chains[i], r) && r == map.info.target;
+                }
+                m_done += e2 - b;
+            });
+            if (m_cancel) break;
+        }
+        if (m_cancel) { Finish(nullptr, nullptr, elapsed(), "Check cancelled", 0); return; }
+        auto out = std::make_unique<std::vector<PointerChain>>();
+        for (size_t i = 0; i < chains.size(); i++)
+            if (ok[i]) out->push_back(std::move(chains[i]));
+        Finish(std::move(out), nullptr, elapsed(), std::string(), 0);
+    }
+    catch (const std::bad_alloc&)
+    {
+        Finish(nullptr, nullptr, elapsed(), "Out of memory", 0);
+    }
+}
+
+void PointerScanner::RunSaveMap(DWORD pid, uint64_t target, PointerScanOptions o, std::wstring path)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    try
+    {
+        Process proc;
+        std::string err;
+        if (!proc.Open(pid, err) || !proc.IsAlive())
+        {
+            Finish(nullptr, nullptr, elapsed(), "The process is gone" + (err.empty() ? std::string() : ": " + err), 0);
+            return;
+        }
+        PointerMap pm;
+        pm.info.process = proc.Name();
+        pm.info.pointerSize = proc.PointerSize();
+        pm.info.target = target;
+        for (const ModuleInfo& m : proc.Modules()) pm.modules.push_back({ m.name, m.base, m.size });
+        pm.stackTops = proc.ThreadStackTops();
+
+        std::vector<Entry> map;
+        PointerScanStats st;
+        JobCtl ctl{ m_cancel, m_done, m_total, [this](const std::string& p) { SetPhase(p); } };
+        if (!TakeSnapshot(proc, o, map, st, ctl)) { Finish(nullptr, nullptr, elapsed(), "Cancelled", 0); return; }
+        SetPhase("Sorting pointers");
+        std::sort(std::execution::par_unseq, map.begin(), map.end(), [](const Entry& a, const Entry& b) { return a.l < b.l; });
+        pm.slots.resize(map.size());
+        pm.values.resize(map.size());
+        for (size_t i = 0; i < map.size(); i++) { pm.slots[i] = map[i].l; pm.values[i] = map[i].v; }
+        std::vector<Entry>().swap(map);
+        pm.info.pointers = pm.slots.size();
+
+        SetPhase("Writing the file");
+        if (!pm.Save(path, err)) { Finish(nullptr, nullptr, elapsed(), "Could not save the pointer map: " + err, 0); return; }
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            char sz[32];
+            snprintf(sz, sizeof(sz), "%.1f MB", (double)pm.slots.size() * 16 / (1024.0 * 1024.0));
+            m_pendingNote = "Pointer map saved: " + std::to_string(pm.slots.size()) + " pointers (" + sz + "), value at " +
+                            ToHex(target) + (st.paused ? ", game paused" : "");
+        }
+        Finish(nullptr, nullptr, elapsed(), std::string(), 0);
+    }
+    catch (const std::bad_alloc&)
+    {
+        Finish(nullptr, nullptr, elapsed(), "Out of memory while taking the pointer map", 0);
     }
 }
 
