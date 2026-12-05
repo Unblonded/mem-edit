@@ -363,12 +363,7 @@ void App::UpdateGeneratedHeaders()
     const double now = ImGui::GetTime();
     if (now - m_genHeadersAt < 1.0) return;
     m_genHeadersAt = now;
-    if (!m_structsLoaded)
-    {
-        m_structs = LoadStructs(DataPath(L"structs.txt", L"x90_structs.txt").c_str());
-        for (auto& s : m_structs) m_structNextId = std::max(m_structNextId, s.id + 1);
-        m_structsLoaded = true;
-    }
+    LoadStructsOnce();
     const std::wstring dir = DataDir() + L"\\include";
     CreateDirectoryW(DataDir().c_str(), nullptr);
     CreateDirectoryW(dir.c_str(), nullptr);

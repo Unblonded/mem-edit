@@ -31,6 +31,10 @@ void PrepareWindow(const char* name);
 // PrepareWindow + a first-use size + Begin. False when the window is collapsed or hidden: it has
 // already been ended then, so the caller just returns. Otherwise the caller calls ImGui::End().
 bool BeginPanel(const char* name, bool* open, const ImVec2& firstSize = ImVec2(0, 0), ImGuiWindowFlags flags = 0);
+// Panels kept in front of the main window when popped out (right-click a panel's title bar or tab
+// > Keep on top of x90). Keyed by the window's ### id; the app saves the list with its settings.
+const std::vector<std::string>& OnTopPanels();
+void SetOnTopPanels(const std::vector<std::string>& ids);
 // Back to the main window's scale, for things not tied to one window (modal popups, end of frame).
 void PrepareMain();
 // Extra zoom the user picked (1 = none), on top of the per-monitor DPI scale.

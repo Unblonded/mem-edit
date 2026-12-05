@@ -697,6 +697,12 @@ void App::RegisterSettings()
         else if (strncmp(line, "CppIncludeDirs=", 15) == 0) app->m_cppIncludeDirs = line + 15;
         else if (strncmp(line, "CppLibDirs=", 11) == 0) app->m_cppLibDirs = line + 11;
         else if (strncmp(line, "CppLibs=", 8) == 0) app->m_cppLibs = line + 8;
+        else if (strncmp(line, "OnTopPanel=", 11) == 0 && line[11])
+        {
+            std::vector<std::string> ids = Glass::OnTopPanels();
+            if (std::find(ids.begin(), ids.end(), line + 11) == ids.end()) ids.push_back(line + 11);
+            Glass::SetOnTopPanels(ids);
+        }
         else if (strncmp(line, "PtrMaxOffset=", 13) == 0)
             snprintf(app->m_ptrMaxOffset, sizeof(app->m_ptrMaxOffset), "%s", line + 13);
         else if (strncmp(line, "PtrEndOffsets=", 14) == 0)
@@ -739,6 +745,7 @@ void App::RegisterSettings()
         if (!app->m_cppTabs.empty()) out->appendf("CppTabActive=%d\n", app->m_cppActive);
         out->appendf("CppIncludeDirs=%s\nCppLibDirs=%s\nCppLibs=%s\n", app->m_cppIncludeDirs.c_str(),
                      app->m_cppLibDirs.c_str(), app->m_cppLibs.c_str());
+        for (const std::string& id : Glass::OnTopPanels()) out->appendf("OnTopPanel=%s\n", id.c_str());
         for (const SavedSetting& s : const_cast<App*>(app)->SettingsTable())
             out->appendf("%s=%d\n", s.key, s.b ? (*s.b ? 1 : 0) : *s.i);
         out->append("\n");
@@ -789,7 +796,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         I("OverlayShow", m_ovlShow, 0, 0x1FF), I("OverlayCorner", m_ovlCorner, 0, 3),
         I("OverlaySize", m_ovlScalePct, 50, 300), I("OverlayBackground", m_ovlOpacity, 0, 255),
         B("OverlayOnlyFocused", m_ovlOnlyFocused), I("OverlayMenuKey", m_ovlMenuKey, 1, 254),
-        I("TablePanelHeight", m_tablePanelH, 0, 4000),
+        I("TablePanelHeight", m_tablePanelH, 0, 4000), I("CppOutputHeight", m_cppOutPx, 40, 3000),
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
         I("UiZoom", m_uiZoom, 75, 150), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
@@ -820,6 +827,11 @@ uint64_t App::SettingsHash()
         for (char c : t.file) mix((uint8_t)c);
     }
     mix((uint64_t)m_cppActive);
+    for (const std::string& id : Glass::OnTopPanels())
+    {
+        for (char c : id) mix((uint8_t)c);
+        mix('|');
+    }
     for (const std::string* s : { &m_cppIncludeDirs, &m_cppLibDirs, &m_cppLibs })
     {
         for (char c : *s) mix((uint8_t)c);
@@ -5514,12 +5526,31 @@ void App::DrawCppHooks()
     ImGui::Separator();
 
     // --- Editor (top) and output (bottom) ---
-    const float outH = m_cppOutputOut ? 0.f : Px(150) + ImGui::GetFrameHeightWithSpacing();
-    float editH = ImGui::GetContentRegionAvail().y - outH;
+    // The output's height is the user's: drag the bar between the editor and the output.
+    const float splitH = Px(7);
+    const float avail = ImGui::GetContentRegionAvail().y;
+    const float chrome = ImGui::GetFrameHeightWithSpacing() + splitH + ImGui::GetStyle().ItemSpacing.y;
+    float outBody = std::min(Px((float)m_cppOutPx), std::max(Px(40), avail - chrome - Px(100)));
+    const float outH = m_cppOutputOut ? 0.f : outBody + chrome;
+    float editH = avail - outH;
     if (editH < Px(100)) editH = Px(100);
     const bool edited = CodeBox("##cppeditor", m_cppSource, ImVec2(-FLT_MIN, editH), 0, m_cppErrorLine, m_cppScrollToError);
     m_cppScrollToError = false;
     if (edited) m_cppSaveAt = ImGui::GetTime() + 1.0;
+    if (!m_cppOutputOut)
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImGui::InvisibleButton("##cppsplit", ImVec2(w, splitH));
+        const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        if (ImGui::IsItemActive() && ImGui::GetIO().MouseDelta.y != 0.f)
+            m_cppOutPx = ImClamp((int)(m_cppOutPx - ImGui::GetIO().MouseDelta.y / Px(1)), 40, 3000);
+        const float y = IM_ROUND(p.y + splitH * 0.5f);
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x + w * 0.42f, y), ImVec2(p.x + w * 0.58f, y),
+                                            ImGui::GetColorU32(hot ? ImGuiCol_Text : ImGuiCol_TextDisabled, hot ? 0.9f : 0.5f), Px(2));
+        ImGui::SetItemTooltip("Drag to resize the output");
+    }
 
     DrawCppWatches(*m_cpp);
     if (!m_cppOutputOut) DrawCppOutput();

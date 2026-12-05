@@ -320,6 +320,7 @@ private:
     int m_cppRenameTab = -1;               // tab being renamed
     char m_cppRenameBuf[64] = "";
     bool m_cppOutputOut = false;           // output shown in its own (dockable) window
+    int m_cppOutPx = 150;                  // height of the output under the editor (unscaled pixels; drag to resize)
     std::string m_cppIncludeDirs, m_cppLibDirs, m_cppLibs; // extra build folders/libraries (';'-separated)
     bool m_cppWarnings = true;      // Settings > C++ Hooks: compile with /W3 (on) or /W0 (off)
     bool m_cppLiveCheck = true;     // Settings > C++ Hooks: check the code in the background while typing
@@ -418,6 +419,7 @@ private:
     // Structure dissector (structview.cpp)
     void DrawStructures();
     void OpenStructure(uint64_t address);                    // dissect `address` in a (new) tab
+    void LoadStructsOnce();                                  // structs.txt, before anything adds a tab
     // Shared right-click groups, so every window offers the same actions with the same labels.
     // Data: browse, dissect, graph, pointer scan, find what writes / accesses (size > 0).
     void DrawAddressTools(uint64_t address, ValueType type, int size, bool browse = true);

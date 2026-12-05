@@ -369,10 +369,16 @@ std::string Process::Symbolize(uint64_t address) const
     ModuleInfo m;
     if (ModuleFromAddress(address, m))
     {
-        // Quote names the expression parser would otherwise split (spaces, dashes...).
-        bool plain = true;
-        for (char c : m.name)
-            if (!isalnum((unsigned char)c) && c != '_' && c != '.') plain = false;
+        // Quote names the expression parser would otherwise split (spaces, brackets...). A dash
+        // between letters is fine: the parser takes the longest dashed name that is a module.
+        bool plain = !m.name.empty() && m.name[0] != '-';
+        for (size_t i = 0; i < m.name.size(); i++)
+        {
+            const char c = m.name[i];
+            if (isalnum((unsigned char)c) || c == '_' || c == '.') continue;
+            if (c == '-' && i + 1 < m.name.size() && (isalnum((unsigned char)m.name[i + 1]) || m.name[i + 1] == '_')) continue;
+            plain = false;
+        }
         std::string name = plain ? m.name : "\"" + m.name + "\"";
         return name + "+" + ToHex(address - m.base);
     }

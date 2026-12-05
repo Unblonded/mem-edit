@@ -200,11 +200,70 @@ void InitDpi(float mainDpi, float atlasDpi)
     g_dpiReady = true;
 }
 
+namespace
+{
+std::vector<std::string> g_onTop; // ### ids of the panels kept in front of the main window
+
+std::string PanelId(const char* name)
+{
+    const char* hash = strstr(name, "###");
+    return hash ? std::string(hash + 3) : std::string(name);
+}
+
+bool IsOnTop(const std::string& id)
+{
+    return std::find(g_onTop.begin(), g_onTop.end(), id) != g_onTop.end();
+}
+
+// Right-click on the panel's title bar (or its tab when docked): window options.
+void PanelMenu(const std::string& id)
+{
+    ImGuiContext& g = *GImGui;
+    ImGuiWindow* w = g.CurrentWindow;
+    const bool docked = w->DockIsActive;
+    if (!docked && (w->Flags & ImGuiWindowFlags_NoTitleBar)) return;
+    const ImRect bar = docked ? w->DC.DockTabItemRect : w->TitleBarRect();
+    const bool overThis = g.HoveredWindow && (g.HoveredWindow == w || (docked && w->DockNode && g.HoveredWindow == w->DockNode->HostWindow));
+    if (overThis && g.MouseViewport == w->Viewport && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+        ImGui::IsMouseHoveringRect(bar.Min, bar.Max, false) && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
+        ImGui::OpenPopup("##x90panelmenu");
+    if (ImGui::BeginPopup("##x90panelmenu"))
+    {
+        const bool on = IsOnTop(id);
+        if (ImGui::MenuItem("Keep on top of x90", nullptr, on))
+        {
+            if (on) g_onTop.erase(std::find(g_onTop.begin(), g_onTop.end(), id));
+            else g_onTop.push_back(id);
+        }
+        ImGui::TextDisabled(w->Viewport == ImGui::GetMainViewport() ? "Applies once the panel is dragged out of x90"
+                                                                    : "Stays in front of the main window");
+        ImGui::EndPopup();
+    }
+}
+} // namespace
+
+const std::vector<std::string>& OnTopPanels()
+{
+    return g_onTop;
+}
+
+void SetOnTopPanels(const std::vector<std::string>& ids)
+{
+    g_onTop = ids;
+}
+
 bool BeginPanel(const char* name, bool* open, const ImVec2& firstSize, ImGuiWindowFlags flags)
 {
     PrepareWindow(name);
     if (firstSize.x > 0.f) ImGui::SetNextWindowSize(firstSize, ImGuiCond_FirstUseEver);
-    if (ImGui::Begin(name, open, flags)) return true;
+    // Popped out, an "on top" panel's OS window is owned by the main window, so it stays in front of it.
+    const std::string id = PanelId(name);
+    ImGuiWindowClass wc;
+    wc.ParentViewportId = IsOnTop(id) ? ImGui::GetMainViewport()->ID : 0;
+    ImGui::SetNextWindowClass(&wc);
+    const bool visible = ImGui::Begin(name, open, flags);
+    PanelMenu(id);
+    if (visible) return true;
     ImGui::End();
     return false;
 }

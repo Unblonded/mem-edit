@@ -163,9 +163,18 @@ bool Disclosure(bool open)
 }
 } // namespace
 
+void App::LoadStructsOnce()
+{
+    if (m_structsLoaded) return;
+    m_structs = LoadStructs(StructFile().c_str());
+    for (auto& s : m_structs) m_structNextId = std::max(m_structNextId, s.id + 1);
+    m_structsLoaded = true;
+}
+
 void App::OpenStructure(uint64_t address)
 {
     if (m_structDrawing) { m_structOpenQueue.push_back({ address, false }); return; }
+    LoadStructsOnce(); // loading later would replace the tab made here
     m_showStructs = true;
     // Reuse an empty tab, otherwise open a new one.
     StructDef* target = nullptr;
@@ -198,6 +207,7 @@ void App::StructFlushSave()
 void App::NewStructTab(uint64_t address)
 {
     if (m_structDrawing) { m_structOpenQueue.push_back({ address, true }); return; }
+    LoadStructsOnce();
     m_structs.push_back(StructDef{});
     StructDef& d = m_structs.back();
     d.id = m_structNextId++;
@@ -431,12 +441,7 @@ std::string App::CachedRtti(uint64_t obj)
 
 void App::DrawStructures()
 {
-    if (!m_structsLoaded)
-    {
-        m_structs = LoadStructs(StructFile().c_str());
-        for (auto& s : m_structs) m_structNextId = std::max(m_structNextId, s.id + 1);
-        m_structsLoaded = true;
-    }
+    LoadStructsOnce();
 
     if (!Glass::BeginPanel(kWinStruct, &m_showStructs, ImVec2(Px(760), Px(560)))) return;
 
