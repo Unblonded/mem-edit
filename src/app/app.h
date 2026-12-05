@@ -698,6 +698,12 @@ private:
     std::vector<char> m_ptrSelected; // per-result selection flag (index-aligned to results)
     std::vector<int> m_ptrOrder;     // display order (sorted) into results
     int m_ptrAnchor = -1;            // last-clicked display row, for shift-range select
+    bool m_ptrViewDirty = false;     // re-sort on the next frame (value type changed, Refresh clicked)
+    // Pointer maps from earlier runs of the game (Cheat Engine's "compare with pointermaps").
+    struct PtrMapFile { std::wstring path; PointerMapInfo info; };
+    std::vector<PtrMapFile> m_ptrMaps;
+    bool m_ptrUseMaps = true;        // new scans keep only paths that work in every map
+    void DrawPointerMaps(bool busy, bool attached);
 
     // AOB (array of bytes) scan, signature maker and signature list
     AobScanner m_aob;

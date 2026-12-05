@@ -51,8 +51,11 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
   Cheat Engine's "pointers must end with specific offsets") takes the offsets a path must end with, e.g. `8, ?, 18`
   (the last one from "find what writes"); each given offset prunes a whole level of the search, and rescans apply it
   too. After the game restarts, *Keep still-valid* keeps only the paths that
-  still reach it, by its new address or just by the value it holds now (no need to find the address again). Paths
-  save to / load from `.x90p` files, so they survive closing x90 too. `tests\build_pointerscan_test.ps1` checks it
+  still reach it, by its new address or just by the value it holds now (no need to find the address again).
+  *Pointer maps* (like Cheat Engine's pointermaps): *Save map* stores every pointer in the game plus the value's
+  address in a `.x90pm` file; save one per run of the game, add them, and a scan keeps only the paths that also
+  lead to the value in every map (checked link by link while collecting, so junk branches are cut early).
+  Results sort by any column, Value included. Paths save to / load from `.x90p` files, so they survive closing x90 too. `tests\build_pointerscan_test.ps1` checks it
   against TestTarget (and an independent brute-force search).
 - **Cheat tables** – x90 remembers the table you used with each game and opens it again when you attach (a setting).
   When a game update breaks an `aobscan` signature, the signature check finds the closest code now and offers to

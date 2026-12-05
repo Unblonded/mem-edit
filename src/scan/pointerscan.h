@@ -48,6 +48,40 @@ struct PointerChain
     std::string Expression() const;
 };
 
+// A pointer map (Cheat Engine's "pointermap"): every pointer in the game at one moment, where its modules
+// and thread stacks were then, and the address the value had then. Saved in one run of the game and used
+// in a later one: a path that leads to the value in the live game AND in every saved map is very likely
+// the real one, since junk paths rarely survive a restart. A map is just memory, so it needs no game.
+struct PointerMapInfo
+{
+    std::string process;
+    int pointerSize = 8;
+    uint64_t target = 0;             // the value's address when the map was taken
+    uint64_t pointers = 0;
+};
+
+struct PointerMap
+{
+    PointerMapInfo info;
+    struct Module { std::string name; uint64_t base = 0, size = 0; };
+    std::vector<Module> modules;
+    std::vector<uint64_t> stackTops; // every thread's, in creation order (THREADSTACKn)
+    std::vector<uint64_t> slots;     // pointer slots, sorted by address
+    std::vector<uint64_t> values;    // values[i]: what slots[i] held
+
+    // What the slot at addr held (false: not a pointer in the map).
+    bool Read(uint64_t addr, uint64_t& v) const;
+    // Where a path's base slot was in this map (false: its module or thread isn't in it).
+    bool BaseSlot(const PointerChain& ch, uint64_t& slot) const;
+    // Where the path led when the map was taken.
+    bool Resolve(const PointerChain& ch, uint64_t& resolved) const;
+    uint64_t Mask() const { return info.pointerSize == 8 ? ~0ull : 0xFFFFFFFFull; }
+
+    bool Save(const std::wstring& path, std::string& error) const;
+    bool Load(const std::wstring& path, std::string& error);
+    static bool ReadInfo(const std::wstring& path, PointerMapInfo& info, std::string& error); // header only
+};
+
 struct PointerScanOptions
 {
     uint64_t target = 0;
@@ -61,6 +95,10 @@ struct PointerScanOptions
     // treated as bases (a path that short can't end with every given offset).
     EndOffsets endOffsets;
     size_t maxResults = 100000;      // paths kept (shortest first); the total is still counted
+    // Pointer maps from earlier runs of the game (files from SaveMap): only paths that also lead to each
+    // map's target in that map are collected. Checked while collecting, a link at a time, so a branch
+    // that breaks in a map is never followed and maxResults only counts paths that pass.
+    std::vector<std::wstring> compareMaps;
 
     // Bases
     bool threadStacks = false;       // also accept slots near the top of a thread's stack as bases
@@ -91,6 +129,7 @@ struct PointerScanStats
     bool truncatedNodes = false;     // node cap hit
     bool paused = false;             // the snapshot was taken with the game suspended
     int threadStacks = 0;            // stacks used as bases
+    int mapsCompared = 0;            // pointer maps every collected path also had to work in
 };
 
 // Finds pointer paths to an address: snapshot every pointer in the target, then walk backwards one
@@ -114,6 +153,16 @@ public:
                      const EndOffsets& ends = {});
     // Convenience: keep the paths that now lead exactly to newTarget.
     bool StartRescanAddress(const Process& proc, uint64_t newTarget, std::string& error, const EndOffsets& ends = {});
+    // Background: keep the paths that lead to each map's target in that map (no game needed). Counts as a
+    // rescan (LastWasRescan, RescanBefore).
+    bool StartCompareMaps(const std::vector<std::wstring>& maps, std::string& error);
+    // Background: snapshot every pointer in the game (memory options from `opts`: skipCode, includeMapped,
+    // pauseTarget) and save it as a pointer map with `target` as the value's address. Results don't change;
+    // LastNote() says what was saved.
+    bool StartSaveMap(const Process& proc, uint64_t target, const PointerScanOptions& opts, const std::wstring& path,
+                      std::string& error);
+    const std::string& LastNote() const { return m_lastNote; }
+    bool LastWasMap() const { return m_lastWasMap; }
 
     void Cancel();
     // Call once per frame. Returns true on the frame a job (scan or rescan) finished and its results
@@ -154,6 +203,9 @@ public:
 private:
     void Run(DWORD pid, PointerScanOptions opts);
     void RunRescan(DWORD pid, std::vector<PointerChain> chains, Keep keep, EndOffsets ends);
+    void RunCompareMaps(std::vector<PointerChain> chains, std::vector<std::wstring> maps);
+    void RunSaveMap(DWORD pid, uint64_t target, PointerScanOptions opts, std::wstring path);
+    bool BeginJob(int kind, std::string& error); // 0 scan, 1 rescan, 2 map
     void SetPhase(const std::string& p);
     void Finish(std::unique_ptr<std::vector<PointerChain>> res, const PointerScanStats* stats, double ms,
                 const std::string& error, uint64_t target);
@@ -165,6 +217,8 @@ private:
     uint64_t m_generation = 0;
     size_t m_rescanBefore = 0;
     bool m_lastWasRescan = false;
+    bool m_lastWasMap = false;
+    std::string m_lastNote;
 
     std::atomic<bool> m_busy{ false };
     std::atomic<bool> m_cancel{ false };
@@ -178,6 +232,8 @@ private:
     mutable std::mutex m_mutex;      // guards everything below
     std::string m_phase;
     bool m_jobRescan = false;
+    bool m_jobMap = false;
+    std::string m_pendingNote;
     bool m_pendingReady = false;
     std::unique_ptr<std::vector<PointerChain>> m_pending;
     PointerScanStats m_pendingStats;

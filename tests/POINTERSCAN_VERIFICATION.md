@@ -63,6 +63,14 @@ UI and glue (`src/app/app.cpp`):
     than taken as a base. Rescans (by address or value) apply the ending too, and skip reading the paths without it.
     The ending is saved in the settings (`PtrEndsWith`, `PtrEndOffsets`) and in `.x90p` files (an `ends|` line),
     and comes back on load. "Find what writes" > *Pointer scan, last offset* fills it in.
+- **Pointer maps** (Cheat Engine's pointermaps). *Save map* takes the same snapshot a scan takes (every pointer
+  slot and its value), plus every module's name and base, every thread's stack top, and the value's address in this
+  run, and writes it to a `.x90pm` file (binary, slots sorted by address). Saving one in each run of the game and
+  adding them to the panel makes a scan keep only the paths that also lead to each map's target inside that map. The
+  check runs while the paths are collected, one link at a time: a branch whose link isn't a pointer in some map is
+  never followed, and the results limit only counts paths that pass. *Keep the paths that work in them* runs the same
+  check on the current list (a scan, or paths loaded from a file) with no game needed. A map from the wrong bitness
+  is refused.
 - **The worker opens its own handle by PID**, so it always has a fresh module list and a detach can't pull the handle
   out from under it. Detach cancels the scan but keeps the paths for a rescan.
 - **Rescans by address or by value run in the background**, in parallel, re-anchoring each module and thread stack to
@@ -118,6 +126,14 @@ as both 64-bit and 32-bit (WOW64). For each build it starts its own TestTarget a
     real chain.
   - The ending saves to and loads from `.x90p` files; a bad `ends|` line is refused.
   - After a restart, a rescan by value with `-20, 0, 2C` keeps the deep chain.
+- **Pointer maps:**
+  - In the first run, maps are saved for hero HP and the deep value. The header round-trips (target, pointer size,
+    process, count); the hero chain leads to the hero inside the map; a cut-short file and a path file are refused.
+  - After the restart, for hero HP (module + thread stack bases) and the depth-6 chain: the scan with the map returns
+    exactly the paths of a plain scan that lead to the map's target inside the map, the real chain among them, and
+    fewer than the plain scan. *Keep the paths that work in them* on the plain results gives the same set.
+  - The wrong map (the deep value's, while scanning hero HP) keeps nothing; the same map twice equals it once; a
+    missing map file fails the scan with a message.
 - **Results cap:** the kept paths are exactly the first ones of the uncapped scan.
 - **Cancel, reset and destroy mid-scan:** clean, and the results are untouched.
 - **Save and load:** a lossless round trip; v1 files load; a bad file is refused.
@@ -135,153 +151,161 @@ as both 64-bit and 32-bit (WOW64). For each build it starts its own TestTarget a
 Final run, exit code 0 (paths trimmed to the repo root):
 
 ```
-﻿
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+pointerscan_test.cpp
+pointerscan.cpp
+target.cpp
+values.cpp
+Generating Code...
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+main.cpp
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+main.cpp
+
 === obj\tests\TestTarget64.exe ===
-  pid 25612, 64-bit, TestTarget64.exe at 7FF760020000, hero hp 20D990802F8, deep value 20D99079DEC
-  hero hp (depth 5, max offset 1000): 100000 paths in 116 ms, 68053 pointers in the map, 0 dropped live
-      ["TestTarget64.exe"+2B360]+D78
-      ["TestTarget64.exe"+2BB90]+9A4
-      ["TestTarget64.exe"+30720]+A38
-      ["TestTarget64.exe"+30F10]+D78
-      [["TestTarget64.exe"+2B360]+340]+A18
-      [["TestTarget64.exe"+2B360]+348]+9AE
+  pid 27480, 64-bit, TestTarget64.exe at 7FF647A50000, hero hp 25D76701598, deep value 25D766FA9CC
+  hero hp (depth 5, max offset 1000): 100000 paths in 111 ms, 68062 pointers in the map, 0 dropped live
+      ["TestTarget64.exe"+2BB68]+D88
+      ["TestTarget64.exe"+2BB78]+DC8
+      ["TestTarget64.exe"+2BB98]+C88
+      [["TestTarget64.exe"+2B360]+CA8]+EC8
+      [["TestTarget64.exe"+2B360]+DF8]+18
+      [["TestTarget64.exe"+2B360]+E98]+B48
   weapon ammo (depth 4 chain): 3000000 paths, expected one found
   deep value (depth 6, -20 hop): found with negative offsets, absent without them and at depth 5
   big value (+1A40): found with max offset 2000, absent with 1000
   thread stack: [THREADSTACK0-210]+18 found (100000 paths, 1 stacks)
-  hero hp, depth 3                             scanner   2163 paths (   22 ms)  reference   2163 (     1 ms, 35768 visits)  identical
-  hero hp, depth 4                             scanner  67156 paths (   89 ms)  reference  67156 (    36 ms, 1096940 visits)  identical
-  hero hp, depth 3, negative offsets           scanner  12377 paths (   28 ms)  reference  12377 (     6 ms, 219046 visits)  identical
-  hero hp, depth 3, through statics            scanner   5138 paths (   27 ms)  reference   5138 (     2 ms, 40732 visits)  identical
-  hero hp, depth 5, last offset 18             scanner 408267 paths (  425 ms)  reference 408267 (   287 ms, 6987538 visits)  identical
-  weapon ammo, depth 4                         scanner 387511 paths (  400 ms)  reference 387511 (   253 ms, 5668167 visits)  identical
-  deep value, depth 6, +-100                   scanner  34931 paths (   56 ms)  reference  34931 (    19 ms, 336703 visits)  identical
-  last offset 18: 12841 paths, identical to the 12841 of the full scan's 67156 that end in +18
-  deep, ends with 2C                         34055 paths,      2878 nodes searched,    51 ms, deep chain found
-  deep, ends with 0, 2C                        457 paths,      1366 nodes searched,    10 ms, deep chain found
-  deep, ends with -20, 0, 2C                    72 paths,       413 nodes searched,     9 ms, deep chain found
-  deep, ends with 8, ?, 0, 2C                   61 paths,       534 nodes searched,     9 ms, deep chain found
-  deep, ends with 10, 18, 8, -20, 0, 2C          1 paths,        11 nodes searched,     9 ms, deep chain found
-  deep, ends with -18, 0, 2C                     0 paths,         7 nodes searched,     6 ms, deep chain excluded
-  deep, ends with 8, 2C                          0 paths,         1 nodes searched,     6 ms, deep chain excluded
-  pruning, hero hp depth 5: no ending 4380 nodes (22 402 1227 1359 1370 ) 2308 ms, 2239615 paths; ending 8, 18: 3 nodes (2 1 ) 5 ms, 1 paths
+  hero hp, depth 3                             scanner   8199 paths (   16 ms)  reference   8199 (     3 ms, 106390 visits)  identical
+  hero hp, depth 4                             scanner 252439 paths (  253 ms)  reference 252439 (   144 ms, 3833013 visits)  identical
+  hero hp, depth 3, negative offsets           scanner  47466 paths (   75 ms)  reference  47466 (    20 ms, 649890 visits)  identical
+  hero hp, depth 3, through statics            scanner  11568 paths (   32 ms)  reference  11568 (     4 ms, 117352 visits)  identical
+  hero hp, depth 5, last offset 18             scanner 197842 paths (  219 ms)  reference 197842 (   121 ms, 4137853 visits)  identical
+  weapon ammo, depth 4                         scanner 268929 paths (  264 ms)  reference 268929 (   158 ms, 4140699 visits)  identical
+  deep value, depth 6, +-100                   scanner  32962 paths (   57 ms)  reference  32962 (    17 ms, 327851 visits)  identical
+  last offset 18: 6675 paths, identical to the 6675 of the full scan's 252439 that end in +18
+  deep, ends with 2C                         32959 paths,      2938 nodes searched,    49 ms, deep chain found
+  deep, ends with 0, 2C                        121 paths,       600 nodes searched,     9 ms, deep chain found
+  deep, ends with -20, 0, 2C                    46 paths,       138 nodes searched,     9 ms, deep chain found
+  deep, ends with 8, ?, 0, 2C                    2 paths,        90 nodes searched,     8 ms, deep chain found
+  deep, ends with 10, 18, 8, -20, 0, 2C          1 paths,        12 nodes searched,     9 ms, deep chain found
+  deep, ends with -18, 0, 2C                     0 paths,         8 nodes searched,     6 ms, deep chain excluded
+  deep, ends with 8, 2C                          0 paths,         1 nodes searched,     5 ms, deep chain excluded
+  pruning, hero hp depth 5: no ending 4401 nodes (43 345 1261 1376 1376 ) 4909 ms, 5000000 paths; ending 8, 18: 3 nodes (2 1 ) 5 ms, 1 paths
   ending 8, 18     (through statics, depth 3):     14 paths = the full scan's 14 with that ending
-  ending ?, 18     (through statics, depth 3):    379 paths = the full scan's 379 with that ending
-  ending ?, ?, 18  (through statics, depth 3):    375 paths = the full scan's 375 with that ending
-  ending 8, ?      (through statics, depth 3):     21 paths = the full scan's 21 with that ending
+  ending ?, 18     (through statics, depth 3):    291 paths = the full scan's 291 with that ending
+  ending ?, ?, 18  (through statics, depth 3):    284 paths = the full scan's 284 with that ending
+  ending 8, ?      (through statics, depth 3):     25 paths = the full scan's 25 with that ending
   hero hp, depth 4, ending 8, 18               scanner      1 paths (   15 ms)  reference      1 (     0 ms, 3 visits)  identical
-  deep value, depth 6, ending -20, ?, 2C       scanner    972 paths (   14 ms)  reference    972 (     0 ms, 5944 visits)  identical
-  hero hp, depth 3, ending ?, ?, 18            scanner    375 paths (   14 ms)  reference    375 (     0 ms, 6666 visits)  identical
-  rescan with ending 8, 18: 1 of 67156 paths kept (exactly those with the ending)
+  deep value, depth 6, ending -20, ?, 2C       scanner    934 paths (   15 ms)  reference    934 (     0 ms, 5111 visits)  identical
+  hero hp, depth 3, ending ?, ?, 18            scanner    284 paths (   13 ms)  reference    284 (     0 ms, 5221 visits)  identical
+  rescan with ending 8, 18: 1 of 252439 paths kept (exactly those with the ending)
   rescan with the wrong ending 10, 18: 0 paths left, the real chain dropped
   cap 3: kept 3 depth-1 paths; cancel/reset/destroy mid-scan: clean
-  save/load: 90945 paths round-trip; v1 files load; bad files are refused
-  rebuild inside the game (hero 20D990802F8 -> 20D99080298): 3 of 90945 paths still reach it
+  save/load: 100000 paths round-trip; v1 files load; bad files are refused
+  Pointer map saved: 68062 pointers (1.0 MB), value at 25D766FA9CC
+  pointer maps: 68062 pointers, header and paths check out; broken files refused
+  rebuild inside the game (hero 25D76701598 -> 25D76701A78): 3 of 100000 paths still reach it
       survivor: [THREADSTACK0-478]+0
       survivor: [THREADSTACK0-210]+18
       survivor: [["TestTarget64.exe"+2BB68]+8]+18
-  restarted: pid 17888, TestTarget64.exe at 7FF760020000, hero hp 1E15A8D0808 (was 20D990802F8)
-  restart, rescan by address: 7089 of 90945 paths survive
+  restarted: pid 16676, TestTarget64.exe at 7FF647A50000, hero hp 1EE500F1448 (was 25D76701598)
+  restart, rescan by address: 3 of 100000 paths survive
       survivor: [THREADSTACK0-478]+0
       survivor: [THREADSTACK0-210]+18
-      survivor: [[THREADSTACK0-3728]+368]+A8
-      survivor: [[THREADSTACK0-35A8]+368]+A8
-      survivor: [[THREADSTACK0-3538]+438]+A8
-      survivor: [[THREADSTACK0-3518]+378]+A8
-      survivor: [[THREADSTACK0-34B8]+438]+A8
-      survivor: [[THREADSTACK0-34B0]+438]+A8
-      survivor: [[THREADSTACK0-34A0]+438]+A8
-      survivor: [[THREADSTACK0-3418]+668]+A8
-      ... and 7079 more
-  restart, rescan by value 1592608224: 31450 of 34055 deep paths survive
+      survivor: [["TestTarget64.exe"+2BB68]+8]+18
+  restart, rescan by value 1592607012: 32412 of 32840 deep paths survive
       survivor: [["KERNEL32.DLL"+C1BD0]+90]+2C
-      survivor: [[["TestTarget64.exe"+2C3E0]+E8]+0]+2C
-      survivor: [[["TestTarget64.exe"+306D8]-C8]-40]+2C
-      survivor: [[["TestTarget64.exe"+306D8]-28]-40]+2C
-      survivor: [[["TestTarget64.exe"+306F0]-C8]-40]+2C
-      survivor: [[["TestTarget64.exe"+306F0]-28]-40]+2C
+      survivor: [[["TestTarget64.exe"+2BB60]+E8]-40]+2C
+      survivor: [[["TestTarget64.exe"+306D8]-50]+0]+2C
+      survivor: [[["TestTarget64.exe"+306D8]-30]+0]+2C
+      survivor: [[["TestTarget64.exe"+306F0]-50]+0]+2C
+      survivor: [[["TestTarget64.exe"+306F0]-30]+0]+2C
       survivor: [[["TestTarget64.exe"+30EE8]-10]-20]+2C
       survivor: [[["sechost.dll"+9E7B0]-20]-F0]+2C
       survivor: [[["sechost.dll"+9E7B8]-A0]-F0]+2C
       survivor: [[["sechost.dll"+9E7C0]-A0]-F0]+2C
-      ... and 31440 more
-  restart, rescan by value with ending -20, 0, 2C: 2 of 34055 deep paths survive
-      survivor: [[[["TestTarget64.exe"+2BB68]+48]-20]+0]+2C
+      ... and 32402 more
+  restart, rescan by value with ending -20, 0, 2C: 3 of 32840 deep paths survive
+      survivor: [[[[[["TestTarget64.exe"+2BB68]+8]+20]-F8]-20]+0]+2C
       survivor: [[[[[["TestTarget64.exe"+2BB78]+10]+18]+8]-20]+0]+2C
+      survivor: [[[[[["TestTarget64.exe"+2BB88]+0]+20]-F8]-20]+0]+2C
+  maps hero: 657941 paths without the map, 3 with it (582 ms vs 40 ms)
+      survivor: [THREADSTACK0-478]+0
+      survivor: [THREADSTACK0-210]+18
+      survivor: [["TestTarget64.exe"+2BB68]+8]+18
+  maps deep: 62 paths without the map, 7 with it (9 ms vs 10 ms)
+      survivor: [[["TestTarget64.exe"+306D8]-50]+0]+2C
+      survivor: [[["TestTarget64.exe"+306D8]-30]+0]+2C
+      survivor: [[["TestTarget64.exe"+306F0]-50]+0]+2C
+      survivor: [[["TestTarget64.exe"+306F0]-30]+0]+2C
+      survivor: [[[[[["TestTarget64.exe"+2BB68]+8]+20]-F8]-20]+0]+2C
+      ... and 2 more
+  maps: the wrong map keeps nothing, two maps = both, a missing map fails with 'Pointer map 1: can't open the file'
 
 === obj\tests\TestTarget32.exe ===
-  pid 15648, 32-bit, TestTarget32.exe at 2C0000, hero hp 13D7690, deep value 13E167C
-  hero hp (depth 5, max offset 1000): 100000 paths in 120 ms, 7397 pointers in the map, 0 dropped live
-      [["TestTarget32.exe"+24998]+22C]+108
-      [["TestTarget32.exe"+24998]+240]+A8
-      [["TestTarget32.exe"+24998]+2EC]+78
-      [["TestTarget32.exe"+24998]+2F8]+48
-      [["TestTarget32.exe"+2499C]+8]+18
-      [["TestTarget32.exe"+2499C]+C]+D8
+  pid 26592, 32-bit, TestTarget32.exe at 2B0000, hero hp B239E0, deep value B30A44
+  hero hp (depth 5, max offset 1000): 100000 paths in 136 ms, 17506 pointers in the map, 0 dropped live
+      ["TestTarget32.exe"+2424C]+758
+      ["TestTarget32.exe"+249B0]+424
+      ["TestTarget32.exe"+27014]+4A8
+      ["TestTarget32.exe"+27458]+758
+      ["sechost.dll"+78E30]+3A8
+      [["TestTarget32.exe"+2424C]+2B0]+498
   weapon ammo (depth 4 chain): 3000000 paths, expected one found
   deep value (depth 6, -20 hop): found with negative offsets, absent without them and at depth 5
   big value (+1A40): found with max offset 2000, absent with 1000
   thread stack: [THREADSTACK0-188]+18 found (100000 paths, 1 stacks)
-  hero hp, depth 3                             scanner   1746 paths (   15 ms)  reference   1746 (     1 ms, 62596 visits)  identical
-  hero hp, depth 4, last offset 18             scanner  10355 paths (   18 ms)  reference  10355 (    25 ms, 3479502 visits)  identical
-  hero hp, depth 3, +-400                      scanner   5401 paths (   16 ms)  reference   5401 (     2 ms, 102602 visits)  identical
-  hero hp, depth 3, through statics            scanner   2429 paths (   11 ms)  reference   2429 (     1 ms, 64473 visits)  identical
-  hero hp, depth 4, last offset 18, max 400    scanner    478 paths (   17 ms)  reference    478 (     1 ms, 128397 visits)  identical
-  weapon ammo, depth 4, last offset 0          scanner  10744 paths (   19 ms)  reference  10744 (    53 ms, 7967758 visits)  identical
-  deep value, depth 6, +-80, last offset 2C    scanner  79331 paths (  114 ms)  reference  79331 (    44 ms, 898288 visits)  identical
-  last offset 18: 249 paths, identical to the 249 of the full scan's 1746 that end in +18
-  deep, ends with 2C                        974875 paths,      5174 nodes searched,  1145 ms, deep chain found
-  deep, ends with 0, 2C                      23513 paths,      4342 nodes searched,    32 ms, deep chain found
-  deep, ends with -20, 0, 2C                   214 paths,       914 nodes searched,     5 ms, deep chain found
-  deep, ends with 8, ?, 0, 2C                  818 paths,      1286 nodes searched,     5 ms, deep chain found
-  deep, ends with 10, 18, 8, -20, 0, 2C          1 paths,        10 nodes searched,     4 ms, deep chain found
-  deep, ends with -18, 0, 2C                  1236 paths,      1903 nodes searched,     5 ms, deep chain excluded
-  deep, ends with 8, 2C                          0 paths,         2 nodes searched,     3 ms, deep chain excluded
-  pruning, hero hp depth 4: no ending 4180 nodes (9 417 1618 2136 ) 67 ms, 60752 paths; ending 8, 18: 3 nodes (2 1 ) 3 ms, 1 paths
+  hero hp, depth 3                             scanner  12060 paths (   20 ms)  reference  12060 (     5 ms, 275397 visits)  identical
+  hero hp, depth 4, last offset 18             scanner  33313 paths (   49 ms)  reference  33313 (    30 ms, 3172895 visits)  identical
+  hero hp, depth 3, +-400                      scanner  16832 paths (   30 ms)  reference  16832 (     5 ms, 85274 visits)  identical
+  hero hp, depth 3, through statics            scanner  18741 paths (   30 ms)  reference  18741 (     9 ms, 307399 visits)  identical
+  hero hp, depth 4, last offset 18, max 400    scanner    728 paths (   21 ms)  reference    728 (     1 ms, 121820 visits)  identical
+  weapon ammo, depth 4, last offset 0          scanner  30221 paths (   51 ms)  reference  30221 (    51 ms, 7306293 visits)  identical
+  deep value, depth 6, +-80, last offset 2C    scanner   4479 paths (   14 ms)  reference   4479 (     2 ms, 40172 visits)  identical
+  last offset 18: 341 paths, identical to the 341 of the full scan's 12060 that end in +18
+  deep, ends with 2C                       2688815 paths,     28033 nodes searched,  2864 ms, deep chain found
+  deep, ends with 0, 2C                      65238 paths,     17967 nodes searched,    76 ms, deep chain found
+  deep, ends with -20, 0, 2C                  6728 paths,      8111 nodes searched,    13 ms, deep chain found
+  deep, ends with 8, ?, 0, 2C                  173 paths,       760 nodes searched,     6 ms, deep chain found
+  deep, ends with 10, 18, 8, -20, 0, 2C          1 paths,         8 nodes searched,     4 ms, deep chain found
+  deep, ends with -18, 0, 2C                     0 paths,         4 nodes searched,     4 ms, deep chain excluded
+  deep, ends with 8, 2C                          0 paths,         1 nodes searched,     3 ms, deep chain excluded
+  pruning, hero hp depth 4: no ending 12058 nodes (53 615 1923 9467 ) 875 ms, 866698 paths; ending 8, 18: 3 nodes (2 1 ) 3 ms, 1 paths
   ending 8, 18     (through statics, depth 3):     22 paths = the full scan's 22 with that ending
-  ending ?, 18     (through statics, depth 3):    508 paths = the full scan's 508 with that ending
-  ending ?, ?, 18  (through statics, depth 3):    496 paths = the full scan's 496 with that ending
-  ending 8, ?      (through statics, depth 3):     22 paths = the full scan's 22 with that ending
-  hero hp, depth 4, ending 8, 18               scanner      1 paths (   15 ms)  reference      1 (     0 ms, 3 visits)  identical
-  deep value, depth 6, ending -20, ?, 2C       scanner   2192 paths (   20 ms)  reference   2192 (     1 ms, 24867 visits)  identical
-  hero hp, depth 3, ending ?, ?, 18            scanner    496 paths (   18 ms)  reference    496 (     0 ms, 32689 visits)  identical
-  rescan with ending 8, 18: 1 of 1746 paths kept (exactly those with the ending)
+  ending ?, 18     (through statics, depth 3):    574 paths = the full scan's 574 with that ending
+  ending ?, ?, 18  (through statics, depth 3):    564 paths = the full scan's 564 with that ending
+  ending 8, ?      (through statics, depth 3):     36 paths = the full scan's 36 with that ending
+  hero hp, depth 4, ending 8, 18               scanner      1 paths (   14 ms)  reference      1 (     0 ms, 3 visits)  identical
+  deep value, depth 6, ending -20, ?, 2C       scanner    118 paths (   19 ms)  reference    118 (     0 ms, 741 visits)  identical
+  hero hp, depth 3, ending ?, ?, 18            scanner    564 paths (   19 ms)  reference    564 (     0 ms, 31174 visits)  identical
+  rescan with ending 8, 18: 1 of 12060 paths kept (exactly those with the ending)
   rescan with the wrong ending 10, 18: 0 paths left, the real chain dropped
-  cap 3: kept 3 depth-2 paths; cancel/reset/destroy mid-scan: clean
+  cap 3: kept 3 depth-1 paths; cancel/reset/destroy mid-scan: clean
   save/load: 100000 paths round-trip; v1 files load; bad files are refused
-  rebuild inside the game (hero 13D7690 -> 13D7780): 2 of 100000 paths still reach it
+  Pointer map saved: 17506 pointers (0.3 MB), value at B30A44
+  pointer maps: 17506 pointers, header and paths check out; broken files refused
+  rebuild inside the game (hero B239E0 -> B23740): 2 of 100000 paths still reach it
       survivor: [THREADSTACK0-188]+18
       survivor: [["TestTarget32.exe"+2499C]+8]+18
-  restarted: pid 5856, TestTarget32.exe at 2C0000, hero hp 15C7900 (was 13D7690)
-  restart, rescan by address: 5984 of 100000 paths survive
+  restarted: pid 11656, TestTarget32.exe at 2B0000, hero hp 1193800 (was B239E0)
+  restart, rescan by address: 2 of 100000 paths survive
       survivor: [THREADSTACK0-188]+18
-      survivor: [["TestTarget32.exe"+24998]+22C]+108
       survivor: [["TestTarget32.exe"+2499C]+8]+18
-      survivor: [["TestTarget32.exe"+26FF0]+9C]+108
-      survivor: [["TestTarget32.exe"+26FFC]+9C]+108
-      survivor: [[THREADSTACK0-1F64]+234]+108
-      survivor: [[THREADSTACK0-1EC4]+234]+108
-      survivor: [[THREADSTACK0-1E78]+954]+108
-      survivor: [[THREADSTACK0-1DE0]+22C]+108
-      survivor: [[THREADSTACK0-1058]+22C]+108
-      ... and 5974 more
-  restart, rescan by value 1592596192: 943735 of 974637 deep paths survive
-      survivor: [["ntdll.dll"+13CAD0]-8C]+2C
-      survivor: [["ntdll.dll"+13CAD4]-8C]+2C
-      survivor: [["ntdll.dll"+13E864]-B8]+2C
-      survivor: [[["TestTarget32.exe"+2424C]-FC]-50]+2C
-      survivor: [[["TestTarget32.exe"+2424C]-F4]-58]+2C
-      survivor: [[["TestTarget32.exe"+2424C]-F0]-60]+2C
-      survivor: [[["TestTarget32.exe"+26FF0]+4]-28]+2C
-      survivor: [[["TestTarget32.exe"+26FFC]+4]-28]+2C
-      survivor: [[["TestTarget32.exe"+27458]-FC]-50]+2C
-      survivor: [[["TestTarget32.exe"+27458]-F4]-58]+2C
-      ... and 943725 more
-  restart, rescan by value with ending -20, 0, 2C: 1 of 974637 deep paths survive
+  restart, rescan by value 1592601992: 1 of 2688814 deep paths survive
       survivor: [[[[[["TestTarget32.exe"+249A4]+10]+18]+8]-20]+0]+2C
+  restart, rescan by value with ending -20, 0, 2C: 1 of 2688814 deep paths survive
+      survivor: [[[[[["TestTarget32.exe"+249A4]+10]+18]+8]-20]+0]+2C
+  maps hero: 1726697 paths without the map, 2 with it (1577 ms vs 41 ms)
+      survivor: [THREADSTACK0-188]+18
+      survivor: [["TestTarget32.exe"+2499C]+8]+18
+  maps deep: 197 paths without the map, 1 with it (4 ms vs 4 ms)
+      survivor: [[[[[["TestTarget32.exe"+249A4]+10]+18]+8]-20]+0]+2C
+  maps: the wrong map keeps nothing, two maps = both, a missing map fails with 'Pointer map 1: can't open the file'
 
-6224867 checks, 0 failed
-exit 0
+14991150 checks, 0 failed
 ```
 
 ### 2. GUI smoke test (scratch copy)
@@ -302,6 +326,18 @@ driven by a Python SendInput script, on the 4K monitor at 175%.
   and scanning hero HP gave "1 path ending ...8, 18, 2 levels, 68,045 pointers, 7 ms":
   `[["TestTarget64.exe"+2BB68]+8]+18` with value 100. A malformed ending (`8,,18`) is flagged next to the input
   and refused with "Bad path ending: an offset is missing between commas". ("1 paths" was fixed to "1 path".)
+
+- Sorting by Value (later): on 99,910 hero HP paths, after TestTarget rebuilt its world so paths led to different
+  values, the first click on Value put the highest (7,798,895) on top and the second put the 0s first, in about a
+  second.
+
+- Pointer maps (later): with hero HP's address in Target, *Save map* wrote a 1 MB `.x90pm` file and reported
+  "Pointer map saved: 68,014 pointers (1.0 MB), value at ...". After restarting TestTarget (x90 reattached on its own),
+  a plain scan of the new address gave 99,959 paths, the first of about 8.9 million. *Add map* listed the file with
+  its process, address and pointer count; the same scan with "use in scans" gave 99,903 paths, the first ones that
+  pass the map out of about 9.8 million before the check ("...that also work in the pointer map"), with `[["TestTarget64.exe"+2BB68]+8]+18`
+  among them. TestTarget lays out its heap the same way every run, so a single map cuts less here than the automated
+  test's frozen, depth-4 case. The long summary ran off the narrow window, so the status line now wraps.
 
 Not checked here: the panel on the 1080p / 100% monitor. Sizes use `Px()` like every other panel.
 

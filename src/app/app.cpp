@@ -1786,6 +1786,7 @@ void App::Frame()
     if (m_ptrScan.Update()) // a scan or rescan just finished and its results are in
     {
         if (!m_ptrScan.LastError().empty()) m_ptrStatus = m_ptrScan.LastError();
+        else if (m_ptrScan.LastWasMap()) m_ptrStatus = m_ptrScan.LastNote();
         else if (m_ptrScan.LastWasRescan())
             m_ptrStatus = PtrCount((double)m_ptrScan.Results().size()) + " of " + PtrCount((double)m_ptrScan.RescanBefore()) +
                           " paths " + m_ptrRescanWhat;
@@ -6190,8 +6191,13 @@ std::string App::PointerScanSummary() const
 {
     const PointerScanStats& st = m_ptrScan.Stats();
     std::string s = PtrCount((double)m_ptrScan.Results().size()) + (m_ptrScan.Results().size() == 1 ? " path" : " paths");
-    if (st.truncatedResults) s += " (the first of about " + PtrCount(st.totalPaths) + ")";
+    if (st.truncatedResults)
+        s += st.mapsCompared ? " (the first ones; about " + PtrCount(st.totalPaths) + " before the map check)"
+                             : " (the first of about " + PtrCount(st.totalPaths) + ")";
     if (!m_ptrScan.Ends().empty()) s += " ending ..." + FormatEndOffsets(m_ptrScan.Ends());
+    if (st.mapsCompared)
+        s += st.mapsCompared == 1 ? " that also work in the pointer map"
+                                  : " that also work in all " + std::to_string(st.mapsCompared) + " pointer maps";
     s += ", " + std::to_string(st.depthReached) + " levels, " + PtrCount((double)st.mapSize) + " pointers, " +
          std::to_string((int)m_ptrScan.LastDurationMs()) + " ms";
     if (st.droppedLive) s += "; " + PtrCount((double)st.droppedLive) + " changed while scanning and were dropped";
@@ -6250,6 +6256,110 @@ void App::PointerRescan()
     else m_ptrStatus = "Checking paths...";
 }
 
+// Pointer maps (Cheat Engine's pointermaps): save one in each run of the game, add them here, and scans
+// (or a check of the current list) keep only the paths that also lead to the value in every map.
+void App::DrawPointerMaps(bool busy, bool attached)
+{
+    auto fileName = [](const std::wstring& p) {
+        const size_t s = p.find_last_of(L"\\/");
+        return WideToUtf8((s == std::wstring::npos ? p : p.substr(s + 1)).c_str());
+    };
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Pointer maps");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy || !attached);
+    if (ImGui::Button(ICON_SAVE " Save map"))
+    {
+        uint64_t target = 0;
+        std::string err;
+        std::wstring path;
+        if (!EvaluateAddress(m_proc, m_ptrTarget, target, &err)) m_ptrStatus = "Type the value's address in Target first: " + err;
+        else if (PickFile(m_hwnd, true, L"Pointer maps (*.x90pm)\0*.x90pm\0", L"x90pm", path))
+        {
+            PointerScanOptions o;
+            o.skipCode = m_ptrSkipCode;
+            o.includeMapped = m_ptrIncludeMapped;
+            o.pauseTarget = m_ptrPause;
+            if (!m_ptrScan.StartSaveMap(m_proc, target, o, path, err)) m_ptrStatus = err;
+            else m_ptrStatus.clear();
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Save every pointer in the game right now, with the value's address (Target), as a\n"
+                          "pointer map. Do this once in each run of the game (restart it in between and find the\n"
+                          "value's new address each time). Then add the maps here: a scan keeps only the paths\n"
+                          "that also lead to the value in every map, which weeds out the junk paths that a\n"
+                          "single run can't tell from the real one.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button(ICON_ADD " Add map"))
+    {
+        std::wstring path;
+        if (PickFile(m_hwnd, false, L"Pointer maps (*.x90pm)\0*.x90pm\0All files\0*.*\0", L"x90pm", path))
+        {
+            PtrMapFile mf;
+            std::string err;
+            mf.path = path;
+            bool dup = false;
+            for (const PtrMapFile& o : m_ptrMaps) dup |= _wcsicmp(o.path.c_str(), path.c_str()) == 0;
+            if (dup) m_ptrStatus = "That map is already in the list";
+            else if (!PointerMap::ReadInfo(path, mf.info, err)) m_ptrStatus = "Could not add the map: " + err;
+            else if (attached && mf.info.pointerSize != m_proc.PointerSize())
+                m_ptrStatus = "That map is from a " + std::string(mf.info.pointerSize == 8 ? "64" : "32") + "-bit game";
+            else
+            {
+                m_ptrMaps.push_back(std::move(mf));
+                m_ptrStatus.clear();
+            }
+        }
+    }
+    ImGui::SetItemTooltip("Add a pointer map saved in an earlier run of the game.");
+    if (!m_ptrMaps.empty())
+    {
+        ImGui::SameLine();
+        ImGui::Checkbox("use in scans", &m_ptrUseMaps);
+        ImGui::SetItemTooltip("Scans keep only the paths that also lead to the value in every map below.\n"
+                              "Checked link by link while the paths are collected, so it is fast and the\n"
+                              "result limit only counts paths that pass.");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(m_ptrScan.Results().empty());
+        if (ImGui::Button("Keep the paths that work in them"))
+        {
+            std::vector<std::wstring> paths;
+            for (const PtrMapFile& mf : m_ptrMaps) paths.push_back(mf.path);
+            std::string err;
+            m_ptrRescanWhat = "also work in " + std::string(paths.size() == 1 ? "the pointer map" : "every pointer map");
+            if (!m_ptrScan.StartCompareMaps(paths, err)) m_ptrStatus = err;
+            else m_ptrStatus = "Checking paths...";
+        }
+        ImGui::SetItemTooltip("Check the paths in the list (a scan, or ones loaded from a file) against the maps,\n"
+                              "and keep the ones that lead to the value in every map. No game needed.");
+        ImGui::EndDisabled();
+    }
+    ImGui::EndDisabled();
+
+    int remove = -1;
+    for (int i = 0; i < (int)m_ptrMaps.size(); i++)
+    {
+        const PtrMapFile& mf = m_ptrMaps[i];
+        ImGui::PushID(i);
+        ImGui::Indent(Px(12));
+        ImGui::BeginDisabled(busy);
+        if (ImGui::SmallButton(ICON_DELETE)) remove = i;
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Remove this map from the list (the file stays)");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(fileName(mf.path).c_str());
+        ImGui::SetItemTooltip("%s", WideToUtf8(mf.path.c_str()).c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s, value at %s, %s pointers", mf.info.process.c_str(), ToHex(mf.info.target).c_str(),
+                            PtrCount((double)mf.info.pointers).c_str());
+        ImGui::Unindent(Px(12));
+        ImGui::PopID();
+    }
+    if (remove >= 0) m_ptrMaps.erase(m_ptrMaps.begin() + remove);
+}
+
 void App::DrawPointerScan()
 {
     ImGui::SetNextWindowSize(ImVec2(Px(760), Px(520)), ImGuiCond_FirstUseEver);
@@ -6277,7 +6387,11 @@ void App::DrawPointerScan()
     if (ImGui::BeginCombo("##ptrvtype", ValueTypeName(m_ptrValueType)))
     {
         for (int t = (int)ValueType::Int8; t <= (int)ValueType::Double; t++)
-            if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_ptrValueType == t)) m_ptrValueType = (ValueType)t;
+            if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_ptrValueType == t))
+            {
+                m_ptrValueType = (ValueType)t;
+                m_ptrViewDirty = true;
+            }
         ImGui::EndCombo();
     }
     ImGui::SetItemTooltip("The value's type: for the Value column, rescans by value, and entries added to the list.");
@@ -6384,6 +6498,8 @@ void App::DrawPointerScan()
             m_ptrOpts.skipCode = m_ptrSkipCode;
             m_ptrOpts.includeMapped = m_ptrIncludeMapped;
             m_ptrOpts.pauseTarget = m_ptrPause;
+            if (m_ptrUseMaps)
+                for (const PtrMapFile& mf : m_ptrMaps) m_ptrOpts.compareMaps.push_back(mf.path);
             if (!m_ptrScan.Start(m_proc, m_ptrOpts, err)) m_ptrStatus = err;
             else m_ptrStatus.clear();
         }
@@ -6437,9 +6553,12 @@ void App::DrawPointerScan()
     if (!m_ptrStatus.empty() && !busy)
     {
         const std::string& e = m_ptrScan.LastError();
+        ImGui::PushTextWrapPos(0.0f); // long summaries wrap instead of running off a narrow window
         if (!e.empty() && m_ptrStatus == e) ErrorText("%s", m_ptrStatus.c_str());
         else ImGui::TextDisabled("%s", m_ptrStatus.c_str());
+        ImGui::PopTextWrapPos();
     }
+    DrawPointerMaps(busy, attached);
 
     const auto& results = m_ptrScan.Results();
 
@@ -6532,6 +6651,10 @@ void App::DrawPointerScan()
     if (ImGui::Button("Select all")) std::fill(m_ptrSelected.begin(), m_ptrSelected.end(), (char)1);
     ImGui::SameLine();
     if (ImGui::Button("Clear")) { std::fill(m_ptrSelected.begin(), m_ptrSelected.end(), (char)0); m_ptrAnchor = -1; }
+    ImGui::SameLine();
+    if (ImGui::Button("Re-sort")) m_ptrViewDirty = true;
+    ImGui::SetItemTooltip("Click a column header to sort by it. Sorting by Value uses the values at that moment;\n"
+                          "this sorts again by what the paths lead to now.");
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("%d selected  -  shift/ctrl-click to multi-select", selN);
@@ -6544,16 +6667,50 @@ void App::DrawPointerScan()
         ImGui::TableSetupColumn("Base", ImGuiTableColumnFlags_WidthFixed, Px(190), 0);
         ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 0, 1);
         ImGui::TableSetupColumn("Points to", ImGuiTableColumnFlags_WidthFixed, Px(130), 2);
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort, Px(100), 3);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending,
+                                Px(100), 3);
         ImGui::TableHeadersRow();
 
         // (Re)sort the display order when the user clicks a header or the results change.
         if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs())
         {
-            if (specs->SpecsDirty || resultsChanged)
+            if (specs->SpecsDirty || resultsChanged || m_ptrViewDirty)
             {
                 const int col = specs->SpecsCount > 0 ? specs->Specs[0].ColumnUserID : -1;
                 const bool asc = specs->SpecsCount == 0 || specs->Specs[0].SortDirection != ImGuiSortDirection_Descending;
+                m_ptrViewDirty = false;
+
+                // Sorting by value: read where every path leads now, once (a snapshot; values that change
+                // later don't move rows until the next sort). Paths that are broken or don't read sort last.
+                std::vector<double> vals;
+                std::vector<char> has;
+                if (col == 3)
+                {
+                    const size_t n = results.size();
+                    const ValueType vt = m_ptrValueType;
+                    const size_t vs = ValueTypeSize(vt);
+                    vals.assign(n, 0.0);
+                    has.assign(n, 0);
+                    if (attached && vs && vs <= 8 && n)
+                    {
+                        const unsigned nt = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+                        const size_t per = (n + nt - 1) / nt;
+                        std::vector<std::thread> workers;
+                        for (size_t lo = 0; lo < n; lo += per)
+                            workers.emplace_back([&, lo] {
+                                const size_t hi = std::min(n, lo + per);
+                                for (size_t i = lo; i < hi; i++)
+                                {
+                                    uint64_t a = 0;
+                                    uint8_t b[8] = {};
+                                    if (!PointerScanner::Resolve(m_proc, results[i], a) || !m_proc.ReadExact(a, b, vs)) continue;
+                                    const double v = NumericAsDouble(vt, b);
+                                    if (v == v) { vals[i] = v; has[i] = 1; } // NaN sorts with the unreadable ones
+                                }
+                            });
+                        for (std::thread& w : workers) w.join();
+                    }
+                }
                 auto baseLess = [](const PointerChain& x, const PointerChain& y) {
                     if (x.kind != y.kind) return x.kind < y.kind;
                     if (x.kind == PointerChain::Base::Module && x.module != y.module)
@@ -6573,7 +6730,13 @@ void App::DrawPointerScan()
                     if (col == 2) return x.resolved < y.resolved;
                     return pathLess(x, y);
                 };
-                if (col >= 0) // no sort column = the scan's own order (shortest first)
+                if (col == 3)
+                    std::stable_sort(m_ptrOrder.begin(), m_ptrOrder.end(), [&](int a, int b) {
+                        if (has[a] != has[b]) return has[a] > has[b]; // unreadable last either way
+                        if (has[a] && vals[a] != vals[b]) return asc ? vals[a] < vals[b] : vals[a] > vals[b];
+                        return pathLess(results[a], results[b]); // equal values: shortest path first
+                    });
+                else if (col >= 0) // no sort column = the scan's own order (shortest first)
                     std::stable_sort(m_ptrOrder.begin(), m_ptrOrder.end(), [&](int a, int b) {
                         return asc ? cmp(results[a], results[b]) : cmp(results[b], results[a]);
                     });

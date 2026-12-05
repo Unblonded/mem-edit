@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
@@ -872,6 +873,7 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
 
     // --- 6. Save / load. ---
     const std::string saveHero = tmpDir + "\\hero.x90p", saveDeep = tmpDir + "\\deep.x90p";
+    const std::string mapHero = tmpDir + "\\hero.x90pm", mapDeep = tmpDir + "\\deep.x90pm";
     {
         PointerScanner s;
         PointerScanOptions o;
@@ -915,6 +917,43 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         od.allowNegative = true;
         CHECK(Scan(d, proc, od), "save: deep scan");
         CHECK(d.Save(Utf8ToWide(saveDeep), err), "save deep: %s", err.c_str());
+
+        // Pointer maps of this run, for after the restart (section 8).
+        PointerScanner m;
+        PointerScanOptions mo;
+        CHECK(m.StartSaveMap(proc, heroHp, mo, Utf8ToWide(mapHero), err) && RunJob(m) && m.LastError().empty() && m.LastWasMap(),
+              "save map: %s %s", err.c_str(), m.LastError().c_str());
+        CHECK(m.Results().empty() && !m.LastWasRescan(), "save map: changed the results");
+        CHECK(m.StartSaveMap(proc, deepVal, mo, Utf8ToWide(mapDeep), err) && RunJob(m) && m.LastError().empty(),
+              "save deep map: %s %s", err.c_str(), m.LastError().c_str());
+        Note("%s", m.LastNote().c_str());
+        PointerMap pm;
+        CHECK(pm.Load(Utf8ToWide(mapHero), err), "map load: %s", err.c_str());
+        CHECK(pm.info.target == heroHp && pm.info.pointerSize == proc.PointerSize() && pm.info.pointers == pm.slots.size() &&
+                  pm.slots.size() > 1000 && _stricmp(pm.info.process.c_str(), mod.c_str()) == 0,
+              "map header: target %s, ptr %d, %llu pointers, process '%s'", ToHex(pm.info.target).c_str(), pm.info.pointerSize,
+              (unsigned long long)pm.info.pointers, pm.info.process.c_str());
+        // Every path of this run's scan leads to the value inside the map too (the game didn't change in between
+        // except for moving values, and the hero chain doesn't move).
+        uint64_t r = 0;
+        bool heroInMap = false;
+        for (const auto& ch : s.Results())
+            if (Key(ch) == kHero) heroInMap = pm.Resolve(ch, r) && r == heroHp;
+        CHECK(heroInMap, "map: %s doesn't lead to the hero in the map", kHero.c_str());
+        PointerMapInfo info;
+        CHECK(PointerMap::ReadInfo(Utf8ToWide(mapHero), info, err) && info.target == heroHp && info.pointers == pm.slots.size(),
+              "map ReadInfo: %s", err.c_str());
+        // A cut-short or foreign file is refused.
+        const std::string cut = tmpDir + "\\cut.x90pm";
+        {
+            std::ifstream in(mapHero, std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::ofstream(cut, std::ios::binary).write(bytes.data(), (std::streamsize)(bytes.size() / 2));
+        }
+        PointerMap bad;
+        CHECK(!bad.Load(Utf8ToWide(cut), err), "map load: a cut-short map was accepted");
+        CHECK(!bad.Load(Utf8ToWide(saveHero), err), "map load: a path file was accepted as a map");
+        Note("pointer maps: %llu pointers, header and paths check out; broken files refused", (unsigned long long)pm.info.pointers);
     }
 
     // --- 7. The chain is rebuilt inside the game: rescan by the new address. ---
@@ -1012,6 +1051,99 @@ static void TestBuild(const std::wstring& exe, const std::string& tmpDir)
         AllEndWith(de, e, "restart by value, ending -20, 0, 2C");
         Note("restart, rescan by value with ending -20, 0, 2C: %zu of %zu deep paths survive", de.Results().size(), dBefore);
         ShowSome(de);
+    }
+
+    // --- 9. Pointer maps from the first run: a scan in this run keeps only the paths that also work there. ---
+    {
+        // Frozen, so every scan below sees the same memory and the sets can be compared exactly.
+        Process fz;
+        fz.Open(proc2.Pid(), err);
+        CHECK(fz.Suspend(), "maps: couldn't suspend TestTarget");
+        auto keys = [](const PointerScanner& s) {
+            std::set<std::string> k;
+            for (const auto& ch : s.Results()) k.insert(Key(ch));
+            return k;
+        };
+        struct MapCase
+        {
+            const char* what;
+            uint64_t target;
+            PointerScanOptions o;
+            std::string map;
+            std::string mustHave;
+        };
+        PointerScanOptions oh;
+        oh.target = c.Hex("hero_hp");
+        oh.maxDepth = 4; // depth 5 with stack bases is ~3M paths here, more than the comparison should hold
+        oh.threadStacks = true;
+        oh.stackThreads = 1;
+        oh.stackSize = 0x4000;
+        oh.maxResults = 3000000;
+        PointerScanOptions od;
+        od.target = c.Hex("deep_value_addr");
+        od.maxDepth = 6;
+        od.maxOffset = 0x100;
+        od.endOffsets = { 0x2C, 0 }; // ...+0]+2C: keeps the plain scan under the cap on every heap layout
+        od.allowNegative = true;
+        od.maxResults = 3000000;
+        const MapCase cases[] = { { "hero", oh.target, oh, mapHero, kHero }, { "deep", od.target, od, mapDeep, kDeep } };
+        for (const MapCase& mc : cases)
+        {
+            PointerScanner plain, withMap, compared;
+            CHECK(Scan(plain, fz, mc.o), "maps %s: plain scan", mc.what);
+            CHECK(!plain.Stats().truncatedResults, "maps %s: plain scan capped", mc.what);
+            PointerScanOptions o = mc.o;
+            o.compareMaps = { Utf8ToWide(mc.map) };
+            CHECK(Scan(withMap, fz, o), "maps %s: scan with the map: %s", mc.what, withMap.LastError().c_str());
+            CHECK(withMap.Stats().mapsCompared == 1, "maps %s: mapsCompared %d", mc.what, withMap.Stats().mapsCompared);
+            CheckAllResolve(fz, withMap, mc.target, "maps");
+            CHECK(Has(withMap, mc.mustHave), "maps %s: %s missing", mc.what, mc.mustHave.c_str());
+            // Exactly the plain scan's paths that lead to the map's target inside the map.
+            PointerMap pm;
+            CHECK(pm.Load(Utf8ToWide(mc.map), err), "maps %s: load", mc.what);
+            std::set<std::string> want;
+            for (const auto& ch : plain.Results())
+            {
+                uint64_t r = 0;
+                if (pm.Resolve(ch, r) && r == pm.info.target) want.insert(Key(ch));
+            }
+            const std::set<std::string> got = keys(withMap);
+            CHECK(got == want, "maps %s: %zu paths with the map, %zu of the plain scan's work in it", mc.what, got.size(), want.size());
+            CHECK(got.size() == withMap.Results().size(), "maps %s: duplicates", mc.what);
+            // The same through the background check of an existing list.
+            CHECK(Scan(compared, fz, mc.o), "maps %s: scan to compare", mc.what);
+            CHECK(compared.StartCompareMaps({ Utf8ToWide(mc.map) }, err) && RunJob(compared) && compared.LastError().empty() &&
+                      compared.LastWasRescan(),
+                  "maps %s: compare job: %s %s", mc.what, err.c_str(), compared.LastError().c_str());
+            CHECK(keys(compared) == want, "maps %s: compare job kept %zu, want %zu", mc.what, compared.Results().size(), want.size());
+            CHECK(want.size() < plain.Results().size(), "maps %s: the map removed nothing (%zu paths)", mc.what, want.size());
+            Note("maps %s: %zu paths without the map, %zu with it (%.0f ms vs %.0f ms)", mc.what, plain.Results().size(),
+                 got.size(), plain.LastDurationMs(), withMap.LastDurationMs());
+            ShowSome(withMap, 5);
+        }
+        // The deep value's map while scanning for the hero: no hero path leads to the deep value there.
+        {
+            PointerScanner s;
+            PointerScanOptions o = oh;
+            o.compareMaps = { Utf8ToWide(mapDeep) };
+            CHECK(Scan(s, fz, o), "maps wrong target: scan");
+            CHECK(s.Results().empty(), "maps wrong target: %zu paths kept", s.Results().size());
+            // Two maps: every path must pass both (hero map + itself again is the hero map's result).
+            o.compareMaps = { Utf8ToWide(mapHero), Utf8ToWide(mapHero) };
+            PointerScanner two, one;
+            CHECK(Scan(two, fz, o), "maps twice: scan");
+            o.compareMaps = { Utf8ToWide(mapHero) };
+            CHECK(Scan(one, fz, o), "maps once: scan");
+            CHECK(keys(two) == keys(one) && two.Stats().mapsCompared == 2, "maps twice: %zu vs %zu", two.Results().size(),
+                  one.Results().size());
+            // A missing map file fails the scan with a message, before reading the game.
+            o.compareMaps = { Utf8ToWide(tmpDir + "\\nope.x90pm") };
+            PointerScanner m;
+            CHECK(m.Start(fz, o, err) && RunJob(m) && !m.LastError().empty() && m.Results().empty(),
+                  "maps missing file: error '%s'", m.LastError().c_str());
+            Note("maps: the wrong map keeps nothing, two maps = both, a missing map fails with '%s'", m.LastError().c_str());
+        }
+        fz.Resume();
     }
     proc2.Close();
     game2.Kill();
