@@ -5112,6 +5112,13 @@ void App::CppLoadSource()
     CppEnsureTabs();
     ReadTextFile(CppTabPath(m_cppTabs[m_cppCur]), m_cppSource);
     if (m_cppSource.empty()) m_cppSource = CppStarter();
+    // HOOK("\"my-game.exe\"+1A2B") from older builds: the quotes aren't needed, so drop them (and save).
+    const std::string tidy = UnquoteHookModules(m_cppSource);
+    if (tidy != m_cppSource)
+    {
+        m_cppSource = tidy;
+        CppSaveSource();
+    }
     m_cppInit = true;
 }
 

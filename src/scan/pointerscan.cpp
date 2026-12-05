@@ -417,7 +417,7 @@ std::string PointerChain::BaseText() const
 std::string PointerChain::Expression() const
 {
     std::string b;
-    if (kind == Base::Module) b = "\"" + module + "\"+" + ToHex((uint64_t)baseOffset);
+    if (kind == Base::Module) b = module + "+" + ToHex((uint64_t)baseOffset); // the parser reads any loaded module's name as is
     else if (kind == Base::ThreadStack) b = "THREADSTACK" + std::to_string(thread) + SignedHex(baseOffset);
     else b = ToHex(base);
 

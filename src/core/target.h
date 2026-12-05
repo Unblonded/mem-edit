@@ -113,3 +113,14 @@ private:
 // Address expressions such as:  game.exe+1F00   [[game.exe+1F00]+10]+8   7FF6A0001000
 // Numbers are hexadecimal; brackets dereference a pointer of the target's pointer size.
 bool EvaluateAddress(const Process& proc, const std::string& expr, uint64_t& out, std::string* error = nullptr);
+
+// Names may contain '-' (test-prog.exe): a dash between two words that aren't numbers is part of
+// the name, otherwise it's a minus (game.exe-10). Given a word s[start, end), where the name ends.
+size_t DashedNameEnd(const std::string& s, size_t start, size_t end);
+
+// Older builds wrote module names in quotes ("my-game.exe"+1A2B); they aren't needed any more.
+// The expression without them (unchanged if it has none).
+std::string UnquoteModuleNames(const std::string& expr);
+// The same for every HOOK("...") / Original("...") address in C++ source, where those quotes
+// were written escaped: HOOK("\"my-game.exe\"+1A2B") becomes HOOK("my-game.exe+1A2B").
+std::string UnquoteHookModules(const std::string& source);

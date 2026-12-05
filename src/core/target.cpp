@@ -369,18 +369,9 @@ std::string Process::Symbolize(uint64_t address) const
     ModuleInfo m;
     if (ModuleFromAddress(address, m))
     {
-        // Quote names the expression parser would otherwise split (spaces, brackets...). A dash
-        // between letters is fine: the parser takes the longest dashed name that is a module.
-        bool plain = !m.name.empty() && m.name[0] != '-';
-        for (size_t i = 0; i < m.name.size(); i++)
-        {
-            const char c = m.name[i];
-            if (isalnum((unsigned char)c) || c == '_' || c == '.') continue;
-            if (c == '-' && i + 1 < m.name.size() && (isalnum((unsigned char)m.name[i + 1]) || m.name[i + 1] == '_')) continue;
-            plain = false;
-        }
-        std::string name = plain ? m.name : "\"" + m.name + "\"";
-        return name + "+" + ToHex(address - m.base);
+        // The name as it is, never quoted: the parser matches loaded module names whole, dashes,
+        // spaces and all.
+        return m.name + "+" + ToHex(address - m.base);
     }
     return ToHex(address, m_is64 ? 16 : 8);
 }
@@ -617,38 +608,54 @@ struct ExprParser
             std::string name = s.substr(pos + 1, end - pos - 1);
             pos = end + 1;
             ModuleInfo m;
-            if (!proc.FindModule(name, m)) return Fail("Unknown module '" + name + "'");
+            if (!proc.FindModule(name, m)) return Fail("Module '" + name + "' isn't loaded in this process");
             out = m.base;
             return true;
         }
-        size_t start = pos;
-        while (pos < s.size() && (isalnum((unsigned char)s[pos]) || s[pos] == '_' || s[pos] == '.' || s[pos] == '#')) pos++;
-        std::string tok = s.substr(start, pos - start);
-        if (tok.empty()) return Fail(std::string("Unexpected '") + c + "'");
-
-        // Module names can contain '-' (test-prog.exe, UnityPlayer-x64.dll): take the longest
-        // "a-b-c" run that names a loaded module, and only otherwise read the '-' as a minus.
-        ModuleInfo m;
+        // A loaded module's name, written as it is: dashes, spaces and all (test-prog.exe,
+        // "My Game.exe"). The longest name that matches here and isn't followed by more of a word.
+        // (Skipped for a plain hex number, the common case, so this doesn't copy the list for it.)
+        size_t peek = pos;
+        while (peek < s.size() && isxdigit((unsigned char)s[peek])) peek++;
+        const bool plainHex = peek > pos && (peek == s.size() || !(isalnum((unsigned char)s[peek]) || s[peek] == '_' ||
+                                                                 s[peek] == '.' || s[peek] == ' ' || s[peek] == '-'));
+        if (!plainHex)
         {
-            size_t best = 0, end = pos;
-            while (end + 1 < s.size() && s[end] == '-' && (isalnum((unsigned char)s[end + 1]) || s[end + 1] == '_'))
+            size_t bestLen = 0;
+            uint64_t bestBase = 0;
+            for (const ModuleInfo& mi : proc.Modules())
             {
-                end++;
-                while (end < s.size() && (isalnum((unsigned char)s[end]) || s[end] == '_' || s[end] == '.')) end++;
-                ModuleInfo dm;
-                if (proc.FindModule(s.substr(start, end - start), dm))
-                {
-                    best = end;
-                    m = dm;
-                }
+                const size_t n = mi.name.size();
+                if (n <= bestLen || pos + n > s.size() || _strnicmp(s.c_str() + pos, mi.name.c_str(), n) != 0) continue;
+                const char next = pos + n < s.size() ? s[pos + n] : 0;
+                if (isalnum((unsigned char)next) || next == '_' || next == '.') continue;
+                bestLen = n;
+                bestBase = mi.base;
             }
-            if (best)
+            if (bestLen)
             {
-                pos = best;
-                out = m.base;
+                pos += bestLen;
+                out = bestBase;
                 return true;
             }
         }
+
+        size_t start = pos;
+        while (pos < s.size() && (isalnum((unsigned char)s[pos]) || s[pos] == '_' || s[pos] == '.' || s[pos] == '#')) pos++;
+        if (pos == start) return Fail(std::string("Unexpected '") + c + "'");
+        // test-prog.exe: a dash between two words that aren't numbers is part of the name.
+        pos = DashedNameEnd(s, start, pos);
+        std::string tok = s.substr(start, pos - start);
+
+        // A module name that isn't loaded (yet): say so, rather than "unknown symbol".
+        if (tok.find('-') != std::string::npos ||
+            (tok.size() > 4 && (_stricmp(tok.c_str() + tok.size() - 4, ".exe") == 0 ||
+                                _stricmp(tok.c_str() + tok.size() - 4, ".dll") == 0)))
+        {
+            ModuleInfo dm;
+            if (!proc.FindModule(tok, dm)) return Fail("Module '" + tok + "' isn't loaded in this process");
+        }
+        ModuleInfo m;
         if (proc.FindModule(tok, m))
         {
             out = m.base;
@@ -690,4 +697,90 @@ bool EvaluateAddress(const Process& proc, const std::string& expr, uint64_t& out
     }
     out = v;
     return true;
+}
+
+static bool IsNumberWord(const std::string& w)
+{
+    // A number in an expression: hex (with or without 0x), or #decimal.
+    size_t i = 0;
+    if (w.size() > 1 && w[0] == '#') i = 1;
+    else if (w.size() > 2 && w[0] == '0' && (w[1] == 'x' || w[1] == 'X')) i = 2;
+    if (i >= w.size()) return false;
+    for (; i < w.size(); i++)
+        if (!isxdigit((unsigned char)w[i])) return false;
+    return true;
+}
+
+size_t DashedNameEnd(const std::string& s, size_t start, size_t end)
+{
+    auto wordChar = [&](size_t i) { return isalnum((unsigned char)s[i]) || s[i] == '_' || s[i] == '.' || s[i] == '#'; };
+    size_t lastWord = start; // where the word just before the next '-' begins
+    while (end + 1 < s.size() && s[end] == '-' && wordChar(end + 1))
+    {
+        size_t r = end + 1;
+        while (r < s.size() && wordChar(r)) r++;
+        if (IsNumberWord(s.substr(lastWord, end - lastWord)) || IsNumberWord(s.substr(end + 1, r - end - 1)))
+            break; // game.exe-10, 1000-game.exe: a minus
+        lastWord = end + 1;
+        end = r;
+    }
+    return end;
+}
+
+std::string UnquoteModuleNames(const std::string& expr)
+{
+    if (expr.find('"') == std::string::npos) return expr;
+    std::string out;
+    for (size_t i = 0; i < expr.size(); i++)
+    {
+        const size_t end = expr[i] == '"' ? expr.find('"', i + 1) : std::string::npos;
+        if (end != std::string::npos && end > i + 1)
+        {
+            out.append(expr, i + 1, end - i - 1); // the name, without its quotes
+            i = end;
+        }
+        else out += expr[i];
+    }
+    return out;
+}
+
+std::string UnquoteHookModules(const std::string& source)
+{
+    if (source.find("\\\"") == std::string::npos) return source; // nothing escaped anywhere
+    std::string out;
+    size_t i = 0;
+    while (i < source.size())
+    {
+        size_t at = std::string::npos;
+        for (const char* key : { "HOOK(\"", "Original(\"" })
+        {
+            const size_t k = source.find(key, i);
+            if (k != std::string::npos && (at == std::string::npos || k < at)) at = k + strlen(key);
+        }
+        if (at == std::string::npos) break;
+        // The literal's value (only \" and \\ escapes make sense in an address), up to its closing quote.
+        std::string value;
+        size_t e = at;
+        for (; e < source.size() && source[e] != '"' && source[e] != '\n'; e++)
+        {
+            if (source[e] == '\\' && e + 1 < source.size()) e++;
+            value += source[e];
+        }
+        out.append(source, i, at - i);
+        if (e >= source.size() || source[e] != '"') // unterminated: leave the rest as it is
+        {
+            i = at;
+            continue;
+        }
+        std::string fixed;
+        for (char c : UnquoteModuleNames(value))
+        {
+            if (c == '"' || c == '\\') fixed += '\\';
+            fixed += c;
+        }
+        out += fixed;
+        i = e; // from the closing quote on
+    }
+    out.append(source, i, std::string::npos);
+    return out;
 }

@@ -2,6 +2,7 @@
 #include "core/strutil.h"
 #include "code/asmline.h"
 #include "code/detour.h"
+#include "core/target.h"
 #include "scan/aobscan.h"
 
 #include <windows.h>
@@ -338,6 +339,9 @@ bool ParseTable(const std::string& text, CheatTable& out, std::string& error)
 
     // Tables from before HOOK(): keep the addresses, as a note on how to move them into the code.
     ForEachEntry(t.entries, [&](CtEntry& e, int) {
+        // Module names in quotes ("my-game.exe"+1A2B), as older builds wrote them: not needed any more.
+        e.address = UnquoteModuleNames(e.address);
+        e.script = UnquoteHookModules(e.script);
         auto it = oldHooks.find(e.id);
         if (it == oldHooks.end()) return;
         std::string note = "// This script was written for the old \"hooks =\" field and OnCall(site, r). Hooks now\n"

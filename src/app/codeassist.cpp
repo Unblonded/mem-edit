@@ -175,18 +175,8 @@ struct ExprToCpp
         }
         const size_t start = pos;
         while (pos < s.size() && (isalnum((unsigned char)s[pos]) || s[pos] == '_' || s[pos] == '.' || s[pos] == '#')) pos++;
-        // A module name with '-' in it (test-prog.exe): the longest dashed run that ends in .exe / .dll.
-        {
-            size_t end = pos, best = 0;
-            while (end + 1 < s.size() && s[end] == '-' && (isalnum((unsigned char)s[end + 1]) || s[end + 1] == '_'))
-            {
-                end++;
-                while (end < s.size() && (isalnum((unsigned char)s[end]) || s[end] == '_' || s[end] == '.')) end++;
-                if (end - start > 4 && (_strnicmp(s.c_str() + end - 4, ".exe", 4) == 0 || _strnicmp(s.c_str() + end - 4, ".dll", 4) == 0))
-                    best = end;
-            }
-            if (best) pos = best;
-        }
+        // A name with '-' in it (test-prog.exe): the same rule as x90's own address parser.
+        if (pos > start) pos = DashedNameEnd(s, start, pos);
         const std::string tok = s.substr(start, pos - start);
         if (tok.empty()) return Fail(std::string("'") + c + "' isn't understood");
         if (tok[0] == '#')
