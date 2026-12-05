@@ -43,6 +43,19 @@
 #define ICON_LAYERS       "\xee\xa0\x9e" // U+E81E
 #define ICON_EYE          "\xee\x9e\xb3" // U+E7B3
 #define ICON_EDIT         "\xee\x9c\x8f" // U+E70F
+// (New icons also go in kIcons in main.cpp: only the glyphs listed there are put in the font atlas.)
+#define ICON_KEYBOARD    "\xee\x9d\xa5" // U+E765
+#define ICON_FILTER       "\xee\x9c\x9c" // U+E71C
+#define ICON_FINGERPRINT  "\xee\xa4\xa8" // U+E928
+#define ICON_POINTER      "\xee\xa2\xad" // U+E8AD
+#define ICON_CHART        "\xee\xa7\x92" // U+E9D2
+#define ICON_SPEED        "\xee\xb1\x8a" // U+EC4A
+#define ICON_MONITOR      "\xee\x9f\xb4" // U+E7F4
+#define ICON_PACKAGE      "\xee\x9e\xb8" // U+E7B8
+#define ICON_TEXT         "\xee\xa3\x81" // U+E8C1
+#define ICON_SLIDERS      "\xee\xa7\xa9" // U+E9E9
+#define ICON_PAGE         "\xee\x9f\x83" // U+E7C3
+#define ICON_BOOKS        "\xee\xa3\xb1" // U+E8F1
 #define ICON_WIN_MIN      "\xee\xa4\xa1" // U+E921
 #define ICON_WIN_MAX      "\xee\xa4\xa2" // U+E922
 #define ICON_WIN_RESTORE  "\xee\xa4\xa3" // U+E923

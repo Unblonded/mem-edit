@@ -915,7 +915,6 @@ void App::DrawSettings()
              "again the next time you attach to that game (not over a table with unsaved changes).");
         ImGui::Checkbox("Hide processes x90 can't open", &m_hideInaccessible);
         hint("In the Attach to process list.");
-        ImGui::Checkbox("Memory Regions: committed only", &m_regionsCommittedOnly);
         break;
 
     case 1: // Appearance
@@ -925,8 +924,7 @@ void App::DrawSettings()
              "it is sharpest at 100%.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##zoom")) m_uiZoom = 100;
-        ImGui::SeparatorText("Editors");
-        ImGui::Checkbox("Colour script source", &m_cppHighlight);
+        ImGui::SeparatorText("Calculator");
         ImGui::Checkbox("Calculator starts in hex", &m_calcHex);
         break;
 
@@ -1001,13 +999,22 @@ void App::DrawSettings()
     case 4: // Debugger
     {
         ImGui::SeparatorText("Find what writes / accesses");
-        // Same rule as the Debugger menu: running traces hold slots in the current backend.
+        // The two backends don't share hardware-breakpoint slots: only switch while nothing is traced.
         const bool canSwitch = CanSwitchDebugger();
         ImGui::BeginDisabled(!canSwitch);
         if (ImGui::RadioButton("Windows debugger", m_debuggerMode == 0)) m_debuggerMode = 0;
-        hint("Attaches as a debugger. Simple, but some games notice a debugger.");
+        hint("Attaches as a debugger. Simple, 32 and 64-bit, but some games notice a debugger.");
         if (ImGui::RadioButton("VEH debugger (injected)", m_debuggerMode == 1)) m_debuggerMode = 1;
-        hint("Loads a small DLL into the game that catches the breakpoints itself. No debugger attached.");
+        hint("Loads a small DLL into the game that catches the breakpoints itself. No debugger attached. 64-bit.");
+        if (m_debuggerMode == 1)
+        {
+            ImGui::Indent();
+            if (ImGui::RadioButton("Hardware watchpoints (DR0-DR3)", m_veh.Method() == 0)) m_veh.SetMethod(0);
+            hint("Fast and exact, but anti-debug that checks the debug registers can see them.");
+            if (ImGui::RadioButton("Page-guard watchpoints", m_veh.Method() == 1)) m_veh.SetMethod(1);
+            hint("Use no debug registers, so register-checking anti-debug can't see them. Slower.");
+            ImGui::Unindent();
+        }
         ImGui::EndDisabled();
         if (!canSwitch) ImGui::TextDisabled("Stop the running traces to switch.");
         break;
@@ -1131,7 +1138,7 @@ void App::DrawSettings()
         hint("Off: the compiler's warnings about your code (unused variables, conversions...) are left out of\n"
              "the output, for the Scripts window and C++ cheat-table scripts. Errors are always shown.");
         ImGui::SeparatorText("Editor");
-        ImGui::Checkbox("Colour script source##set", &m_cppHighlight);
+        ImGui::Checkbox("Colour script source", &m_cppHighlight);
         ImGui::Checkbox("Check the code while typing", &m_cppLiveCheck);
         hint("When you stop typing for a moment, the compiler reads the code in the background (nothing is\n"
              "built or injected) and its errors and warnings are underlined. Hover a line to read them.");
@@ -1901,7 +1908,7 @@ void App::SetupDefaultLayout(unsigned int id)
 
     ImGuiID left, right, leftTop, leftBottom, center, bottom;
     ImGui::DockBuilderSplitNode(id, ImGuiDir_Left, 0.33f, &left, &right);
-    ImGui::DockBuilderSplitNode(left, ImGuiDir_Up, 0.45f, &leftTop, &leftBottom);
+    ImGui::DockBuilderSplitNode(left, ImGuiDir_Up, 0.36f, &leftTop, &leftBottom);
     ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.38f, &bottom, &center);
 
     ImGui::DockBuilderDockWindow(kWinScanner, leftTop);
@@ -1946,11 +1953,6 @@ void App::DrawMenuBar()
 
     if (ImGui::BeginMenu("File"))
     {
-        if (ImGui::MenuItem("Attach to process...", "Ctrl+O")) m_openPicker = true;
-        if (ImGui::MenuItem("Detach", nullptr, false, m_proc.IsOpen() && !m_scanner.Busy())) Detach();
-        if (!m_reattachName.empty() && ImGui::MenuItem(("Stop waiting for " + m_reattachName).c_str()))
-            m_reattachName.clear();
-        ImGui::Separator();
         if (ImGui::MenuItem("Open table...")) TableRequestOpen();
         if (ImGui::MenuItem("Save table")) { OpenWindow(m_showTable, kWinTable); TableSave(false); }
         if (ImGui::MenuItem("Save table as...")) { OpenWindow(m_showTable, kWinTable); TableSave(true); }
@@ -1961,23 +1963,29 @@ void App::DrawMenuBar()
         if (ImGui::MenuItem("Exit", "Alt+F4")) RequestQuit();
         ImGui::EndMenu();
     }
-    if (ImGui::BeginMenu("Process", m_proc.IsOpen()))
+    if (ImGui::BeginMenu("Process"))
     {
+        const bool open = m_proc.IsOpen();
+        if (ImGui::MenuItem("Attach to process...", "Ctrl+O")) m_openPicker = true;
+        if (ImGui::MenuItem("Detach", nullptr, false, open && !m_scanner.Busy())) Detach();
+        if (!m_reattachName.empty() && ImGui::MenuItem(("Stop waiting for " + m_reattachName).c_str()))
+            m_reattachName.clear();
+        ImGui::Separator();
         if (m_proc.IsSuspended())
         {
-            if (ImGui::MenuItem("Resume process")) { m_proc.Resume(); Log("Process resumed"); }
+            if (ImGui::MenuItem("Resume process", nullptr, false, open)) { m_proc.Resume(); Log("Process resumed"); }
         }
-        else if (ImGui::MenuItem("Suspend process"))
+        else if (ImGui::MenuItem("Suspend process", nullptr, false, open))
         {
             if (m_proc.Suspend()) Log("Process suspended");
             else Log("Suspend failed");
         }
-        if (ImGui::MenuItem("Refresh modules"))
+        if (ImGui::MenuItem("Refresh modules and regions", nullptr, false, open))
         {
             m_proc.RefreshModules();
+            m_regionsRefreshed = -100;
             Log("Modules refreshed: " + std::to_string(m_proc.Modules().size()));
         }
-        if (ImGui::MenuItem("Refresh memory regions")) m_regionsRefreshed = -100;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("View"))
@@ -2029,35 +2037,9 @@ void App::DrawMenuBar()
         tool(m_showCalc, kWinCalc);
         ImGui::EndMenu();
     }
-    if (ImGui::BeginMenu("Debugger"))
-    {
-        // The two backends don't share hardware-breakpoint slots, so only switch when nothing is
-        // being traced. Close the trace windows first otherwise.
-        bool canSwitch = CanSwitchDebugger();
-        ImGui::BeginDisabled(!canSwitch);
-        if (ImGui::MenuItem("Windows debugger", nullptr, m_debuggerMode == 0)) m_debuggerMode = 0;
-        if (ImGui::MenuItem("VEH debugger (injected)", nullptr, m_debuggerMode == 1)) m_debuggerMode = 1;
-        if (m_debuggerMode == 1)
-        {
-            ImGui::Separator();
-            ImGui::TextDisabled("VEH watchpoint method:");
-            if (ImGui::MenuItem("  Hardware (DR0-DR3)", nullptr, m_veh.Method() == 0)) m_veh.SetMethod(0);
-            if (ImGui::MenuItem("  Page-guard (no debug registers)", nullptr, m_veh.Method() == 1)) m_veh.SetMethod(1);
-        }
-        ImGui::EndDisabled();
-        if (!canSwitch) ImGui::TextDisabled("Stop running traces to switch");
-        ImGui::Separator();
-        if (m_debuggerMode == 1)
-            ImGui::TextDisabled(m_veh.Method() == 1
-                                    ? "Page-guard: no debug registers - beats DR-scanning anti-debug. 64-bit."
-                                    : "Hardware DR: fast/exact, but visible to DR-scanning anti-debug. 64-bit.");
-        else
-            ImGui::TextDisabled("Windows: DebugActiveProcess + DR0-DR3. Works on 32/64-bit.");
-        ImGui::EndMenu();
-    }
     if (ImGui::BeginMenu("Help"))
     {
-        ImGui::MenuItem("Expressions & shortcuts", nullptr, &m_showAbout);
+        ImGui::MenuItem(ICON_INFO "  Expressions & shortcuts", nullptr, &m_showAbout);
         ImGui::Separator();
         tool(m_showHookGuide, kWinHookGuide);
         tool(m_showOpcodes, kWinOpcodes);
@@ -3311,7 +3293,7 @@ void App::DrawRegions()
     ImGui::TextDisabled("%zu regions, %s committed", rows.size(), HumanSize(totalCommit).c_str());
 
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
-                         ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable;
+                         ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable | ImGuiTableFlags_Hideable;
     if (ImGui::BeginTable("##regions", 6, tf))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -3321,6 +3303,7 @@ void App::DrawRegions()
         ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, Px(65));
         ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, Px(65));
         ImGui::TableSetupColumn("Owner", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetColumnEnabled(3, !m_regionsCommittedOnly); // every row would say Commit
         ImGui::TableHeadersRow();
 
         // The row list is rebuilt every frame, so sorting it every frame keeps the order live.
@@ -3362,16 +3345,16 @@ void App::DrawRegions()
                 if (m_mono) ImGui::PopFont();
                 if (ImGui::BeginPopupContextItem("##regctx"))
                 {
-                    if (ImGui::MenuItem("Browse memory")) m_hex.GoTo(r.base);
-                    if (ImGui::MenuItem("Scan only this region"))
+                    if (ImGui::MenuItem(ICON_CHIP "  Browse memory")) m_hex.GoTo(r.base);
+                    if (ImGui::MenuItem(ICON_SEARCH "  Scan only this region"))
                     {
                         snprintf(m_rangeStart, sizeof(m_rangeStart), "%llX", (unsigned long long)r.base);
                         snprintf(m_rangeEnd, sizeof(m_rangeEnd), "%llX", (unsigned long long)(r.base + r.size));
                         Log("Scan range set to " + ToHex(r.base) + "-" + ToHex(r.base + r.size));
                     }
-                    if (ImGui::MenuItem("Dump to file...", nullptr, false, r.state == MEM_COMMIT))
+                    if (ImGui::MenuItem(ICON_SAVE "  Dump to file...", nullptr, false, r.state == MEM_COMMIT))
                         DumpMemory(r.base, r.size, ToHex(r.base) + ".bin");
-                    if (ImGui::MenuItem("Copy base address")) ImGui::SetClipboardText(ToHex(r.base).c_str());
+                    if (ImGui::MenuItem(ICON_COPY "  Copy base address")) ImGui::SetClipboardText(ToHex(r.base).c_str());
                     ImGui::EndPopup();
                 }
                 ImGui::PopID();
@@ -3462,18 +3445,18 @@ void App::DrawModules()
                 BrowseMemory(m.base);
             if (ImGui::BeginPopupContextItem("##modctx"))
             {
-                if (ImGui::MenuItem("Browse memory")) m_hex.GoTo(m.base);
-                if (ImGui::MenuItem("Scan only this module"))
+                if (ImGui::MenuItem(ICON_CHIP "  Browse memory")) m_hex.GoTo(m.base);
+                if (ImGui::MenuItem(ICON_SEARCH "  Scan only this module"))
                 {
                     snprintf(m_rangeStart, sizeof(m_rangeStart), "%llX", (unsigned long long)m.base);
                     snprintf(m_rangeEnd, sizeof(m_rangeEnd), "%llX", (unsigned long long)(m.base + m.size));
                     m_opts.includeImage = true;
                     Log("Scan range set to " + m.name + " (enable/disable 'Writable only' as needed)");
                 }
-                if (ImGui::MenuItem("Find string references")) OpenStrings(m.name);
-                if (ImGui::MenuItem("Dump module to file...")) DumpMemory(m.base, m.size, m.name);
-                if (ImGui::MenuItem("Copy base address")) ImGui::SetClipboardText(ToHex(m.base).c_str());
-                if (ImGui::MenuItem("Copy path")) ImGui::SetClipboardText(m.path.c_str());
+                if (ImGui::MenuItem(ICON_TEXT "  Find string references")) OpenStrings(m.name);
+                if (ImGui::MenuItem(ICON_SAVE "  Dump module to file...")) DumpMemory(m.base, m.size, m.name);
+                if (ImGui::MenuItem(ICON_COPY "  Copy base address")) ImGui::SetClipboardText(ToHex(m.base).c_str());
+                if (ImGui::MenuItem(ICON_COPY "  Copy path")) ImGui::SetClipboardText(m.path.c_str());
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -5485,8 +5468,6 @@ void App::DrawCppHooks()
         ImGui::EndPopup();
     }
     ImGui::SameLine();
-    ImGui::Checkbox("Highlight", &m_cppHighlight);
-    ImGui::SameLine();
     if (ImGui::Button(ICON_HELP "  Guide")) OpenHookGuide();
     ImGui::SetItemTooltip("Everything you can write in a hook: HOOK, ctx, Mem, Print, Watch, recipes,\n"
                           "and what each error means (F1).");
@@ -6180,7 +6161,7 @@ void App::DrawPointerScanFrom(uint64_t target, const TraceHit& h)
 {
     if (!h.hasFieldOffset) return;
     char label[96];
-    snprintf(label, sizeof(label), ICON_SEARCH "  Pointer scan, last offset %s0x%llX", h.fieldOffset < 0 ? "-" : "+",
+    snprintf(label, sizeof(label), ICON_POINTER "  Pointer scan, last offset %s0x%llX", h.fieldOffset < 0 ? "-" : "+",
              (unsigned long long)(h.fieldOffset < 0 ? -h.fieldOffset : h.fieldOffset));
     if (ImGui::MenuItem(label)) OpenPointerScan(target, &h.fieldOffset);
     ImGui::SetItemTooltip("The instruction reaches the value as [register %s 0x%llX], so the register held the start of\n"
@@ -7093,13 +7074,13 @@ void App::DrawAddressTools(uint64_t address, ValueType type, int size, bool brow
 {
     if (browse && ImGui::MenuItem(ICON_CHIP "  Browse memory here")) BrowseMemory(address);
     if (ImGui::MenuItem(ICON_LAYERS "  Dissect structure here")) OpenStructure(address);
-    if (ImGui::MenuItem(ICON_PULSE "  Graph this value")) OpenGraph(address, type);
-    if (ImGui::MenuItem(ICON_SEARCH "  Pointer scan for this address")) OpenPointerScan(address);
+    if (ImGui::MenuItem(ICON_CHART "  Graph this value")) OpenGraph(address, type);
+    if (ImGui::MenuItem(ICON_POINTER "  Pointer scan for this address")) OpenPointerScan(address);
     if (size > 0)
     {
         const int n = std::min(size, 8);
-        if (ImGui::MenuItem("Find out what writes to this address")) StartTrace(address, n, TraceKind::Writes);
-        if (ImGui::MenuItem("Find out what accesses this address")) StartTrace(address, n, TraceKind::Accesses);
+        if (ImGui::MenuItem(ICON_EDIT "  Find out what writes to this address")) StartTrace(address, n, TraceKind::Writes);
+        if (ImGui::MenuItem(ICON_EYE "  Find out what accesses this address")) StartTrace(address, n, TraceKind::Accesses);
     }
 }
 
@@ -7114,7 +7095,7 @@ void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, b
     if (!IsCodeAddress(address)) return;
     if (ImGui::MenuItem(ICON_SEARCH "  Find out what addresses this accesses")) StartTrace(address, 1, TraceKind::Instruction);
     if (text && *text && ImGui::MenuItem(ICON_HELP "  Explain this instruction")) OpenOpcodes(text);
-    if (ImGui::MenuItem(ICON_CODE "  Decompile function here")) StartDecompile(function ? function : address);
+    if (ImGui::MenuItem(ICON_PAGE "  Decompile function here")) StartDecompile(function ? function : address);
     if (ImGui::MenuItem(ICON_FLASH "  Make AOB signature here")) OpenSigMaker(address);
     uint64_t home = 0, first = 0, last = 0;
     if (inMemoryView && m_hex.CodeRange(home, first, last) && address >= first && address <= last)

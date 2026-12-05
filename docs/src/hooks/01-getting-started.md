@@ -168,8 +168,10 @@ F6             Run: call OnRun once, with the params box as args
 F1             this guide
 Insert HOOK    add a HOOK for the address typed next to it (Enter works too)
 New            replace the code with the starter example
-Highlight      syntax colouring in the editor (off = a plain text box)
+Guide          this guide
 ```
+
+Syntax colouring can be turned off in Settings > Scripts (Colour script source).
 
 Under the toolbar there is one row per HOOK in the code:
 

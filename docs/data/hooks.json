@@ -197,7 +197,7 @@
    "keywords": "shortcuts f5 f6 f1 ctrl+s insert new highlight tabs window",
    "summary": "What everything in the Scripts window does.",
    "syntax": "",
-   "details": "```text\nF5 or Ctrl+S   Compile & Apply: hook every HOOK, build, inject, hot-swap\nF6             Run: call OnRun once, with the params box as args\nF1             this guide\nInsert HOOK    add a HOOK for the address typed next to it (Enter works too)\nNew            replace the code with the starter example\nHighlight      syntax colouring in the editor (off = a plain text box)\n```\n\nUnder the toolbar there is one row per HOOK in the code:\n\n```text\ngreen    hooked and live; the number is its hit count\norange   edited, or not applied yet: press F5\nred      its address can't be resolved (hover for why)\n```\n\nThe **Watch** table appears as soon as your code calls `Watch()`. Right-click a row to copy the value or, for a pointer, open it in the address tools.\n\nThe **output** pane shows the compiler's messages, everything you `Print()`, and x90's own bracketed notes such as `[HOOK(\"...\") stopped: ...]`.\n\n**Tabs**: each tab is its own script with its own DLL, HOOKs, Watch table and Keep store. Two tabs can't hook the same instruction.",
+   "details": "```text\nF5 or Ctrl+S   Compile & Apply: hook every HOOK, build, inject, hot-swap\nF6             Run: call OnRun once, with the params box as args\nF1             this guide\nInsert HOOK    add a HOOK for the address typed next to it (Enter works too)\nNew            replace the code with the starter example\nGuide          this guide\n```\n\nSyntax colouring can be turned off in Settings > Scripts (Colour script source).\n\nUnder the toolbar there is one row per HOOK in the code:\n\n```text\ngreen    hooked and live; the number is its hit count\norange   edited, or not applied yet: press F5\nred      its address can't be resolved (hover for why)\n```\n\nThe **Watch** table appears as soon as your code calls `Watch()`. Right-click a row to copy the value or, for a pointer, open it in the address tools.\n\nThe **output** pane shows the compiler's messages, everything you `Print()`, and x90's own bracketed notes such as `[HOOK(\"...\") stopped: ...]`.\n\n**Tabs**: each tab is its own script with its own DLL, HOOKs, Watch table and Keep store. Two tabs can't hook the same instruction.",
    "example": "",
    "notes": "The source is saved as you type, to `%APPDATA%\\x90\\hooks.cpp` (and `hooks-N.cpp` for more tabs).",
    "sections": [],
@@ -2007,5 +2007,5 @@
    ]
   }
  ],
- "version": 5
+ "version": 6
 }

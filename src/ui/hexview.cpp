@@ -192,20 +192,32 @@ void HexView::DrawToolbar(Process& proc)
         ImGui::SetItemTooltip(on ? "Disassembly (on): click to show bytes" : "Disassembly: show the bytes decoded as instructions");
     }
 
+    // Where the cursor is, short (module or region type, and protection), with the details on hover.
+    // An address error takes the spot instead, so the bar never runs off the panel.
     ImGui::SameLine();
-    RegionInfo r;
-    if (proc.QueryRegion(m_cursor, r))
-    {
-        ModuleInfo m;
-        std::string mod = proc.ModuleFromAddress(m_cursor, m) ? "  " + m.name : "";
-        ImGui::TextDisabled("%s  %llX-%llX  %s %s%s", StateToString(r.state).c_str(), (unsigned long long)r.base,
-                            (unsigned long long)(r.base + r.size), ProtectToString(r.protect).c_str(),
-                            TypeToString(r.type).c_str(), mod.c_str());
-    }
+    const float room = ImGui::GetContentRegionAvail().x;
+    auto fitted = [&](std::string s) {
+        while (!s.empty() && ImGui::CalcTextSize(s.c_str()).x > room) s.pop_back();
+        return s;
+    };
     if (!m_addrError.empty())
     {
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", m_addrError.c_str());
+        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", fitted(m_addrError).c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", m_addrError.c_str());
+    }
+    else
+    {
+        RegionInfo r;
+        if (proc.QueryRegion(m_cursor, r))
+        {
+            ModuleInfo m;
+            const std::string where = proc.ModuleFromAddress(m_cursor, m) ? m.name : TypeToString(r.type);
+            ImGui::TextDisabled("%s", fitted(where + "  " + ProtectToString(r.protect)).c_str());
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s  %s  %s\n%llX - %llX  (%llX bytes)", where.c_str(), StateToString(r.state).c_str(),
+                                  ProtectToString(r.protect).c_str(), (unsigned long long)r.base,
+                                  (unsigned long long)(r.base + r.size), (unsigned long long)r.size);
+        }
     }
 }
 

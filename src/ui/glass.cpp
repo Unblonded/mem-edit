@@ -256,6 +256,16 @@ bool BeginPanel(const char* name, bool* open, const ImVec2& firstSize, ImGuiWind
 {
     PrepareWindow(name);
     if (firstSize.x > 0.f) ImGui::SetNextWindowSize(firstSize, ImGuiCond_FirstUseEver);
+    // A panel opened for the first time (nothing saved for it): cascade from the main window's
+    // corner, so several new ones don't land exactly on top of each other.
+    if (!ImGui::FindWindowByName(name) && !ImGui::FindWindowSettingsByID(ImHashStr(name)))
+    {
+        static int cascade = 0;
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float step = ImGui::GetFrameHeight() * 1.4f, n = (float)(cascade++ % 8);
+        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.08f + n * step, vp->WorkPos.y + vp->WorkSize.y * 0.08f + n * step),
+                                ImGuiCond_FirstUseEver);
+    }
     // Popped out, an "on top" panel's OS window is owned by the main window, so it stays in front of it.
     const std::string id = PanelId(name);
     ImGuiWindowClass wc;
