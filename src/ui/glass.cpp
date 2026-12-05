@@ -1670,17 +1670,22 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
             std::vector<const CodeDiag*> probs;
             for (const CodeDiag& dg : assist->diags)
                 if (dg.line == row + 1) probs.push_back(&dg);
-            int a, b;
-            Decl d;
-            const bool haveDecl = WordAround(text, OffsetAt(text, origin, lh, m), a, b) && DeclarationAt(text, a, b, assist, d);
-            std::string tip;
-            if (!haveDecl && assist->hover)
+            const int off = OffsetAt(text, origin, lh, m);
+            std::string line, tip;
+            int col = -1;
+            if (assist->hover)
             {
                 size_t at = 0;
                 for (int r = 0; r < row; r++) at = text.find('\n', at) + 1;
                 const size_t end = text.find('\n', at);
-                tip = assist->hover(text.substr(at, end == std::string::npos ? std::string::npos : end - at));
+                line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                if (off >= (int)at && off <= (int)(at + line.size())) col = off - (int)at;
+                if (col >= 0) tip = assist->hover(line, col); // e.g. over HOOK("..."): the code there, not the macro
             }
+            int a, b;
+            Decl d;
+            const bool haveDecl = tip.empty() && WordAround(text, off, a, b) && DeclarationAt(text, a, b, assist, d);
+            if (!haveDecl && tip.empty() && assist->hover) tip = assist->hover(line, -1);
             if (!probs.empty() || haveDecl || !tip.empty())
             {
                 ImGui::BeginTooltip();

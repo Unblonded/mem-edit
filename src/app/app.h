@@ -372,7 +372,7 @@ private:
     double m_codeAssistAt = -1;            // when its module names were last refreshed
     std::string m_hoverLine, m_hoverTip;   // the last hovered line and its tooltip
     double m_hoverAt = 0;
-    std::string CodeHoverTip(const std::string& line); // what a HOOK("...") / Original("...") line points at
+    std::string CodeHoverTip(const std::string& line, int col); // what a HOOK("...") / Original("...") line points at
     // Inside a window that needs a process: when there is none, draws the "No process" state (with an
     // Attach button), ends the window and returns true - the caller just returns.
     bool EndIfNoProcess(const char* icon, const char* hint);

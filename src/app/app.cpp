@@ -5184,7 +5184,7 @@ bool App::CodeBox(const char* id, std::string& text, const ImVec2& size, int lan
             m_codeAssist.names.clear();
             if (m_proc.IsOpen())
                 for (const ModuleInfo& m : m_proc.Modules()) m_codeAssist.names.push_back(m.name);
-            if (!m_codeAssist.hover) m_codeAssist.hover = [this](const std::string& line) { return CodeHoverTip(line); };
+            if (!m_codeAssist.hover) m_codeAssist.hover = [this](const std::string& line, int col) { return CodeHoverTip(line, col); };
         }
         // And whatever its #includes declare, read in the background (searched like a build does).
         static const std::string userInclude = WideToUtf8(DataDir().c_str()) + "\\include";
@@ -5215,24 +5215,35 @@ bool App::CodeBox(const char* id, std::string& text, const ImVec2& size, int lan
     return changed;
 }
 
-std::string App::CodeHoverTip(const std::string& line)
+std::string App::CodeHoverTip(const std::string& line, int col)
 {
+    // Find HOOK("...") / Original("...") and read the literal as the compiler does (\" and \\ escapes).
+    size_t key = std::string::npos, at = 0;
+    for (const char* k : { "HOOK(\"", "Original(\"" })
+        if ((key = line.find(k)) != std::string::npos)
+        {
+            at = key + strlen(k);
+            break;
+        }
+    if (key == std::string::npos) return {};
+    std::string expr;
+    size_t end = at;
+    for (; end < line.size() && line[end] != '"'; end++)
+    {
+        if (line[end] == '\\' && end + 1 < line.size()) end++;
+        expr += line[end];
+    }
+    if (end >= line.size()) return {};
+    // A hovered column counts only over the HOOK("...") itself, so other names on the line keep their help.
+    const size_t close = line.find(')', end);
+    if (col >= 0 && ((size_t)col < key || (size_t)col > (close == std::string::npos ? end : close))) return {};
+
     // The same line a moment ago: reuse the answer (this runs every frame while hovering).
     const double now = ImGui::GetTime();
     if (line == m_hoverLine && now - m_hoverAt < 1.0) return m_hoverTip;
     m_hoverLine = line;
     m_hoverAt = now;
     m_hoverTip.clear();
-    size_t at = std::string::npos;
-    for (const char* key : { "HOOK(\"", "Original(\"" })
-        if ((at = line.find(key)) != std::string::npos)
-        {
-            at += strlen(key);
-            break;
-        }
-    const size_t end = at == std::string::npos ? at : line.find('"', at);
-    if (end == std::string::npos) return m_hoverTip;
-    const std::string expr = line.substr(at, end - at);
     if (!m_proc.IsOpen()) return m_hoverTip = expr + "\nAttach to a process to see the code there.";
     uint64_t address = 0;
     std::string why;

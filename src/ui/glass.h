@@ -90,7 +90,9 @@ struct CodeDiag
 struct CodeAssist
 {
     std::vector<std::string> names;                          // extra words, e.g. the game's module names
-    std::function<std::string(const std::string& line)> hover; // tooltip for a hovered line ("" = none)
+    // Tooltip for a hovered line ("" = none). col is the hovered column; -1 asks for the line as a whole.
+    // A tip for a hovered column wins over the declaration of the word there.
+    std::function<std::string(const std::string& line, int col)> hover;
     std::shared_ptr<const HeaderIndex::Data> headers;          // what the code's #includes declare (HeaderIndex)
     std::string headerStatus;                                  // HeaderIndex::Status(), shown under the list
     std::function<std::string(const std::string& name)> doc;  // documentation for an API name ("" = none)
