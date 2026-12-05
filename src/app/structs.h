@@ -57,6 +57,7 @@ struct StructDef
     std::vector<std::vector<uint8_t>> last;   // previous bytes per instance
     std::vector<std::vector<float>> changedAt; // per instance, per byte: time it last changed
     StructFilter filter = StructFilter::All;
+    bool hexInts = false;                      // show integer fields in hex
     int differCount = 0, splitCount = 0;       // top-level fields, from the last frame
     bool guessed = false;                      // fields guessed for the current address yet
     std::string guessedFor;                    // instance 0 expression the guess was made from

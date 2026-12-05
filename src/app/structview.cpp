@@ -7,7 +7,9 @@
 #include "misc/cpp/imgui_stdlib.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <utility>
 
 namespace
@@ -62,6 +64,90 @@ ValueType WatchType(FieldKind k, bool is64)
 {
     bool hex;
     return EditType(k, is64, hex);
+}
+
+// Keys that set a hovered row's type, and how the Type menu groups the kinds.
+struct KindKey
+{
+    FieldKind kind;
+    ImGuiKey key;
+    const char* label;
+};
+const KindKey kKindKeys[] = {
+    { FieldKind::Hex8, ImGuiKey_1, "1" },      { FieldKind::Hex16, ImGuiKey_2, "2" },   { FieldKind::Hex32, ImGuiKey_4, "4" },
+    { FieldKind::Hex64, ImGuiKey_8, "8" },     { FieldKind::Int32, ImGuiKey_I, "I" },   { FieldKind::UInt32, ImGuiKey_U, "U" },
+    { FieldKind::Int64, ImGuiKey_Q, "Q" },     { FieldKind::Float, ImGuiKey_F, "F" },   { FieldKind::Double, ImGuiKey_D, "D" },
+    { FieldKind::Pointer, ImGuiKey_P, "P" },   { FieldKind::Ascii, ImGuiKey_S, "S" },   { FieldKind::Utf16, ImGuiKey_W, "W" },
+};
+const char* KindShortcut(FieldKind k)
+{
+    for (const KindKey& kk : kKindKeys)
+        if (kk.kind == k) return kk.label;
+    return nullptr;
+}
+struct KindGroup
+{
+    const char* title;
+    FieldKind kinds[4];
+    int n;
+};
+const KindGroup kKindGroups[] = {
+    { "Hex", { FieldKind::Hex8, FieldKind::Hex16, FieldKind::Hex32, FieldKind::Hex64 }, 4 },
+    { "Signed", { FieldKind::Int8, FieldKind::Int16, FieldKind::Int32, FieldKind::Int64 }, 4 },
+    { "Unsigned", { FieldKind::UInt8, FieldKind::UInt16, FieldKind::UInt32, FieldKind::UInt64 }, 4 },
+    { "Real", { FieldKind::Float, FieldKind::Double }, 2 },
+    { "Other", { FieldKind::Pointer, FieldKind::Ascii, FieldKind::Utf16 }, 3 },
+};
+
+bool IsIntKind(FieldKind k)
+{
+    return k >= FieldKind::Int8 && k <= FieldKind::UInt64;
+}
+
+// What a pointer points at, in a few characters: a string, another pointer, or its first value.
+std::string PointeePreview(const Process& proc, uint64_t v)
+{
+    static std::unordered_map<uint64_t, std::string> cache;
+    static double at = 0;
+    const double now = ImGui::GetTime();
+    if (now - at > 0.5) { cache.clear(); at = now; }
+    if (auto it = cache.find(v); it != cache.end()) return it->second;
+
+    uint8_t b[32] = {};
+    std::string out;
+    if (proc.Read(v, b, sizeof(b)) == sizeof(b))
+    {
+        uint32_t n = 0;
+        while (n < 24 && b[n] >= 0x20 && b[n] < 0x7F) n++;
+        uint32_t w = 0;
+        while (w < 12 && b[w * 2] >= 0x20 && b[w * 2] < 0x7F && b[w * 2 + 1] == 0) w++;
+        if (n >= 3 && (n == 24 || b[n] == 0)) out = "\"" + std::string((const char*)b, n) + (n == 24 ? "...\"" : "\"");
+        else if (w >= 3)
+        {
+            std::string s;
+            for (uint32_t i = 0; i < w; i++) s += (char)b[i * 2];
+            out = "L\"" + s + (w == 12 ? "...\"" : "\"");
+        }
+        else
+        {
+            int32_t i;
+            float f;
+            memcpy(&i, b, 4);
+            memcpy(&f, b, 4);
+            char t[48];
+            if (i > -1000000 && i < 1000000) snprintf(t, sizeof(t), "%d", i);
+            else if (std::isfinite(f) && std::fabs(f) > 1e-4f && std::fabs(f) < 1e7f) snprintf(t, sizeof(t), "%gf", f);
+            else
+            {
+                uint64_t q = 0;
+                memcpy(&q, b, proc.Is64() ? 8 : 4);
+                snprintf(t, sizeof(t), "%llX", (unsigned long long)q);
+            }
+            out = t;
+        }
+    }
+    cache[v] = out;
+    return out;
 }
 
 // Small disclosure triangle; returns true when clicked.
@@ -186,6 +272,11 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
                               ImGuiSelectableFlags_AllowDoubleClick);
         const int col = ImGui::TableGetHoveredColumn();
         const int inst = col >= 3 ? std::min<int>(col - 3, (int)n - 1) : 0;
+        // A key over a row sets its type (1 2 4 8 hex, I int, F float, P pointer, S text, ...).
+        if (ImGui::IsItemHovered() && !ImGui::GetIO().WantTextInput && !ImGui::GetIO().KeyCtrl &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
+            for (const KindKey& kk : kKindKeys)
+                if (ImGui::IsKeyPressed(kk.key, false) && kk.kind != f.kind) m_structPending = { s.id, path, f.offset, kk.kind, true };
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
         {
             if (col == 2)
@@ -210,11 +301,13 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
             const uint64_t a = bases[inst] ? bases[inst] + f.offset : 0;
             if (ImGui::BeginMenu("Type"))
             {
-                for (int k = 0; k < (int)FieldKind::Count; k++)
-                    if (ImGui::MenuItem(FieldKindName((FieldKind)k), nullptr, f.kind == (FieldKind)k))
-                    {
-                        m_structPending = { s.id, path, f.offset, (FieldKind)k, true };
-                    }
+                for (const KindGroup& g : kKindGroups)
+                {
+                    ImGui::SeparatorText(g.title);
+                    for (int k = 0; k < g.n; k++)
+                        if (ImGui::MenuItem(FieldKindName(g.kinds[k]), KindShortcut(g.kinds[k]), f.kind == g.kinds[k]))
+                            m_structPending = { s.id, path, f.offset, g.kinds[k], true };
+                }
                 ImGui::EndMenu();
             }
             if (ImGui::MenuItem(ICON_EDIT "  Rename...", "double-click"))
@@ -276,6 +369,14 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
             if (!ok[i]) { ImGui::TextDisabled("??"); continue; }
             const uint8_t* p = mem[i].data() + f.offset;
             std::string text = FormatField(m_proc, f, p, is64);
+            if (s.hexInts && IsIntKind(f.kind))
+            {
+                uint64_t v = 0;
+                memcpy(&v, p, fs);
+                char hb[24];
+                snprintf(hb, sizeof(hb), "0x%llX", (unsigned long long)v);
+                text = hb;
+            }
             ImVec4 colr = ImGui::GetStyleColorVec4(ImGuiCol_Text);
             if (haveB && cmp.splitsGroups) colr = kColAccent; // tells group A from group B
             else if (n > 1 && i > 0 && ok[0] && memcmp(p, mem[0].data() + f.offset, fs) != 0) colr = kColOk;
@@ -296,6 +397,11 @@ void App::StructRows(StructDef& s, std::vector<StructField>& fields, const std::
                 memcpy(&v, p, is64 ? 8 : 4);
                 std::string cls = v ? CachedRtti(v) : std::string();
                 if (!cls.empty()) text += "  -> " + cls;
+                else if (v)
+                {
+                    const std::string pv = PointeePreview(m_proc, v);
+                    if (!pv.empty()) text += "  -> " + pv;
+                }
             }
             ImGui::TextColored(colr, "%s", text.c_str());
         }
@@ -484,7 +590,12 @@ void App::DrawStructures()
                     ImGui::TextDisabled("%d differ, %d split A/B", s.differCount, s.splitCount);
                 }
                 else
-                    ImGui::TextDisabled("Values that differ from #1 are tinted; changes flash.");
+                    ImGui::TextDisabled("Changes flash.");
+                ImGui::SameLine();
+                ImGui::Checkbox("Hex##ints", &s.hexInts);
+                ImGui::SetItemTooltip("Show integer fields in hex");
+                ImGui::TextDisabled("Hover a row and press 1 2 4 8 hex, I int, U unsigned, Q int64, F float, D double, P pointer,\n"
+                                    "S text, W UTF-16. Double-click a value to change it, a name to rename it.");
 
                 // (Re)guess the layout from instance #1 when needed.
                 if (bases[0] && (!s.guessed || s.guessedFor != s.instances[0]))

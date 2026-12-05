@@ -73,6 +73,26 @@ uint32_t AsciiRun(const uint8_t* p, uint32_t n)
     return (i < n && p[i] == 0) ? i : 0;
 }
 
+// UTF-16 text of plain ASCII characters at p (bounded by n bytes), ended by a 0000 inside the bound.
+// Returns its length in characters.
+uint32_t Utf16Run(const uint8_t* p, uint32_t n)
+{
+    uint32_t i = 0;
+    while ((i + 1) * 2 <= n && p[i * 2] >= 0x20 && p[i * 2] < 0x7F && p[i * 2 + 1] == 0) i++;
+    return ((i + 1) * 2 <= n && p[i * 2] == 0 && p[i * 2 + 1] == 0) ? i : 0;
+}
+
+// Bytes a text field takes: the text and its terminator, plus the zero padding after it
+// (char name[24] holding "Hero" is one field, not a string and four zero ints). Stops on a
+// 4-byte boundary before the next non-zero byte.
+uint32_t TextBytes(const uint8_t* p, uint32_t used, uint32_t limit)
+{
+    uint32_t len = used;
+    while (len < limit && len < 256 && p[len] == 0) len++;
+    if (len < limit) len &= ~3u;
+    return std::min(std::max(len, (used + 3) & ~3u), limit);
+}
+
 std::string Sanitize(const std::string& s, const char* fallback)
 {
     std::string out;
@@ -159,8 +179,10 @@ std::vector<StructField> GuessLayout(const Process& proc, uint64_t base, const u
             uint64_t v = 0;
             memcpy(&v, p, ps);
             uint32_t run = AsciiRun(p, std::min<uint32_t>(limit, 64));
+            uint32_t wrun = Utf16Run(p, std::min<uint32_t>(limit, 128));
             if (v && validPtr(v)) take(FieldKind::Pointer);
-            else if (run >= 4) take(FieldKind::Ascii, std::min<uint32_t>((run + 1 + 3) & ~3u, limit));
+            else if (run >= 4) take(FieldKind::Ascii, TextBytes(p, run + 1, limit));
+            else if (wrun >= 3) take(FieldKind::Utf16, TextBytes(p, (wrun + 1) * 2, limit) / 2);
             else if (is64 && PlausibleDouble(v))
             {
                 // Two 4-byte fields can pass for a double (int 100 + float 5.5 reads as 4096.0).
@@ -185,7 +207,9 @@ std::vector<StructField> GuessLayout(const Process& proc, uint64_t base, const u
             memcpy(&i, p, 4);
             memcpy(&fl, p, 4);
             uint32_t run = AsciiRun(p, std::min<uint32_t>(limit, 64));
-            if (run >= 4) take(FieldKind::Ascii, std::min<uint32_t>((run + 1 + 3) & ~3u, limit));
+            uint32_t wrun = Utf16Run(p, std::min<uint32_t>(limit, 128));
+            if (run >= 4) take(FieldKind::Ascii, TextBytes(p, run + 1, limit));
+            else if (wrun >= 3) take(FieldKind::Utf16, TextBytes(p, (wrun + 1) * 2, limit) / 2);
             else if (i == 0 || (i > -0x100000 && i < 0x100000)) take(FieldKind::Int32);
             else if (PlausibleFloat(fl)) take(FieldKind::Float);
             else take(FieldKind::Hex32);
