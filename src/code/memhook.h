@@ -240,26 +240,33 @@ inline char g_siteExpr[cpphookipc::kMaxSites][cpphookipc::kExprMax] = {};
 inline uint64_t g_siteTramp[cpphookipc::kMaxSites] = {};
 inline uint32_t g_siteCount = 0;
 
-// Appends to the window's output. Safe from any thread: a tiny spinlock guards the shared buffer.
-inline void PrintText(const char* fmt, ...)
+// Appends text as it is to the window's output (no formatting; '\r' dropped). Safe from any thread:
+// a tiny spinlock guards the shared buffer.
+inline void PrintRaw(const char* s, size_t n)
 {
     cpphookipc::Block* b = g_block;
-    if (!b) return;
+    if (!b || !s) return;
+    shield::NoBreak nb;
+    while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
+    for (size_t i = 0; i < n; i++)
+    {
+        if (s[i] == '\r') continue;
+        if (b->logLen < cpphookipc::kLogMax) b->log[b->logLen++] = s[i];
+        else b->logDropped++;
+    }
+    InterlockedExchange(&b->logLock, 0);
+}
+
+// printf-style append to the window's output.
+inline void PrintText(const char* fmt, ...)
+{
+    if (!g_block) return;
     char line[2048];
     va_list ap; va_start(ap, fmt);
     int n = _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
     va_end(ap);
     if (n < 0) n = (int)strlen(line);
-    shield::NoBreak nb;
-    while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
-    uint32_t off = b->logLen;
-    if (off + (uint32_t)n <= cpphookipc::kLogMax)
-    {
-        memcpy(b->log + off, line, n);
-        b->logLen = off + n;
-    }
-    else b->logDropped += (uint32_t)n;
-    InterlockedExchange(&b->logLock, 0);
+    PrintRaw(line, (size_t)n);
 }
 
 // printf-style. A Mem<T>(...) argument is passed as its value, so Print("%d", Mem<int>(a)) works.
@@ -1002,8 +1009,40 @@ inline LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
 // ---- the ways a process gets ended, rerouted while your code runs
 
 enum { RCreateThread, RExitProcess, RTerminateProcess, RExitThread, RIsProcessorFeaturePresent,
-       RUnhandledExceptionFilter, RSetUnhandledExceptionFilter, RFreeLibrary, RRaiseFailFastException, RCount };
+       RUnhandledExceptionFilter, RSetUnhandledExceptionFilter, RFreeLibrary, RRaiseFailFastException,
+       RGetStdHandle, RGetFileType, RWriteFile, RCount };
 inline void* g_real[RCount];
+
+// ---- stdout / stderr into the output window
+// This DLL has its own C runtime (/MT), so std::cout, printf, puts and std::cerr would go to the
+// game's console, or nowhere. Its standard handles are stand-ins instead: the runtime sees a pipe,
+// and what it writes there lands in the output window. The game's own console is untouched.
+inline const HANDLE kStdOut = (HANDLE)(intptr_t)-0x5810;
+inline const HANDLE kStdErr = (HANDLE)(intptr_t)-0x5814;
+
+inline HANDLE WINAPI HookGetStdHandle(DWORD which)
+{
+    if (which == STD_OUTPUT_HANDLE) return kStdOut;
+    if (which == STD_ERROR_HANDLE) return kStdErr;
+    return ((decltype(&GetStdHandle))g_real[RGetStdHandle])(which);
+}
+
+inline DWORD WINAPI HookGetFileType(HANDLE h)
+{
+    if (h == kStdOut || h == kStdErr) return FILE_TYPE_PIPE;
+    return ((decltype(&GetFileType))g_real[RGetFileType])(h);
+}
+
+inline BOOL WINAPI HookWriteFile(HANDLE h, LPCVOID buf, DWORD n, LPDWORD written, LPOVERLAPPED ov)
+{
+    if (h == kStdOut || h == kStdErr)
+    {
+        PrintRaw((const char*)buf, n);
+        if (written) *written = n;
+        return TRUE;
+    }
+    return ((decltype(&WriteFile))g_real[RWriteFile])(h, buf, n, written, ov);
+}
 
 struct StartArgs { LPTHREAD_START_ROUTINE fn; LPVOID arg; };
 struct ThreadCall { LPTHREAD_START_ROUTINE fn; LPVOID arg; DWORD ret; };
@@ -1170,6 +1209,9 @@ __declspec(safebuffers) inline void PatchImports()
             else if (same(fn, "SetUnhandledExceptionFilter")) { hook = (void*)&HookSetUnhandledExceptionFilter; slot = RSetUnhandledExceptionFilter; }
             else if (same(fn, "FreeLibrary")) { hook = (void*)&HookFreeLibrary; slot = RFreeLibrary; }
             else if (same(fn, "RaiseFailFastException")) { hook = (void*)&HookRaiseFailFastException; slot = RRaiseFailFastException; }
+            else if (same(fn, "GetStdHandle")) { hook = (void*)&HookGetStdHandle; slot = RGetStdHandle; }
+            else if (same(fn, "GetFileType")) { hook = (void*)&HookGetFileType; slot = RGetFileType; }
+            else if (same(fn, "WriteFile")) { hook = (void*)&HookWriteFile; slot = RWriteFile; }
             if (!hook) continue;
             if (!g_real[slot]) g_real[slot] = (void*)iat->u1.Function;
             DWORD old;
@@ -1642,6 +1684,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(h);
+        // Unbuffered: printf / std::cout text shows up at once, not when 4 KB have piled up.
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        setvbuf(stderr, nullptr, _IONBF, 0);
         memhook::shield::InstallProcessHandlers();
         CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
     }
