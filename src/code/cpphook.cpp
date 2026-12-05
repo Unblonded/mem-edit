@@ -520,10 +520,10 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     if (GetFileAttributesA(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES)
     {
         if (log.find("LNK2019") != std::string::npos || log.find("LNK2001") != std::string::npos)
-            log += "\nAn unresolved external means a library is missing: add it in Settings > C++ Hooks, or write\n"
+            log += "\nAn unresolved external means a library is missing: add it in Settings > Scripts, or write\n"
                    "#pragma comment(lib, \"name.lib\") in the code (put your .lib files in %APPDATA%\\x90\\lib).\n";
         else if (log.find("C1083") != std::string::npos)
-            log += "\nA header wasn't found: put it in %APPDATA%\\x90\\include, or add its folder in Settings > C++ Hooks.\n";
+            log += "\nA header wasn't found: put it in %APPDATA%\\x90\\include, or add its folder in Settings > Scripts.\n";
         if (log.empty()) log = "The compiler produced no DLL.";
         return false;
     }

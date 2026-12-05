@@ -70,10 +70,10 @@ Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 
     grow the instruction.
   - **Patches** – every change is tracked here with the original bytes kept, so each can be toggled off/on or
     removed, individually or all at once. Patches live only in the target's memory.
-- **C++ hooks** – write C++ that runs inside the target at any instruction, recompiled live (Tools → C++ hooks,
+- **C++ hooks** – write C++ that runs inside the target at any instruction, recompiled live (Tools → Scripts,
   or right-click an instruction → *Detour this function* → *Hook with C++ here*). At a function's first
   instruction the new HOOK comes pre-filled from the function: its arguments, the fields they point at, its
-  return type, and the function itself decompiled and tidied as comments to copy from (Settings → C++ Hooks picks
+  return type, and the function itself decompiled and tidied as comments to copy from (Settings → Scripts picks
   this, the older arguments-and-watches version, a basic example or an empty HOOK). Each hooked function gets its
   own tab, so hooks build and run independently. The editor has line numbers, completion (C++ words, `ctx.`
   members, module names, names in your code), bracket matching, and hovering a `HOOK("...")` line shows the

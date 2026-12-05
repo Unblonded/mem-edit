@@ -107,7 +107,7 @@ cl /nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I. /I"%APPDATA%\x90\include" [your 
 ```
 
 - `/MT` links the C and C++ runtime statically, so the DLL loads in any game without the VC++ redistributable.
-- `/W3` can be switched to `/W0` (no warnings) in *Settings > C++ Hooks*.
+- `/W3` can be switched to `/W0` (no warnings) in *Settings > Scripts*.
 - memhook.h already includes `windows.h`, `<cstdint>`, `<cstdio>`, `<cstring>`, `<cstdlib>`, `<vector>`, `<algorithm>`, `<exception>`, `<type_traits>`, `<source_location>` and `<intrin.h>`. `#include` anything else you need: `<atomic>`, `<cmath>`, `<array>`, `<string>`, `<map>`, `<unordered_map>`, `<mutex>`, `<thread>`, `<chrono>`.
 - `#pragma comment(lib, "name.lib")` links a library.
 - Everything in memhook.h is in `namespace memhook`: keep the `using namespace memhook;` line.

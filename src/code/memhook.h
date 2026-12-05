@@ -1,4 +1,4 @@
-// memhook.h - what your code in the "C++ Hooks" window (and in C++ cheat-table scripts) can use.
+// memhook.h - what your code in the "Scripts" window (and in C++ cheat-table scripts) can use.
 //
 //   HOOK("game.exe+1A2B30") { ... }
 //       Runs every time the game reaches that instruction, just BEFORE it runs, on the game's thread.

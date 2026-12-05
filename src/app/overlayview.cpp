@@ -34,7 +34,7 @@ std::vector<App::ScriptSource> App::ScriptSources()
     {
         CppHook* h = (t == m_cppCur) ? m_cpp.get() : m_cppTabs[t].hook.get();
         if (h && h->Loaded() && h->SharedBlock())
-            out.push_back({ m_cppTabs[t].name.empty() ? "C++ Hooks" : m_cppTabs[t].name, h->Channel(), h->SharedBlock() });
+            out.push_back({ m_cppTabs[t].name.empty() ? "Scripts" : m_cppTabs[t].name, h->Channel(), h->SharedBlock() });
     }
     ForEachEntry(m_table.entries, [&](CtEntry& e, int) {
         if (e.kind == CtKind::Cpp && e.cpp && e.cpp->Loaded() && e.cpp->SharedBlock())

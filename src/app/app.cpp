@@ -857,7 +857,7 @@ void App::DrawSettings()
     static const char* const kPages[] = { ICON_SETTINGS "  General",  ICON_EYE "  Appearance",
                                           ICON_CHIP "  Memory View",  ICON_SEARCH "  Scanner",
                                           ICON_PULSE "  Debugger",    ICON_NEEDLE "  Injection",
-                                          ICON_LINK "  Pointers & AOB", ICON_CODE "  C++ Hooks",
+                                          ICON_LINK "  Pointers & AOB", ICON_CODE "  Scripts",
                                           ICON_SAVE "  Files" };
     const int pageCount = (int)IM_ARRAYSIZE(kPages);
 
@@ -914,7 +914,7 @@ void App::DrawSettings()
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##zoom")) m_uiZoom = 100;
         ImGui::SeparatorText("Editors");
-        ImGui::Checkbox("Colour C++ Hooks source", &m_cppHighlight);
+        ImGui::Checkbox("Colour script source", &m_cppHighlight);
         ImGui::Checkbox("Calculator starts in hex", &m_calcHex);
         break;
 
@@ -1117,9 +1117,9 @@ void App::DrawSettings()
         ImGui::TextDisabled("Libraries must be 64-bit and built with /MT (static CRT) or have no CRT dependency.");
         ImGui::Checkbox("Show compiler warnings", &m_cppWarnings);
         hint("Off: the compiler's warnings about your code (unused variables, conversions...) are left out of\n"
-             "the output, for C++ Hooks and C++ cheat-table scripts. Errors are always shown.");
+             "the output, for the Scripts window and C++ cheat-table scripts. Errors are always shown.");
         ImGui::SeparatorText("Editor");
-        ImGui::Checkbox("Colour C++ Hooks source##set", &m_cppHighlight);
+        ImGui::Checkbox("Colour script source##set", &m_cppHighlight);
         ImGui::Checkbox("Check the code while typing", &m_cppLiveCheck);
         hint("When you stop typing for a moment, the compiler reads the code in the background (nothing is\n"
              "built or injected) and its errors and warnings are underlined. Hover a line to read them.");
@@ -1155,7 +1155,7 @@ void App::DrawSettings()
         if (ImGui::Button(ICON_COPY "  Copy path")) ImGui::SetClipboardText(dir.c_str());
         ImGui::Spacing();
         note("config.ini - layout and these settings\nhotkeys.txt - hotkeys\nstructs.txt - structures\n"
-             "hooks.cpp, hooks-2.cpp, ... - the C++ Hooks tabs\ninclude, lib - your headers and libraries for C++ Hooks");
+             "hooks.cpp, hooks-2.cpp, ... - the Scripts tabs\ninclude, lib - your headers and libraries for scripts");
         break;
     }
     }
@@ -1986,31 +1986,34 @@ void App::DrawMenuBar()
         }
         ImGui::EndMenu();
     }
-    // Every tool window lives here, once (View only toggles the docked panes).
-    if (ImGui::BeginMenu("Tools"))
+    // Every tool window lives in Search, Tools or Help, once (View only toggles the docked panes).
+    auto tool = [&](bool& show, const char* win) { if (ImGui::MenuItem(win)) OpenWindow(show, win); };
+    if (ImGui::BeginMenu("Search"))
     {
-        auto tool = [&](bool& show, const char* win) { if (ImGui::MenuItem(win)) OpenWindow(show, win); };
-        ImGui::SeparatorText("Search");
         tool(m_showPtrScan, kWinPtrScan);
         tool(m_showAob, kWinAob);
         if (ImGui::MenuItem(kWinStrings)) OpenStrings("");
-        ImGui::SeparatorText("Code");
+        tool(m_showCodeFilter, kWinCodeFilter);
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Tools"))
+    {
+        ImGui::SeparatorText("Scripting");
         tool(m_showCppHook, kWinCppHook);
         tool(m_showScriptGui, kWinScriptGui);
-        tool(m_showCodeFilter, kWinCodeFilter);
+        ImGui::SeparatorText("Game data");
         tool(m_showStructs, kWinStruct);
         tool(m_showUnity, kWinUnity);
-        tool(m_showOpcodes, kWinOpcodes);
-        tool(m_showHookGuide, kWinHookGuide);
         ImGui::SeparatorText("Values");
         tool(m_showTable, kWinTable);
         tool(m_showGraph, kWinGraph);
+        tool(m_showHotkeys, kWinHotkeys);
+        ImGui::SeparatorText("Game");
         tool(m_showSpeed, kWinSpeed);
         tool(m_showOverlay, kWinOverlay);
-        tool(m_showHotkeys, kWinHotkeys);
-        tool(m_showCalc, kWinCalc);
-        ImGui::Separator();
         DrawInjectMenu();
+        ImGui::Separator();
+        tool(m_showCalc, kWinCalc);
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Debugger"))
@@ -2042,6 +2045,9 @@ void App::DrawMenuBar()
     if (ImGui::BeginMenu("Help"))
     {
         ImGui::MenuItem("Expressions & shortcuts", nullptr, &m_showAbout);
+        ImGui::Separator();
+        tool(m_showHookGuide, kWinHookGuide);
+        tool(m_showOpcodes, kWinOpcodes);
         ImGui::EndMenu();
     }
     cap.solid.push_back(ImVec4(menusX0, barMin.y, ImGui::GetItemRectMax().x, barMax.y));
@@ -2349,7 +2355,7 @@ void App::DrawScanner()
     ImGui::TextUnformatted("Value type");
     ImGui::SameLine(labelW);
     ImGui::SetNextItemWidth(-FLT_MIN);
-    // Byte patterns are scanned in Tools > AOB Scan (wildcards, | offsets, module ranges), not here.
+    // Byte patterns are scanned in Search > AOB Scan (wildcards, | offsets, module ranges), not here.
     if (m_opts.type == ValueType::ByteArray && !hasResults) m_opts.type = ValueType::Int32;
     ImGui::BeginDisabled(hasResults);
     if (ImGui::BeginCombo("##vtype", ValueTypeName(m_opts.type)))
@@ -3487,7 +3493,7 @@ void App::DrawAbout()
     ImGui::TextColored(kColAccent, "Scanning");
     ImGui::BulletText("First Scan with a known value, change it in the target, Next Scan.");
     ImGui::BulletText("Unknown initial value snapshots memory; filter with Changed/Increased...");
-    ImGui::BulletText("Byte patterns (48 8B ?? ?? 89) are in Tools > AOB Scan.");
+    ImGui::BulletText("Byte patterns (48 8B ?? ?? 89) are in Search > AOB Scan.");
     ImGui::BulletText("Green results are static (inside a module) - they survive restarts.");
     ImGui::BulletText("Double-click a result to add it to the address list.");
     ImGui::Spacing();
@@ -4385,7 +4391,7 @@ void App::DrawDetourMenu(uint64_t a)
     if (const Detour* d = m_detours.Find(a))
     {
         // Already hooked: manage it instead of offering a second detour.
-        if (d->slotHook && ImGui::MenuItem(ICON_CODE "  Open its C++ hook")) OpenCppHooks(0);
+        if (d->slotHook && ImGui::MenuItem(ICON_CODE "  Open its script")) OpenCppHooks(0);
         const uint64_t cave = d->cave;
         if (ImGui::MenuItem(ICON_EDIT "  Edit detour cave", nullptr, false, cave != 0 && !d->slotHook))
             ShowDisasm(cave);
@@ -4402,7 +4408,7 @@ void App::DrawDetourMenu(uint64_t a)
     if (m_proc.Is64())
     {
         if (ImGui::MenuItem(ICON_CODE "  Hook with C++ here")) OpenCppHooks(a);
-        ImGui::SetItemTooltip("Adds a HOOK(\"...\") for this address to the C++ Hooks window, filled in from the\n"
+        ImGui::SetItemTooltip("Adds a HOOK(\"...\") for this address to the Scripts window, filled in from the\n"
                               "function: its arguments, the fields it uses and its return type.");
         if (ImGui::MenuItem(ICON_CODE "  Hook with C++ here, found by AOB")) OpenCppHooksByAob(a);
         ImGui::SetItemTooltip("The same, but the HOOK finds this instruction by a byte pattern\n"
@@ -4828,7 +4834,7 @@ bool App::CppPrepareSites(const std::string& source, const char* kind, std::vect
     sites.clear();
     std::vector<CppHook::HookDecl> decls;
     if (!CppHook::ParseHooks(source, decls, error)) return false;
-    if (!decls.empty() && !m_proc.Is64()) { error = "C++ hooks need a 64-bit target."; return false; }
+    if (!decls.empty() && !m_proc.Is64()) { error = "Scripts need a 64-bit target."; return false; }
 
     std::vector<uint64_t> fresh; // installed by this call: taken back out if a later HOOK fails
     auto fail = [&](const CppHook::HookDecl& d, const std::string& what) {
@@ -5324,14 +5330,14 @@ void App::CppPoll()
             m_cppLog += "[build " + std::to_string(m_cpp->LoadGen()) + " is live" +
                         (armed ? ", " + std::to_string(armed) + (armed == 1 ? " HOOK active" : " HOOKs active") : std::string()) +
                         "]\n";
-            Log("C++ hook build " + std::to_string(m_cpp->LoadGen()) + " applied.");
+            Log("Script build " + std::to_string(m_cpp->LoadGen()) + " applied.");
         }
         else
         {
             m_cppErrorLine = CppHook::FirstErrorLine(log);
             m_cppScrollToError = m_cppErrorLine > 0;
             m_cppLog += log + "[build failed]\n";
-            Log("C++ hook build failed.");
+            Log("Script build failed.");
         }
         m_cppScrollLog = true;
     }
@@ -5637,7 +5643,7 @@ void App::DrawCppOutputWindow()
     bool open = true;
     if (ImGui::Begin(title.c_str(), &open)) DrawCppOutput();
     ImGui::End();
-    if (!open) m_cppOutputOut = false; // closing it puts the output back in C++ Hooks
+    if (!open) m_cppOutputOut = false; // closing it puts the output back in Scripts
 }
 
 void App::DrawCppOutput()
@@ -5657,7 +5663,7 @@ void App::DrawCppOutput()
     else
     {
         if (ImGui::SmallButton(ICON_BACK "  Put back")) m_cppOutputOut = false;
-        ImGui::SetItemTooltip("Back under the editor in C++ Hooks");
+        ImGui::SetItemTooltip("Back under the editor in Scripts");
     }
 
     ImGui::BeginChild("##cppout", ImVec2(-FLT_MIN, -FLT_MIN), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);

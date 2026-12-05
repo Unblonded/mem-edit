@@ -74,11 +74,11 @@ A global like `g_saved` is lost if the entry is rebuilt while on; use `Keep<int>
 
 ## Cheat-table C++ scripts
 keywords: cheat table entry cpp script toggle hotkey channel
-summary: The same code as the C++ Hooks window, switched on and off from a table entry.
+summary: The same code as the Scripts window, switched on and off from a table entry.
 see: OnEnable() / OnDisable(), Script lifetime and headless mode
 
 ### Details
-Add one by right-clicking in the Cheat Table > *Add* > *C++ script*. Each entry is its own script, with its own DLL, HOOKs, Watch table, Script GUI controls and Keep store, separate from the C++ Hooks window and from every other entry. Two scripts can't hook the same instruction (the second gets *... already has a ... detour. Remove it first*).
+Add one by right-clicking in the Cheat Table > *Add* > *C++ script*. Each entry is its own script, with its own DLL, HOOKs, Watch table, Script GUI controls and Keep store, separate from the Scripts window and from every other entry. Two scripts can't hook the same instruction (the second gets *... already has a ... detour. Remove it first*).
 
 While an entry is off, none of its HOOKs exist. Switching it on rebuilds whenever it has HOOKs, so edits always take effect. Hotkeys toggle it like any other entry, and it is saved in the table file with the rest.
 

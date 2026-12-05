@@ -322,4 +322,4 @@ HOOK("game.exe+1A2B30") { Mem<int>(ctx.rcx) -= 20; ctx.Skip(); }
 HOOK("game.exe+8810") { ctx.Return(1); }
 ```
 
-No encoding, no caves, no NOP padding, conditions in plain C++. See the C++ Hooks guide.
+No encoding, no caves, no NOP padding, conditions in plain C++. See the Scripting Guide.

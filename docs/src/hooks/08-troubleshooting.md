@@ -25,8 +25,8 @@ C1083 cannot open include file          a header isn't on the include path (see 
 
 x90 adds a hint to the last two:
 
-- **Unresolved external**: add the library in *Settings > C++ Hooks*, or write `#pragma comment(lib, "name.lib")` in the code; put your own `.lib` files in `%APPDATA%\x90\lib`.
-- **Header not found**: put it in `%APPDATA%\x90\include`, or add its folder in *Settings > C++ Hooks*.
+- **Unresolved external**: add the library in *Settings > Scripts*, or write `#pragma comment(lib, "name.lib")` in the code; put your own `.lib` files in `%APPDATA%\x90\lib`.
+- **Header not found**: put it in `%APPDATA%\x90\include`, or add its folder in *Settings > Scripts*.
 
 Other messages before compiling:
 
@@ -35,7 +35,7 @@ No Visual C++ compiler was found       install VS Build Tools, "Desktop developm
 Looking for the Visual C++ compiler... the first build after starting x90 finds it (a second)
 A build is already running.            wait for the current F5 to finish
 The compiler produced no DLL.          cl.exe failed without a message (antivirus? disk full?)
-C++ hooks need a 64-bit target.        the attached game is 32-bit
+Scripts need a 64-bit target.          the attached game is 32-bit
 ```
 
 ### Notes

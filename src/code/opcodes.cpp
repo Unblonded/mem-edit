@@ -897,7 +897,7 @@ std::vector<OpcodeRef> Build()
         "Right-click the instruction > Detour this function > Hook with C++ here. Your C++ runs just before the "
         "instruction with every register in ctx: Mem<int>(ctx.rcx) -= 20; ctx.Skip(); replaces an add, and "
         "ctx.Return(1) at a function's first instruction makes it return 1. No encoding, no caves, no NOP "
-        "padding. The C++ Hooks window's Guide (F1) covers it all.",
+        "padding. The Scripts window's Guide (F1) covers it all.",
         "", "add dword ptr [rcx], 0x19", "83 01 19", "");
     SetPseudocode(v);
     return v;

@@ -65,7 +65,7 @@ see: How C++ hooks work, ctx.Skip(), Watch(name, value), Stop a value from chang
 
 2. **Find the code that changes it.** Right-click it > *Find out what writes to this address*, then make it change in the game. The trace lists every instruction that wrote it, for example `sub dword ptr [rbx+0x18], eax`.
 
-3. **Hook that instruction.** Right-click it > *Detour this function* > *Hook with C++ here*. The C++ Hooks window opens with a `HOOK(...)` for it, already watching the registers and the memory the instruction uses.
+3. **Hook that instruction.** Right-click it > *Detour this function* > *Hook with C++ here*. The Scripts window opens with a `HOOK(...)` for it, already watching the registers and the memory the instruction uses.
 
 4. **Apply.** Press **F5**. The HOOK's row turns green and its hit counter climbs each time the game runs the instruction. The Watch table shows the values live.
 
@@ -158,7 +158,7 @@ The text is also the HOOK's name: [[Original("address")]] takes exactly the same
 
 ## Keys and buttons
 keywords: shortcuts f5 f6 f1 ctrl+s insert new highlight tabs window
-summary: What everything in the C++ Hooks window does.
+summary: What everything in the Scripts window does.
 see: The build pipeline (F5), OnRun(args)
 
 ### Details

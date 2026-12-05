@@ -21844,7 +21844,7 @@
    "summary": "Change what an instruction does without writing bytes.",
    "example": "add dword ptr [rcx], 0x19",
    "exampleBytes": "83 01 19",
-   "details": "Right-click the instruction > *Detour this function* > *Hook with C++ here*. Your C++ runs just before the instruction with every register in `ctx`:\n\n```cpp\n// add dword ptr [rcx], 0x19   ->  subtract 20 instead\nHOOK(\"game.exe+1A2B30\") { Mem<int>(ctx.rcx) -= 20; ctx.Skip(); }\n// at a function's entry: return 1 without running it\nHOOK(\"game.exe+8810\") { ctx.Return(1); }\n```\n\nNo encoding, no caves, no NOP padding, conditions in plain C++. See the C++ Hooks guide.",
+   "details": "Right-click the instruction > *Detour this function* > *Hook with C++ here*. Your C++ runs just before the instruction with every register in `ctx`:\n\n```cpp\n// add dword ptr [rcx], 0x19   ->  subtract 20 instead\nHOOK(\"game.exe+1A2B30\") { Mem<int>(ctx.rcx) -= 20; ctx.Skip(); }\n// at a function's entry: return 1 without running it\nHOOK(\"game.exe+8810\") { ctx.Return(1); }\n```\n\nNo encoding, no caves, no NOP padding, conditions in plain C++. See the Scripting Guide.",
    "pseudo": "",
    "tip": "",
    "sections": [],
@@ -22001,5 +22001,5 @@
    "kind": "signed"
   }
  ],
- "version": 4
+ "version": 5
 }

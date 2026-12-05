@@ -93,8 +93,8 @@ see: Script lifetime and headless mode, Keep<T>("name")
 Each script has a *channel* number, and each channel a named shared-memory block in the game's session:
 
 ```text
-C++ Hooks window, first tab    channel 0
-C++ Hooks window, tab N        channel 0x40000000 + N     (hooks-N.cpp)
+Scripts window, first tab      channel 0
+Scripts window, tab N          channel 0x40000000 + N     (hooks-N.cpp)
 cheat-table C++ scripts        their own numbers          (MEMHOOK_CHANNEL)
 ```
 

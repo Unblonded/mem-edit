@@ -10,7 +10,7 @@ This is the reference for x90's two deepest tools:
 - **[[How C++ hooks work|C++ Hooks]]**: write C++ that runs inside the game at any instruction you pick, with every register in your hands. Start with [[Your first hook]], keep [[memhook.h at a glance]] open, and look things up in [[Exceptions in your code|Troubleshooting]] when something goes wrong.
 - **[[Instruction layout|The x86-64 opcode reference]]**: every instruction you meet while modding, with its encodings, every operand form (generated and checked with the Zydis encoder), which flags it reads and writes, pseudocode and modding tips. The [[Instruction layout|Encoding]] chapter explains the bytes; [[NOP widths|Modding recipes]] turn that into patches.
 
-The same content is built into x90 (F1 in the C++ Hooks window, and the Opcodes window). When x90 is online it fetches the newest version of these pages, so the in-app guide and this site stay identical.
+The same content is built into x90 (F1 in the Scripts window, and the Opcodes window). When x90 is online it fetches the newest version of these pages, so the in-app guide and this site stay identical.
 
 ## Reading the reference
 

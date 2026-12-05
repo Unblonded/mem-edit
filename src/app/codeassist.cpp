@@ -251,7 +251,7 @@ std::string OneLine(std::string s)
 std::string StructsHeader(const std::vector<StructDef>& defs, bool is64)
 {
     std::string h = "// x90_structs.h - written by x90 from the Structures window; it's rewritten when they change,\n"
-                    "// so edit the structures there rather than here. #include \"x90_structs.h\" in a C++ hook.\n"
+                    "// so edit the structures there rather than here. #include \"x90_structs.h\" in a script.\n"
                     "#pragma once\n#include <cstdint>\n#include \"memhook.h\"\n\n";
     std::set<std::string> names;
     for (const StructDef& def : defs)
@@ -305,7 +305,7 @@ std::string TableHeader(CheatTable& table)
 {
     std::string h = "// x90_table.h - written by x90 from the cheat table \"" + OneLine(table.name) +
                     "\"; it's rewritten when the table changes.\n"
-                    "// #include \"x90_table.h\" in a C++ hook: table::Health() is the value as a variable "
+                    "// #include \"x90_table.h\" in a script: table::Health() is the value as a variable "
                     "(read it, assign it, +=),\n// table::Health_addr() its address, worked out again on every call.\n"
                     "#pragma once\n#include <cstdint>\n#include \"memhook.h\"\n\nnamespace table\n{\n";
     std::set<std::string> used;

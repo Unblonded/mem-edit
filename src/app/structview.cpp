@@ -387,7 +387,7 @@ void App::DrawStructures()
                 ImGui::SameLine();
                 if (ImGui::Button(ICON_COPY "  Copy as C struct")) ImGui::SetClipboardText(ExportStruct(s, is64).c_str());
                 ImGui::SameLine();
-                if (ImGui::Button(ICON_CODE "  Send to C++ Hooks"))
+                if (ImGui::Button(ICON_CODE "  Send to Scripts"))
                 {
                     CppLoadSource();
                     std::string code = ExportStruct(s, is64);
@@ -407,7 +407,7 @@ void App::DrawStructures()
                     }
                     m_cppSaveAt = ImGui::GetTime() + 0.5;
                     OpenWindow(m_showCppHook, kWinCppHook);
-                    Log("Sent struct " + s.name + " to C++ Hooks");
+                    Log("Sent struct " + s.name + " to Scripts");
                 }
 
                 // --- Instances ---

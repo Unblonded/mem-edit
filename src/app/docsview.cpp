@@ -1626,7 +1626,7 @@ void App::DrawHookGuide()
                 m_cppSaveAt = ImGui::GetTime() + 0.5;
                 OpenWindow(m_showCppHook, kWinCppHook);
             }
-            ImGui::SetItemTooltip("Appends this example to the end of the code in the C++ Hooks window.\n"
+            ImGui::SetItemTooltip("Appends this example to the end of the code in the Scripts window.\n"
                                   "Change the addresses to ones in your game before pressing F5.");
         }
         if (!d.notes.empty())

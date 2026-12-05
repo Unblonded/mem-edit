@@ -41,7 +41,7 @@ std::vector<HookDoc> Build()
         "1. Find the value with the Scanner (health, gold, ammo) and add it to the address list.\n\n"
         "2. Right-click it > Find out what writes to this address, then make it change in the game. The trace "
         "lists the instructions that wrote it, such as  sub dword ptr [rbx+0x18], eax.\n\n"
-        "3. Right-click that instruction > Detour this function > Hook with C++ here. The C++ Hooks window "
+        "3. Right-click that instruction > Detour this function > Hook with C++ here. The Scripts window "
         "opens with a HOOK for it, already watching the value it changes.\n\n"
         "4. Press F5. The hook's dot turns green and its hit count rises as the game runs the instruction. The "
         "Watch table shows the value live.\n\n"
@@ -72,7 +72,7 @@ std::vector<HookDoc> Build()
         "The template's argument types are a guess from how the function uses its registers. Check them "
         "against what you see in the Watch table.");
     Add(v, G, "Keys and buttons", "shortcuts f5 f6 f1 ctrl+s insert new highlight", "",
-        "What everything in the C++ Hooks window does.",
+        "What everything in the Scripts window does.",
         "  F5 or Ctrl+S   Compile & Apply: hook every HOOK, build, hot-swap\n"
         "  F6             Run: call OnRun once with the params box as args\n"
         "  F1             this guide\n"
@@ -412,9 +412,9 @@ std::vector<HookDoc> Build()
         "}\n",
         "");
     Add(v, E, "Cheat-table C++ scripts", "cheat table entry cpp script toggle hotkey",
-        "", "The same code as the C++ Hooks window, switched on and off from a table entry.",
+        "", "The same code as the Scripts window, switched on and off from a table entry.",
         "Add one by right-clicking in the Cheat Table > Add > C++ script. Each entry has its own DLL and its own HOOKs, separate from "
-        "the C++ Hooks window and from other entries, so two scripts can't hook the same address.\n\n"
+        "the Scripts window and from other entries, so two scripts can't hook the same address.\n\n"
         "While an entry is off, none of its HOOKs exist. Switching it on rebuilds whenever it has HOOKs, so "
         "edits always take effect. Hotkeys can toggle it like any other entry.",
         "void OnEnable() { Print(\"on\\n\"); }\n"

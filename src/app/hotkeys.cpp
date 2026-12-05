@@ -254,7 +254,7 @@ void App::DrawHotkeys()
     {
         Glass::EmptyState(ICON_FLASH, "No hotkeys",
                           "Bind a key to freeze or set an address-list value, toggle a code patch, switch the speedhack "
-                          "or run your C++ hook's OnRun.",
+                          "or run your script's OnRun.",
                           nullptr);
         ImGui::End();
         return;
@@ -356,7 +356,7 @@ void App::DrawHotkeys()
             else if (h.action == kSpeed)
                 ImGui::TextDisabled("between 1x and the speed set here");
             else
-                ImGui::TextDisabled("the C++ Hooks window's OnRun, with its arguments");
+                ImGui::TextDisabled("the Scripts window's OnRun, with its arguments");
 
             ImGui::TableNextColumn();
             if (h.action == kSetValue || h.action == kSpeed)

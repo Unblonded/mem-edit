@@ -666,7 +666,7 @@ bool DetourManager::InstallHook(const Process& proc, uint64_t entry, uint64_t ho
                                 std::string& error, const char* kind)
 {
     if (!proc.IsOpen()) { error = "No process attached"; return false; }
-    if (!proc.Is64()) { error = "C++ hooks need a 64-bit target."; return false; }
+    if (!proc.Is64()) { error = "Scripts need a 64-bit target."; return false; }
     if (Find(entry)) { error = "This address is already detoured. Remove it first."; return false; }
 
     // 16-byte dispatch: FF 25 02 00 00 00 (jmp [rip+2]), two int3s, then the 8-byte aligned slot.
