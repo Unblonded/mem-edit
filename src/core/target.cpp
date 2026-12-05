@@ -620,7 +620,29 @@ struct ExprParser
         std::string tok = s.substr(start, pos - start);
         if (tok.empty()) return Fail(std::string("Unexpected '") + c + "'");
 
+        // Module names can contain '-' (test-prog.exe, UnityPlayer-x64.dll): take the longest
+        // "a-b-c" run that names a loaded module, and only otherwise read the '-' as a minus.
         ModuleInfo m;
+        {
+            size_t best = 0, end = pos;
+            while (end + 1 < s.size() && s[end] == '-' && (isalnum((unsigned char)s[end + 1]) || s[end + 1] == '_'))
+            {
+                end++;
+                while (end < s.size() && (isalnum((unsigned char)s[end]) || s[end] == '_' || s[end] == '.')) end++;
+                ModuleInfo dm;
+                if (proc.FindModule(s.substr(start, end - start), dm))
+                {
+                    best = end;
+                    m = dm;
+                }
+            }
+            if (best)
+            {
+                pos = best;
+                out = m.base;
+                return true;
+            }
+        }
         if (proc.FindModule(tok, m))
         {
             out = m.base;
